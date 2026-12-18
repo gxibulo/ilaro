@@ -1,0 +1,51 @@
+/* Before any #include, so that the C library declares the POSIX functions. */
+#define _POSIX_C_SOURCE 200809L
+/*
+ * 64-bit off_t and time_t on 32-bit Linux. Without them, stat() fails for
+ * files over 2 GiB and for times outside the years 1901 to 2038.
+ */
+#define _FILE_OFFSET_BITS 64
+#define _TIME_BITS 64
+
+#include <errno.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <sys/stat.h>
+
+#include "bazo/error/error.h"
+#include "bazo/io/io.h"
+
+int bazo_fopen(FILE **fp, const char *path, const char *mode)
+{
+	FILE *f = fopen(path, mode);
+
+	if (!f)
+		return bazo_error_from_errno(errno);
+	*fp = f;
+	return 0;
+}
+
+int bazo_stat(const char *path, struct bazo_stat *st)
+{
+	struct stat s;
+
+	if (stat(path, &s))
+		return bazo_error_from_errno(errno);
+	if (S_ISREG(s.st_mode))
+		st->type = BAZO_STAT_FILE;
+	else if (S_ISDIR(s.st_mode))
+		st->type = BAZO_STAT_DIR;
+	else
+		st->type = BAZO_STAT_OTHER;
+	st->size = (uint64_t)s.st_size;
+#ifdef st_mtime
+	/* Linux and the BSDs define st_mtime as st_mtim.tv_sec. */
+	st->mtime.sec = s.st_mtim.tv_sec;
+	st->mtime.nsec = s.st_mtim.tv_nsec;
+#else
+	/* macOS with _POSIX_C_SOURCE. */
+	st->mtime.sec = s.st_mtime;
+	st->mtime.nsec = s.st_mtimensec;
+#endif
+	return 0;
+}

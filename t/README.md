@@ -1,0 +1,96 @@
+# t
+
+The unit tests of ilaro. One program, `test`, runs them. It needs
+only a C compiler: no shell, no prove and no other tool.
+
+## Run
+
+Build the program from the top directory of ilaro. It has every file
+of bazo, except `bazo/alloc/heap.c`, which `t/heap.c` replaces:
+
+```sh
+cc -std=c99 -I. -o t/test t/*.c \
+	$(ls bazo/*/*.c | grep -v -e '_win\.c$' -e '^bazo/alloc/heap\.c$')
+t/test
+```
+
+With MinGW, for Windows:
+
+```sh
+x86_64-w64-mingw32-gcc -std=c99 -municode -I. -o t/test.exe t/*.c \
+	$(ls bazo/*/*.c | grep -v -e '_posix\.c$' -e '^bazo/alloc/heap\.c$')
+```
+
+Without arguments, the program runs all tests. An argument selects a
+test, or all tests of a module: `t/test sbuf/add` runs one test, and
+`t/test sbuf` runs all `sbuf/` tests.
+
+## Output
+
+The output is TAP: a line for each test, and the number of tests at the
+end. A failed check first prints its file, line and expression, on a
+line that starts with `#`. For example, `t/test sbuf` with a bug in
+`bazo_sbuf_addf()`:
+
+```
+ok 1 - sbuf/add
+ok 2 - sbuf/addf
+# t/sbuf.c:45: check failed: sb.len == len && !strcmp(sb.buf, "abc")
+not ok 3 - sbuf/addf_room
+ok 4 - sbuf/setlen
+...
+1..7
+```
+
+The exit code is 0 when all tests pass. It is 1 when a test fails, or
+when no test matches the arguments.
+
+The program prints with `printf()` of the C library, not with io, so a
+bug in io cannot hide a result.
+
+The io tests write the file `test-io.tmp` in the current directory and
+remove it at the end of each test.
+
+## Write a test
+
+A test is a function without arguments that calls `check()` (see
+`test.h`). Each module has a file, for example `t/sbuf.c`, with one
+function that runs its tests:
+
+```c
+void test_sbuf(void)
+{
+	test("sbuf/add", add);
+	test("sbuf/nomem", nomem);
+}
+```
+
+`test.h` declares `test_sbuf()`, and `bazo_main()` in `test.c` calls it.
+C has no portable way to find the tests, so these lists are written by
+hand.
+
+## Out of memory
+
+`t/heap.c` has the same `bazo_malloc()`, `bazo_calloc()` and
+`bazo_realloc()` as `bazo/alloc/heap.c`, but `test_fail_alloc(n)` makes
+the n-th call from now return NULL:
+
+```c
+test_fail_alloc(1);
+check(bazo_sbuf_addstr(&sb, "abc") == BAZO_ENOMEM);
+```
+
+`test()` turns the failure off after each test.
+
+## Limits
+
+- All tests run in one process. A crash stops the run, and the test
+  after the last `ok` line is the one that crashed.
+- compiler has only macros, and os has only `bazo_main()`, which the
+  test program uses itself. So they have no tests of their own.
+- Code that runs only on Windows has no tests yet: the console output of
+  `print_win.c`, `bazo_error_from_win32()` and `wmain()`.
+- `bazo_die()`, `BAZO_BUG()` and `wmain()` stop the program, so there
+  are no tests for them yet. They need a runner that starts each test in
+  its own process, with a proc module.
+- The build commands above need `ls` and `grep`.
