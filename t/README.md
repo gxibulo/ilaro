@@ -6,10 +6,11 @@ only a C compiler: no shell, no prove and no other tool.
 ## Run
 
 Build the program from the top directory of ilaro. It has every file
-of bazo, except `libs/bazo/alloc/heap.c`, which `t/heap.c` replaces:
+of bazo and arbo, except `libs/bazo/alloc/heap.c`, which `t/heap.c`
+replaces:
 
 ```sh
-cc -std=c99 -Ilibs -o t/test t/*.c \
+cc -std=c99 -Ilibs -o t/test t/*.c libs/arbo/*.c \
 	$(ls libs/bazo/*/*.c | grep -v -e '_win\.c$' -e '/alloc/heap\.c$')
 t/test
 ```
@@ -17,13 +18,15 @@ t/test
 With MinGW, for Windows:
 
 ```sh
-x86_64-w64-mingw32-gcc -std=c99 -municode -Ilibs -o t/test.exe t/*.c \
+x86_64-w64-mingw32-gcc -std=c99 -municode -Ilibs -o t/test.exe \
+	t/*.c libs/arbo/*.c \
 	$(ls libs/bazo/*/*.c | grep -v -e '_posix\.c$' -e '/alloc/heap\.c$')
 ```
 
 Without arguments, the program runs all tests. An argument selects a
-test, or all tests of a module: `t/test sbuf/add` runs one test, and
-`t/test sbuf` runs all `sbuf/` tests.
+test, or all tests of a module of bazo or of arbo: `t/test sbuf/add`
+runs one test, `t/test sbuf` runs all `sbuf/` tests, and `t/test arbo`
+runs all `arbo/` tests.
 
 ## Output
 
@@ -49,13 +52,14 @@ The program prints with `printf()` of the C library, not with io, so a
 bug in io cannot hide a result.
 
 The io tests write the file `test-io.tmp` in the current directory and
-remove it at the end of each test.
+remove it at the end of each test. The arbo tests do the same with
+`test-arbo.tmp`.
 
 ## Write a test
 
 A test is a function without arguments that calls `check()` (see
-`test.h`). Each module has a file, for example `t/sbuf.c`, with one
-function that runs its tests:
+`test.h`). Each module of bazo has a file, for example `t/sbuf.c`, and
+arbo has `t/arbo.c`. A file has one function that runs its tests:
 
 ```c
 void test_sbuf(void)

@@ -69,6 +69,10 @@ the same name in capital letters, for example `BAZO_SBUF_INIT`.
 - A function that can fail returns 0, or a negative error code of its
   library, for example `BAZO_ENOMEM`. Results come back through pointer
   arguments.
+- A library has its own error codes: `BAZO_E*` in bazo and `ARBO_E*`
+  in arbo. A code that bazo also has keeps the name and the value of
+  the bazo code. So a library passes on the code of a bazo function as
+  it is.
 - A function that returns a pointer returns NULL only when memory runs
   out. A function that searches, such as `bazo_smap_get()`, also
   returns NULL when it finds nothing.

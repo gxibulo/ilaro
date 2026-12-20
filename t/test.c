@@ -54,6 +54,7 @@ int bazo_main(int argc, char **argv)
 	nnames = argc - 1;
 
 	test_alloc();
+	test_arbo();
 	test_error();
 	test_io();
 	test_sbuf();

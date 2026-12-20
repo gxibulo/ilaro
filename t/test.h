@@ -36,8 +36,9 @@ void test(const char *name, void (*fn)(void));
  */
 void test_fail_alloc(int n);
 
-/* The tests of each module. */
+/* The tests of each module of bazo, and of arbo. */
 void test_alloc(void);
+void test_arbo(void);
 void test_error(void);
 void test_io(void);
 void test_sbuf(void);
