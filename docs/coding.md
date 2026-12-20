@@ -1,0 +1,114 @@
+# Coding rules
+
+The rules for all code in ilaro. A README of a library or of a module
+describes only that library or module.
+
+## Layout
+
+- `libs/` has the libraries, each in its own directory. bazo is the
+  base library, and the other libraries can use it.
+- `t/` has the unit tests. See `t/README.md`.
+- `docs/` has the documents for the whole repository.
+
+There is no build system yet. The README of each library and
+`t/README.md` have the compiler commands.
+
+## C
+
+- C99, but only the parts that MSVC also supports. For example, MSVC
+  has no variable length arrays.
+- No `//` comments, and no declarations after statements.
+- No `%zu`: the printf of `msvcrt.dll`, the C library of MinGW, does
+  not know it. Use `PRIuMAX` with a cast to `uintmax_t`.
+- The code compiles without warnings with:
+
+  ```
+  -std=c99 -pedantic -Wall -Wextra -Wvla -Wdeclaration-after-statement
+  -Wformat-security -Werror
+  ```
+
+  It is checked with GCC 16, Clang 21 (`zig cc`), and MinGW-w64 GCC 16
+  for x86_64 and i686. MSVC is not checked yet.
+- Every header compiles alone, as the first `#include` of a file.
+
+## Files
+
+- The build adds `libs` to the include path. An `#include` names a
+  header by its path from there, for example `"bazo/sbuf/sbuf.h"`.
+- The name of a file selects the system. The build compiles a `*_win.c`
+  file only on Windows, and a `*_posix.c` file only on other systems. So
+  the sources need no `#ifdef _WIN32`.
+- No `.c` file includes another `.c` file.
+- A `*_win.h` header includes `<windows.h>`. Only `*_win.c` files
+  include it, so on other systems it does not compile.
+- Every `*_posix.c` file defines `_POSIX_C_SOURCE` to `200809L` before
+  its first `#include`. With `-std=c99`, glibc declares POSIX functions
+  such as `fileno()` only then.
+- An `internal.h` header declares the functions that only the files of
+  its directory use.
+
+## Names
+
+Every global name of a library starts with the name of the library and
+`_`, for example `bazo_sbuf_add()`. Every macro in a header starts with
+the same name in capital letters, for example `BAZO_SBUF_INIT`.
+
+## Text
+
+- Strings are UTF-8, on every system.
+- Only the io and os modules of bazo call a C function that takes a
+  path or writes text, such as `fopen()` or `printf()`. Other code
+  calls io. There are two exceptions. The error module of bazo writes
+  its messages to stderr itself. The tests print their results with
+  `printf()` and remove their files with `remove()`.
+- The code works with bytes. It does not use `<ctype.h>`, because the
+  results of `isalpha()` and the other functions depend on the locale.
+
+## Errors
+
+- A function that can fail returns 0, or a negative error code of its
+  library, for example `BAZO_ENOMEM`. Results come back through pointer
+  arguments.
+- A function that returns a pointer returns NULL only when memory runs
+  out. A function that searches, such as `bazo_smap_get()`, also
+  returns NULL when it finds nothing.
+- On an error, a function leaves the content of its arguments as it
+  was, unless its header says otherwise.
+- A library does not stop the program. Only `wmain()` in the os module
+  of bazo calls `bazo_die()`, because nothing can take an error code
+  from it. `BAZO_BUG()` stops the program on a bug in ilaro itself.
+- `BAZO_MUST_CHECK` marks the functions whose result must be checked.
+  GCC and Clang warn when a caller ignores the result.
+- Every check is written out: an `if` after the call, or calls joined
+  with `||`. No macro hides a `return` or a `goto`.
+
+  ```c
+  if ((err = bazo_sbuf_addstr(&sb, dir)) ||
+      (err = bazo_sbuf_addch(&sb, '/')))
+  	return err;
+  ```
+
+## Threads
+
+- A library keeps no global state that changes: error codes are return
+  values, not a global like `errno`, and there are no static buffers
+  and no caches. So threads can use a library at the same time, each
+  with its own data.
+- A library has no locks. Two threads must not change the same data at
+  the same time, for example the same sbuf.
+
+## Documentation
+
+- In a header, every function, type and macro has a kernel-doc comment:
+  `/** name() - Short text.`, a `@name:` line for each argument, and a
+  `Return:` line.
+- Every module has a README.md: what the module is for, `Use` with a
+  short example, sections with the rules and details of the module, and
+  at the end `API` (the names, after "See `x.h`:") and `Uses` (the
+  modules it needs). A library without modules has one README.md of
+  the same form.
+- A library with modules has a README.md that lists the modules and
+  says how to use and build the library.
+- A README describes only its library or module. A rule for all code
+  goes into this file.
+- Comments are short and in plain English.
