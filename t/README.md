@@ -6,19 +6,19 @@ only a C compiler: no shell, no prove and no other tool.
 ## Run
 
 Build the program from the top directory of ilaro. It has every file
-of bazo, except `bazo/alloc/heap.c`, which `t/heap.c` replaces:
+of bazo, except `libs/bazo/alloc/heap.c`, which `t/heap.c` replaces:
 
 ```sh
-cc -std=c99 -I. -o t/test t/*.c \
-	$(ls bazo/*/*.c | grep -v -e '_win\.c$' -e '^bazo/alloc/heap\.c$')
+cc -std=c99 -Ilibs -o t/test t/*.c \
+	$(ls libs/bazo/*/*.c | grep -v -e '_win\.c$' -e '/alloc/heap\.c$')
 t/test
 ```
 
 With MinGW, for Windows:
 
 ```sh
-x86_64-w64-mingw32-gcc -std=c99 -municode -I. -o t/test.exe t/*.c \
-	$(ls bazo/*/*.c | grep -v -e '_posix\.c$' -e '^bazo/alloc/heap\.c$')
+x86_64-w64-mingw32-gcc -std=c99 -municode -Ilibs -o t/test.exe t/*.c \
+	$(ls libs/bazo/*/*.c | grep -v -e '_posix\.c$' -e '/alloc/heap\.c$')
 ```
 
 Without arguments, the program runs all tests. An argument selects a
@@ -72,8 +72,8 @@ hand.
 ## Out of memory
 
 `t/heap.c` has the same `bazo_malloc()`, `bazo_calloc()` and
-`bazo_realloc()` as `bazo/alloc/heap.c`, but `test_fail_alloc(n)` makes
-the n-th call from now return NULL:
+`bazo_realloc()` as `libs/bazo/alloc/heap.c`, but `test_fail_alloc(n)`
+makes the n-th call from now return NULL:
 
 ```c
 test_fail_alloc(1);

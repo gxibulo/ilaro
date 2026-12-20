@@ -1,6 +1,6 @@
 /*
- * The functions of bazo/alloc/heap.c, for the tests: test_fail_alloc() can
- * make a call return NULL.
+ * The functions of libs/bazo/alloc/heap.c, for the tests:
+ * test_fail_alloc() can make a call return NULL.
  */
 #include <stdlib.h>
 

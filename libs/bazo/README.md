@@ -17,8 +17,8 @@ its `.c` files and a README.
 
 ## Use
 
-Add the top directory of ilaro to the include path, and include a
-header by its path:
+Add the `libs` directory of ilaro to the include path, and include a
+header by its path from there:
 
 ```c
 #include "bazo/sbuf/sbuf.h"
@@ -29,13 +29,14 @@ A program defines `bazo_main()` instead of `main()`. See os.
 ## Build
 
 There is no build system yet. In the top directory of ilaro, compile
-every `bazo/*/*.c` file, except `*_win.c` files on other systems than
-Windows, and `*_posix.c` files on Windows:
+every `libs/bazo/*/*.c` file, except `*_win.c` files on other systems
+than Windows, and `*_posix.c` files on Windows:
 
 ```sh
-cc -std=c99 -I. -o prog prog.c $(ls bazo/*/*.c | grep -v '_win\.c$')
-x86_64-w64-mingw32-gcc -std=c99 -municode -I. -o prog.exe prog.c \
-	$(ls bazo/*/*.c | grep -v '_posix\.c$')
+cc -std=c99 -Ilibs -o prog prog.c \
+	$(ls libs/bazo/*/*.c | grep -v '_win\.c$')
+x86_64-w64-mingw32-gcc -std=c99 -municode -Ilibs -o prog.exe prog.c \
+	$(ls libs/bazo/*/*.c | grep -v '_posix\.c$')
 ```
 
 MinGW needs `-municode`, because os defines `wmain()`.
