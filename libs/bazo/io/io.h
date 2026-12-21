@@ -84,6 +84,20 @@ int bazo_fopen(FILE **fp, const char *path, const char *mode) BAZO_MUST_CHECK;
 int bazo_read_file(const char *path, struct bazo_sbuf *sb) BAZO_MUST_CHECK;
 
 /**
+ * bazo_write_file() - Write a whole file.
+ * @path: Path in UTF-8.
+ * @buf:  The bytes. It may be NULL when @len is 0.
+ * @len:  Number of bytes in @buf.
+ *
+ * The file is made when it does not exist, and replaced when it does. On
+ * an error, the file can be empty or have only a part of the bytes.
+ *
+ * Return: 0, or a BAZO_E* code.
+ */
+int bazo_write_file(const char *path, const void *buf, size_t len)
+	BAZO_MUST_CHECK;
+
+/**
  * enum bazo_stat_type - Type of a file.
  * @BAZO_STAT_OTHER: Not a regular file or a directory, for example a device.
  * @BAZO_STAT_FILE:  A regular file.

@@ -63,6 +63,28 @@ static void read_file(void)
 	remove("test-io.tmp");
 }
 
+static void write_file(void)
+{
+	struct bazo_sbuf sb = BAZO_SBUF_INIT;
+
+	check(!bazo_write_file("test-io.tmp", "a\nb\0c", 5));
+	/* Binary mode: "\n" is not written as "\r\n" on Windows. */
+	check(!bazo_read_file("test-io.tmp", &sb));
+	check(sb.len == 5 && !memcmp(sb.buf, "a\nb\0c", 5));
+	/* The file is replaced, also by a file without bytes. */
+	check(!bazo_write_file("test-io.tmp", "x", 1));
+	bazo_sbuf_setlen(&sb, 0);
+	check(!bazo_read_file("test-io.tmp", &sb) && !strcmp(sb.buf, "x"));
+	check(!bazo_write_file("test-io.tmp", NULL, 0));
+	bazo_sbuf_setlen(&sb, 0);
+	check(!bazo_read_file("test-io.tmp", &sb) && !sb.len);
+	/* A directory that does not exist, and a path that is a directory. */
+	check(bazo_write_file("test-io.missing/x", "x", 1) == BAZO_ENOENT);
+	check(bazo_write_file(".", "x", 1) < 0);
+	bazo_sbuf_release(&sb);
+	remove("test-io.tmp");
+}
+
 static void stat_file(void)
 {
 	time_t now = time(NULL);
@@ -83,5 +105,6 @@ void test_io(void)
 {
 	test("io/print", print);
 	test("io/read_file", read_file);
+	test("io/write_file", write_file);
 	test("io/stat_file", stat_file);
 }

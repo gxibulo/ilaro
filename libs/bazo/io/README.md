@@ -61,6 +61,8 @@ program exits.
 - `bazo_fopen()` opens a file in binary mode on every system, so "\n" is
   never written as "\r\n" on Windows.
 - `bazo_read_file()` adds the content of a file to an sbuf.
+- `bazo_write_file()` writes bytes to a file. It makes the file when it
+  does not exist, and replaces it when it does.
 - `bazo_stat()` gives the type, the size and the time of the last change
   of a file. It follows symbolic links. The time is in seconds and
   nanoseconds, as in `struct timespec`, with 64-bit seconds on every
@@ -79,7 +81,7 @@ example, `ERROR_SHARING_VIOLATION` becomes `BAZO_EACCES`.
 |---|---|
 | `print.c` | `bazo_printf()` and `bazo_fprintf()` |
 | `print_posix.c`, `print_win.c` | `bazo_vfprintf()` and `bazo_fputs()` |
-| `file.c` | `bazo_read_file()` |
+| `file.c` | `bazo_read_file()` and `bazo_write_file()` |
 | `file_posix.c`, `file_win.c` | `bazo_fopen()` and `bazo_stat()` |
 
 The build compiles a `*_win.c` file only on Windows and a `*_posix.c`
@@ -114,6 +116,7 @@ See `io.h`:
 - `bazo_fputs()`
 - `bazo_fopen()`
 - `bazo_read_file()`
+- `bazo_write_file()`
 - `bazo_stat()`
 
 ## Uses

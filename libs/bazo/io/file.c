@@ -32,3 +32,19 @@ int bazo_read_file(const char *path, struct bazo_sbuf *sb)
 	sb->buf[sb->len] = '\0';
 	return 0;
 }
+
+int bazo_write_file(const char *path, const void *buf, size_t len)
+{
+	FILE *fp;
+	int err = bazo_fopen(&fp, path, "w");
+
+	if (err)
+		return err;
+	errno = 0;
+	if (len && fwrite(buf, 1, len, fp) != len)
+		err = bazo_error_from_errno(errno);
+	/* The last bytes are written here, so this can fail too. */
+	if (fclose(fp) && !err)
+		err = bazo_error_from_errno(errno);
+	return err;
+}
