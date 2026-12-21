@@ -9,6 +9,7 @@ its `.c` files and a README.
 | `compiler` | Macros for the attributes of GCC, Clang and MSVC |
 | `error` | Error codes, `bazo_strerror()`, `bazo_die()` and `BAZO_BUG()` |
 | `io` | Text output and files, with UTF-8 paths on every system |
+| `list` | A doubly linked list, with the links inside its entries |
 | `os` | The start of the program: `bazo_main()` |
 | `sbuf` | A string buffer that grows |
 | `smap` | A hash map from a string to a pointer |
@@ -58,8 +59,8 @@ error. bazo does not stop the program. Only `wmain()` in os calls
 
 - bazo keeps no global state that changes. So threads can use it at
   the same time, each with its own data.
-- Two threads must not change the same sbuf, svec or smap at the same
-  time.
+- Two threads must not change the same sbuf, svec, smap or list at the
+  same time.
 - `bazo_die()` formats its message on the stack. If two threads call it
   at the same time, both call `exit()`, and C99 does not define what
   happens then (7.20.4.3).

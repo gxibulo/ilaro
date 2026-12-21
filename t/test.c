@@ -57,6 +57,7 @@ int bazo_main(int argc, char **argv)
 	test_arbo();
 	test_error();
 	test_io();
+	test_list();
 	test_sbuf();
 	test_smap();
 	test_svec();
