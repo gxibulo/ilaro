@@ -12,8 +12,6 @@
 #include "bazo/sbuf/sbuf.h"
 #include "bazo/svec/svec.h"
 
-#define NONE ((size_t)-1)
-
 /* Where a lookup or an expression is written. */
 struct place {
 	const struct arbo_node *block;
@@ -23,16 +21,16 @@ struct place {
 
 /* What one evaluation knows about an `if`. */
 struct memo {
-	const struct arbo_if *stmt;
-	size_t tested;	/* number of branches whose expression was tested */
-	size_t taken;	/* the branch that counts, or NONE: not found yet */
+	const struct arbo_item *stmt;
+	const struct arbo_item *next;	/* the first branch not tested yet */
+	const struct arbo_item *taken;	/* the branch that counts, or NULL */
 };
 
 /*
  * One evaluation. memo[d] is for the `if` at depth d around the line that
- * was tested last. The lines come in the order of parsing, so an `if`
- * that is not around a line is never around a later line. So each `if` is
- * tested only once.
+ * was tested last. The lines come in the order of the document, so an
+ * `if` that is not around a line is never around a later line. So each
+ * `if` is tested only once.
  */
 struct state {
 	const struct arbo_ctx *ctx;
@@ -435,27 +433,28 @@ static int number(const struct arbo_ctx *ctx, const struct place *pl,
  * Is `branch` the branch of the `if` in m that counts? The branches before
  * it are tested first, each only once.
  */
-static int test(struct state *e, struct memo *m, size_t branch, int *out)
+static int test(struct state *e, struct memo *m,
+		const struct arbo_item *branch, int *out)
 {
-	const struct arbo_branch *b;
+	const struct arbo_item *b;
 	struct place pl;
 	int64_t n;
 	int err;
 
-	while (m->taken == NONE && m->tested <= branch) {
-		b = &m->stmt->branches[m->tested];
+	while (!m->taken && m->next && m->next->key <= branch->key) {
+		b = m->next;
 		n = 1;	/* `else` */
-		if (b->expr) {
-			pl.block = m->stmt->block;
-			pl.file = m->stmt->file;
+		if (b->cond) {
+			pl.block = b->block;
+			pl.file = b->file->name;
 			pl.lineno = b->lineno;
-			err = number(e->ctx, &pl, b->expr, &n);
+			err = number(e->ctx, &pl, b->cond, &n);
 			if (err)
 				return err;
 		}
 		if (n)
-			m->taken = m->tested;
-		m->tested++;
+			m->taken = b;
+		m->next = arbo_next(b);
 	}
 	*out = m->taken == branch;
 	return 0;
@@ -466,34 +465,33 @@ static int test(struct state *e, struct memo *m, size_t branch, int *out)
  * statements are tested from the outer one to the inner one, up to the
  * first one that drops the line.
  */
-static int kept(struct state *e, const struct arbo_line *line, int *out)
+static int kept(struct state *e, const struct arbo_item *item, int *out)
 {
-	const struct arbo_if *stmt;
-	size_t depth;
-	size_t branch;
+	const struct arbo_item *branches[ARBO_MAX_DEPTH];
+	const struct arbo_item *it;
+	size_t nr = 0;
 	size_t d;
-	size_t i;
 	int err;
 
 	*out = 1;
-	if (!line->cond)
-		return 0;
-	depth = line->cond->depth;
-	for (d = 0; d <= depth; d++) {
-		/* The `if` at depth d around the line, and the branch. */
-		stmt = line->cond;
-		branch = line->branch;
-		for (i = depth; i > d; i--) {
-			branch = stmt->up_branch;
-			stmt = stmt->up;
-		}
-		if (d >= e->nr || e->memo[d].stmt != stmt) {
-			e->memo[d].stmt = stmt;
-			e->memo[d].tested = 0;
-			e->memo[d].taken = NONE;
+	/* The branches around the line, the inner one first. */
+	for (it = item->parent; it; it = it->parent) {
+		if (it->kind != ARBO_BRANCH)
+			continue;
+		if (nr >= ARBO_MAX_DEPTH)
+			BAZO_BUG("more than %d 'if' statements inside each "
+				 "other", ARBO_MAX_DEPTH);
+		branches[nr++] = it;
+	}
+	for (d = 0; d < nr; d++) {
+		it = branches[nr - 1 - d];
+		if (d >= e->nr || e->memo[d].stmt != it->parent) {
+			e->memo[d].stmt = it->parent;
+			e->memo[d].next = arbo_first(it->parent);
+			e->memo[d].taken = NULL;
 			e->nr = d + 1;
 		}
-		err = test(e, &e->memo[d], branch, out);
+		err = test(e, &e->memo[d], it, out);
 		if (err || !*out)
 			return err;
 	}
@@ -501,10 +499,10 @@ static int kept(struct state *e, const struct arbo_line *line, int *out)
 }
 
 /* Add the words of a value line to `words`, after the lookups. */
-static int add_words(const struct arbo_ctx *ctx, const struct arbo_line *line,
+static int add_words(const struct arbo_ctx *ctx, const struct arbo_item *line,
 		     struct bazo_svec *words)
 {
-	struct place pl = { line->block, line->file, line->lineno };
+	struct place pl = { line->block, line->file->name, line->lineno };
 	const struct arbo_piece *pc = line->pieces;
 	struct bazo_sbuf sb = BAZO_SBUF_INIT;
 	size_t i;
@@ -535,173 +533,220 @@ static int add_words(const struct arbo_ctx *ctx, const struct arbo_line *line,
 int arbo_eval(const struct arbo_node *node, const struct arbo_ctx *ctx,
 	      struct arbo_values *out)
 {
-	const struct arbo_line *line;
+	const struct arbo_item *line;
 	size_t nr = out->nr;
 	struct state e;
-	size_t i;
 	int keep;
 	int err = 0;
 
 	e.ctx = ctx;
 	e.nr = 0;
-	for (i = 0; !err && node && i < node->nr_values; i++) {
-		line = node->values[i];
+	if (!node)
+		return 0;
+	ARBO_FOR_EACH_VALUE(line, node) {
 		err = kept(&e, line, &keep);
-		if (err || !keep)
+		if (err)
+			break;
+		if (!keep)
 			continue;
 		err = BAZO_ALLOC_GROW(out->v, out->nr + 1, out->alloc);
 		if (err)
 			break;
 		bazo_svec_init(&out->v[out->nr].words);
-		out->v[out->nr].line = line;
+		out->v[out->nr].item = line;
 		out->nr++;
 		err = add_words(ctx, line, &out->v[out->nr - 1].words);
+		if (err)
+			break;
 	}
 	if (err)
 		cut_values(out, nr);
 	return err;
 }
 
+/* Add the place of a line to sb: "file:line", or "file" without a number. */
+static int add_place(struct bazo_sbuf *sb, const struct arbo_item *line)
+{
+	if (!line->lineno)
+		return bazo_sbuf_addstr(sb, line->file->name);
+	return bazo_sbuf_addf(sb, "%s:%" PRIuMAX, line->file->name,
+			      (uintmax_t)line->lineno);
+}
+
 int arbo_eval_one(const struct arbo_node *node,
 		  const struct arbo_ctx *ctx, struct bazo_svec *words,
-		  const struct arbo_line **line)
+		  const struct arbo_item **item)
 {
-	const struct arbo_line *first = NULL;
+	const struct arbo_item *first = NULL;
 	struct bazo_sbuf path = BAZO_SBUF_INIT;
-	const struct arbo_line *l;
+	struct bazo_sbuf where = BAZO_SBUF_INIT;
+	const struct arbo_item *line;
 	size_t nr = words->nr;
 	struct place pl;
 	struct state e;
-	size_t i;
 	int keep;
 	int err = 0;
 
 	e.ctx = ctx;
 	e.nr = 0;
-	for (i = 0; !err && node && i < node->nr_values; i++) {
-		l = node->values[i];
-		err = kept(&e, l, &keep);
-		if (err || !keep)
+	if (!node) {
+		if (item)
+			*item = NULL;
+		return 0;
+	}
+	ARBO_FOR_EACH_VALUE(line, node) {
+		err = kept(&e, line, &keep);
+		if (err)
+			break;
+		if (!keep)
 			continue;
-		if (!first) {
-			first = l;
-			err = add_words(ctx, l, words);
-			continue;
+		if (first) {
+			pl.block = line->block;
+			pl.file = line->file->name;
+			pl.lineno = line->lineno;
+			if (!(err = arbo_path(node, &path)) &&
+			    !(err = add_place(&where, first)))
+				err = error(ctx, &pl, "second value of '%s'; "
+					    "the first one is at %s",
+					    path.buf, where.buf);
+			break;
 		}
-		pl.block = l->block;
-		pl.file = l->file;
-		pl.lineno = l->lineno;
-		err = arbo_path(node, &path);
-		if (!err)
-			err = error(ctx, &pl, "second value of '%s'; the first "
-				    "one is at %s:%" PRIuMAX, path.buf,
-				    first->file, (uintmax_t)first->lineno);
+		first = line;
+		err = add_words(ctx, line, words);
+		if (err)
+			break;
 	}
 	bazo_sbuf_release(&path);
+	bazo_sbuf_release(&where);
 	if (err)
 		cut_words(words, nr);
-	else if (line)
-		*line = first;
+	else if (item)
+		*item = first;
 	return err;
 }
 
+/* Memory that arbo_eval_tree() uses again for each line. */
+struct scratch {
+	struct bazo_svec words;
+	struct arbo_piece *pieces;
+	size_t alloc;
+};
+
 /*
- * Find or make the node of `out` for the node `src` of the other tree.
- * map has the node of `out` for each node of the other tree, or NULL.
- * `path` is memory for the nodes that `out` does not have yet.
+ * Add a kept value line or block of a tree to `dst`, which is a file or a
+ * block of the other tree. A value gets its words, after the lookups.
  */
-static int map_node(struct arbo *out, struct arbo_node **map,
-		    const struct arbo_node *src,
-		    const struct arbo_node ***path, size_t *alloc,
-		    struct arbo_node **res)
+static int copy_line(const struct arbo_ctx *ctx, const struct arbo_item *line,
+		     struct arbo_item *dst, struct scratch *tmp,
+		     struct arbo_item **out)
 {
 	const struct arbo_node *n;
+	struct arbo_item *it;
 	size_t nr = 0;
+	size_t i;
 	int err;
 
-	for (n = src; !map[n->id]; n = n->parent) {
-		err = BAZO_ALLOC_GROW(*path, nr + 1, *alloc);
-		if (err)
-			return err;
-		(*path)[nr++] = n;
+	/* The levels of the name: the nodes from the block to the line. */
+	for (n = line->node; n != line->block; n = n->parent)
+		nr++;
+	err = BAZO_ALLOC_GROW(tmp->pieces, nr, tmp->alloc);
+	if (err)
+		return err;
+	i = nr;
+	for (n = line->node; n != line->block; n = n->parent) {
+		i--;
+		tmp->pieces[i].s = n->name;
+		tmp->pieces[i].len = strlen(n->name);
+		tmp->pieces[i].flags = 0;
 	}
-	while (nr) {
-		n = (*path)[--nr];
-		err = arbo_get_child(out, map[n->parent->id], n->name,
-				     &map[n->id]);
-		if (err)
-			return err;
+	err = arbo_item_add(dst, NULL, line->kind, tmp->pieces, nr, &it);
+	if (err)
+		return err;
+	it->lineno = line->lineno;
+	*out = it;
+	if (line->kind != ARBO_VALUE)
+		return 0;
+
+	cut_words(&tmp->words, 0);
+	err = add_words(ctx, line, &tmp->words);
+	if (!err)
+		err = BAZO_ALLOC_GROW(tmp->pieces, tmp->words.nr, tmp->alloc);
+	if (err)
+		return err;
+	for (i = 0; i < tmp->words.nr; i++) {
+		tmp->pieces[i].s = tmp->words.v[i];
+		tmp->pieces[i].len = strlen(tmp->words.v[i]);
+		tmp->pieces[i].flags = ARBO_PIECE_WORD;
 	}
-	*res = map[src->id];
-	return 0;
+	it->is_text = line->is_text;
+	return arbo_item_set_pieces(it, tmp->pieces, tmp->words.nr);
+}
+
+/* Add a file to `out`, with the kept value lines and blocks of `file`. */
+static int eval_file(struct state *e, const struct arbo_item *file,
+		     struct arbo *out, struct scratch *tmp)
+{
+	const struct arbo_item *it = file;
+	const struct arbo_item *x;
+	struct arbo_item *copy = NULL;
+	struct arbo_item *dst;	/* gets the lines that are in `it` */
+	int in;
+	int err;
+
+	err = arbo_file_add(out, file->name, &dst);
+	if (err)
+		return err;
+	for (;;) {
+		/* The items in `it` count, unless `it` is a dropped line. */
+		in = 1;
+		if (it->kind == ARBO_VALUE || it->kind == ARBO_BLOCK) {
+			err = kept(e, it, &in);
+			if (!err && in)
+				err = copy_line(e->ctx, it, dst, tmp, &copy);
+			if (err)
+				return err;
+			if (in && it->kind == ARBO_BLOCK)
+				dst = copy;
+		}
+		x = in ? arbo_first(it) : NULL;
+		if (x) {
+			it = x;
+			continue;
+		}
+		/* The item ends, and so does each item that it is last in. */
+		if (in && it->kind == ARBO_BLOCK)
+			dst = dst->parent;
+		while (it != file && !(x = arbo_next(it))) {
+			it = it->parent;
+			if (it->kind == ARBO_BLOCK)
+				dst = dst->parent;
+		}
+		if (it == file)
+			return 0;
+		it = x;
+	}
 }
 
 int arbo_eval_tree(const struct arbo *t,
 		   const struct arbo_ctx *ctx, struct arbo *out)
 {
-	const struct arbo_node **path = NULL;
-	struct arbo_piece *pieces = NULL;
-	struct bazo_svec words = BAZO_SVEC_INIT;
-	struct arbo_node **map = NULL;
-	const struct arbo_line *line;
-	const char *file = NULL;
-	struct arbo_mark mark;
-	struct arbo_line tmpl;
-	size_t alloc_pieces = 0;
-	size_t alloc_path = 0;
+	struct scratch tmp = { BAZO_SVEC_INIT, NULL, 0 };
+	size_t nr_files = out->nr_files;
+	const struct arbo_item *file;
 	struct state e;
-	size_t i;
-	size_t j;
-	int keep;
-	int err;
+	int err = 0;
 
-	err = arbo_start(out, &mark);
-	if (err)
-		return err;
-	if (t->nr_nodes) {
-		map = bazo_calloc(t->nr_nodes, sizeof(*map));
-		if (!map)
-			return ARBO_ENOMEM;
-		map[0] = out->root;
-	}
-	memset(&tmpl, 0, sizeof(tmpl));
 	e.ctx = ctx;
 	e.nr = 0;
-	for (i = 0; !err && i < t->nr_lines; i++) {
-		line = t->lines[i];
-		err = kept(&e, line, &keep);
-		if (err || !keep)
-			continue;
-		/* Each file name is added once: its lines are in a row. */
-		if (!tmpl.file || line->file != file)
-			err = arbo_add_file(out, line->file, &tmpl.file);
-		file = line->file;
-		tmpl.lineno = line->lineno;
-		tmpl.is_block = line->is_block;
-		cut_words(&words, 0);
-		if (!err)
-			err = map_node(out, map, line->node, &path,
-				       &alloc_path, &tmpl.node);
-		if (!err)
-			err = map_node(out, map, line->block, &path,
-				       &alloc_path, &tmpl.block);
-		if (!err)
-			err = add_words(ctx, line, &words);
-		if (!err)
-			err = BAZO_ALLOC_GROW(pieces, words.nr, alloc_pieces);
-		for (j = 0; !err && j < words.nr; j++) {
-			pieces[j].s = words.v[j];
-			pieces[j].len = strlen(words.v[j]);
-			pieces[j].flags = ARBO_PIECE_WORD;
-		}
-		if (!err)
-			err = arbo_add_line(out, &tmpl, pieces, words.nr);
+	ARBO_FOR_EACH_FILE(file, t) {
+		err = eval_file(&e, file, out, &tmp);
+		if (err)
+			break;
 	}
-	if (err)
-		arbo_undo(out, &mark);
-	bazo_svec_release(&words);
-	free(pieces);
-	free(path);
-	free(map);
+	/* On an error, the new files go away, the last one first. */
+	while (err && out->nr_files > nr_files)
+		arbo_file_remove(out, arbo_last_file(out));
+	bazo_svec_release(&tmp.words);
+	free(tmp.pieces);
 	return err;
 }

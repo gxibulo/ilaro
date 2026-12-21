@@ -4,22 +4,14 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "bazo/alloc/alloc.h"
 #include "arbo/arbo.h"
 #include "arbo/internal.h"
+#include "bazo/alloc/alloc.h"
 #include "bazo/compiler/compiler.h"
 #include "bazo/error/error.h"
 #include "bazo/sbuf/sbuf.h"
 
 #define NONE ((size_t)-1)
-
-/* An open block or an open `if`. */
-struct frame {
-	struct arbo_if *stmt;	/* the `if`, or NULL for a block */
-	struct arbo_node *block;	/* the block around this frame */
-	size_t lineno;			/* the line that opened it */
-	int has_else;
-};
 
 /* A node of an expression, before the expression gets its memory. */
 struct enode {
@@ -32,17 +24,20 @@ struct enode {
 };
 
 struct parser {
-	struct arbo *t;
-	const char *file;
+	const char *file;		/* name of the file, for the messages */
 	size_t lineno;
 	struct bazo_sbuf *msg;
+	int numbered;			/* the items get their line numbers */
 
-	struct arbo_node *block;	/* the block of the next line */
-	struct arbo_if *cond;	/* the `if` around the next line */
-	size_t branch;			/* the branch of cond */
-	struct frame *frames;
-	size_t nr_frames;
-	size_t alloc_frames;
+	struct arbo_item *base;		/* gets the items of the text */
+	struct arbo_item *before;	/* the item of base after them */
+	size_t added;			/* number of items that base got */
+	struct arbo_item *cur;		/* holds the next line */
+	size_t depth;			/* number of `if`s around cur */
+	/* The lines that opened the blocks and `if`s from base to cur. */
+	size_t *opened;
+	size_t nr_opened;
+	size_t alloc_opened;
 
 	/*
 	 * The parts of the line that is parsed now. reserve() makes room for
@@ -57,10 +52,12 @@ struct parser {
 	struct enode *nodes;
 	size_t nr_nodes;
 	size_t alloc_nodes;
+	char *expr;			/* the expression, as arbo writes it */
+	size_t expr_len;
+	size_t alloc_expr;
 
 	/* A value line without words. Text lines can follow it. */
-	struct arbo_node *pending;
-	size_t pending_lineno;
+	struct arbo_item *pending;
 	struct bazo_sbuf text;
 	int has_text;
 };
@@ -100,13 +97,19 @@ static const char *skip(const char *s, const char *end)
 
 /*
  * Is the rest of the line empty, or a comment? A comment needs a space or
- * a tab before its '#'.
+ * a tab before its '#'. *comment gets the '#', or NULL.
  */
-static int tail(const char *s, const char *end)
+static int tail(const char *s, const char *end, const char **comment)
 {
 	const char *q = skip(s, end);
 
-	return q == end || (*q == '#' && q > s);
+	*comment = NULL;
+	if (q == end)
+		return 1;
+	if (*q != '#' || q == s)
+		return 0;
+	*comment = q;
+	return 1;
 }
 
 /* The text for a byte in a message. buf has 12 bytes. */
@@ -116,9 +119,9 @@ static const char *show(char c, char *buf)
 	unsigned char u = (unsigned char)c;
 
 	if (c == ' ')
-		return "a space";
+		return "space";
 	if (c == '\t')
-		return "a tab";
+		return "tab";
 	if (c == '\'')
 		return "\"'\"";
 	if (u > 0x20 && u < 0x7f) {
@@ -154,15 +157,22 @@ static int reserve(struct parser *p, size_t n)
 {
 	int err;
 
-	if (n > SIZE_MAX / 2 - 1)
+	if (n > SIZE_MAX / 3 - 1)
 		return ARBO_ENOMEM;
-	/* Each piece has at least one byte of the line, and a 0 byte. */
+	/*
+	 * Each piece and each node has at least one byte of the line, and a
+	 * piece has a 0 byte. An operator of an expression is written with a
+	 * space on each side.
+	 */
 	if ((err = BAZO_ALLOC_GROW(p->buf, 2 * n + 2, p->alloc_buf)) ||
-	    (err = BAZO_ALLOC_GROW(p->pieces, n + 1, p->alloc_pieces)))
+	    (err = BAZO_ALLOC_GROW(p->pieces, n + 1, p->alloc_pieces)) ||
+	    (err = BAZO_ALLOC_GROW(p->nodes, n + 1, p->alloc_nodes)) ||
+	    (err = BAZO_ALLOC_GROW(p->expr, 3 * n + 1, p->alloc_expr)))
 		return err;
 	p->len = 0;
 	p->nr_pieces = 0;
 	p->nr_nodes = 0;
+	p->expr_len = 0;
 	return 0;
 }
 
@@ -206,9 +216,18 @@ static void add_text(struct parser *p, size_t first, const char *s, size_t n)
 	add_bytes(p, s, n);
 }
 
+/* Add bytes to the expression, as it is written to a file. */
+static void add_expr(struct parser *p, const char *s, size_t n)
+{
+	if (n >= p->alloc_expr - p->expr_len)
+		BAZO_BUG("no room for %" PRIuMAX " bytes", (uintmax_t)n);
+	memcpy(p->expr + p->expr_len, s, n);
+	p->expr_len += n;
+}
+
 /*
  * Parse `\` and the character after it. *sp points to the `\` and moves
- * after the character, and *c gets the character.
+ * after the character, and *c gets the byte that the two stand for.
  */
 static int escape(struct parser *p, const char **sp, const char *end, char *c)
 {
@@ -216,11 +235,18 @@ static int escape(struct parser *p, const char **sp, const char *end, char *c)
 
 	if (s == end)
 		return error(p, "'\\' at the end of the line");
-	if (is_alnum(*s))
-		return error(p, "'\\%c' has no meaning; '\\' stands only "
-			     "before a character that is not a letter or a "
-			     "digit", *s);
-	*c = *s;
+	if (*s == 'n')
+		*c = '\n';
+	else if (*s == 'r')
+		*c = '\r';
+	else if (*s == 't')
+		*c = '\t';
+	else if (is_alnum(*s))
+		return error(p, "'\\%c' is not an escape; '\\' stands before "
+			     "'n', 'r' or 't', or before a character that is "
+			     "not a letter or a digit", *s);
+	else
+		*c = *s;
 	*sp = s + 1;
 	return 0;
 }
@@ -348,14 +374,16 @@ static int word(struct parser *p, const char **sp, const char *end)
 	else if (p->nr_pieces == first + 1 && !quotes &&
 		 (p->pieces[first].flags & ARBO_PIECE_LOOKUP))
 		p->pieces[first].flags |= ARBO_PIECE_LONE;
+	if (quotes)
+		p->pieces[first].flags |= ARBO_PIECE_QUOTED;
 	*sp = s;
 	return 0;
 }
 
 /*
- * Parse the name at the start of a line: each level becomes a piece. *sp
- * moves after the name. *plain is 1 when the name is one level without
- * quotes, so it can be a keyword.
+ * Parse a name: each level becomes a piece. *sp moves after the name.
+ * *plain is 1 when the name is one level without quotes, so it can be a
+ * keyword.
  */
 static int parse_name(struct parser *p, const char **sp, const char *end,
 		      int *plain)
@@ -396,6 +424,8 @@ static int parse_name(struct parser *p, const char **sp, const char *end,
 			if (q == s && p->nr_pieces > 1)
 				return error(p, "'.' without a name level "
 					     "after it");
+			if (q == s && s == end)
+				return error(p, "empty name");
 			if (q == s)
 				return error(p, "unexpected %s at the start of "
 					     "the line", show(*s, tmp));
@@ -411,58 +441,71 @@ static int parse_name(struct parser *p, const char **sp, const char *end,
 	return 0;
 }
 
-/* Find or make the node of the name in the pieces, and drop the pieces. */
-static int resolve(struct parser *p, struct arbo_node **out)
+/* The item in cur that the next item goes after, or NULL. */
+static struct arbo_item *place(const struct parser *p)
 {
-	struct arbo_node *node = p->block;
-	size_t i;
+	if (p->cur == p->base && p->before)
+		return arbo_prev(p->before);
+	return arbo_last(p->cur);
+}
+
+/* Add an item at the place where the parser is now. */
+static int add_item(struct parser *p, enum arbo_kind kind,
+		    const struct arbo_piece *levels, size_t nr,
+		    struct arbo_item **out)
+{
+	struct arbo_item *before = p->cur == p->base ? p->before : NULL;
 	int err;
 
-	for (i = 0; i < p->nr_pieces; i++) {
-		err = arbo_get_child(p->t, node, p->pieces[i].s, &node);
-		if (err)
-			return err;
-	}
-	p->len = 0;
-	p->nr_pieces = 0;
-	*out = node;
+	err = arbo_item_add(p->cur, before, kind, levels, nr, out);
+	if (err)
+		return err;
+	if (p->numbered)
+		(*out)->lineno = p->lineno;
+	if (p->cur == p->base)
+		p->added++;
 	return 0;
 }
 
-/* Add a line of the node, at the place where the parser is now. */
-static int add_line(struct parser *p, struct arbo_node *node,
-		    size_t lineno, int is_block,
-		    const struct arbo_piece *pieces, size_t nr)
+/*
+ * Keep the comment that starts at `s` as a comment of the item. s points
+ * to the `#`, or it is NULL when the line has no comment. One space after
+ * the `#` and the spaces at the end are not part of the text.
+ */
+static int keep_comment(struct arbo_item *it, int at_end, const char *s,
+			const char *end)
 {
-	struct arbo_line line;
+	int tight;
 
-	memset(&line, 0, sizeof(line));
-	line.file = p->file;
-	line.lineno = lineno;
-	line.node = node;
-	line.block = p->block;
-	line.is_block = is_block;
-	line.cond = p->cond;
-	line.branch = p->branch;
-	return arbo_add_line(p->t, &line, pieces, nr);
+	if (!s)
+		return 0;
+	s++;
+	tight = s < end && *s != ' ';
+	if (!tight && s < end)
+		s++;
+	while (end > s && is_space(end[-1]))
+		end--;
+	return arbo_item_set_comment(it, at_end, s, (size_t)(end - s),
+				     tight && end > s);
 }
 
-/* Add the value line without words that waits for its text lines. */
+/* Give the value line without words its text lines, or no words. */
 static int flush(struct parser *p)
 {
-	struct arbo_node *node = p->pending;
+	struct arbo_item *it = p->pending;
 	struct arbo_piece piece;
 
-	if (!node)
+	if (!it)
 		return 0;
 	p->pending = NULL;
 	if (!p->has_text)
-		return add_line(p, node, p->pending_lineno, 0, NULL, 0);
+		return arbo_item_set_pieces(it, NULL, 0);
 	/* The text lines are one word. */
 	piece.s = p->text.buf;
 	piece.len = p->text.len;
 	piece.flags = ARBO_PIECE_WORD;
-	return add_line(p, node, p->pending_lineno, 0, &piece, 1);
+	it->is_text = 1;
+	return arbo_item_set_pieces(it, &piece, 1);
 }
 
 /* A text line: s points after the `|`. */
@@ -481,53 +524,80 @@ static int text_line(struct parser *p, const char *s, const char *end)
 	return bazo_sbuf_add(&p->text, s, (size_t)(end - s));
 }
 
-/* Remember an open block, or an open `if` when stmt is not NULL. */
-static int push(struct parser *p, struct arbo_if *stmt)
+/* An empty line. A row of empty lines is one item. */
+static int blank_line(struct parser *p)
 {
-	struct frame *f;
+	const struct arbo_item *prev = place(p);
+	struct arbo_item *it;
+
+	if (prev && prev->kind == ARBO_BLANK)
+		return 0;
+	return add_item(p, ARBO_BLANK, NULL, 0, &it);
+}
+
+/* A comment line: s points to the `#`. */
+static int comment_line(struct parser *p, const char *s, const char *end)
+{
+	struct arbo_item *it;
 	int err;
 
-	err = BAZO_ALLOC_GROW(p->frames, p->nr_frames + 1, p->alloc_frames);
+	err = add_item(p, ARBO_COMMENT, NULL, 0, &it);
 	if (err)
 		return err;
-	f = &p->frames[p->nr_frames++];
-	f->stmt = stmt;
-	f->block = p->block;
-	f->lineno = p->lineno;
-	f->has_else = 0;
+	return keep_comment(it, 0, s, end);
+}
+
+/* Remember the line that opens a block or an `if`. */
+static int push(struct parser *p)
+{
+	int err;
+
+	err = BAZO_ALLOC_GROW(p->opened, p->nr_opened + 1, p->alloc_opened);
+	if (err)
+		return err;
+	p->opened[p->nr_opened++] = p->lineno;
 	return 0;
 }
 
-/* A block line `name {` of the node. */
-static int open_block(struct parser *p, struct arbo_node *node)
+/*
+ * A block line `name {`: the levels of the name are the pieces, and
+ * `comment` is the comment after the `{`, or NULL.
+ */
+static int open_block(struct parser *p, const char *comment, const char *end)
 {
+	struct arbo_item *it;
 	int err;
 
-	if ((err = add_line(p, node, p->lineno, 1, NULL, 0)) ||
-	    (err = push(p, NULL)))
+	if ((err = push(p)) ||
+	    (err = add_item(p, ARBO_BLOCK, p->pieces, p->nr_pieces, &it)) ||
+	    (err = keep_comment(it, 0, comment, end)))
 		return err;
-	p->block = node;
+	p->cur = it;
 	return 0;
 }
 
 /* A `}` line: s points after the `}`. */
 static int close_block(struct parser *p, const char *s, const char *end)
 {
-	struct frame *f;
-	size_t i;
+	const char *comment;
+	struct arbo_item *it;
+	int err;
 
-	if (!tail(s, end))
+	if (!tail(s, end, &comment))
 		return error(p, "only a comment can follow '}'");
-	for (i = p->nr_frames; i > 0 && p->frames[i - 1].stmt; i--)
+	for (it = p->cur; it != p->base && it->kind != ARBO_BLOCK;
+	     it = it->parent)
 		;
-	if (!i)
+	if (it == p->base)
 		return error(p, "'}' without a block");
-	f = &p->frames[p->nr_frames - 1];
-	if (f->stmt)
+	if (it != p->cur)
 		return error(p, "'}' before the 'endif' of the 'if' of line %"
-			     PRIuMAX, (uintmax_t)f->lineno);
-	p->block = f->block;
-	p->nr_frames--;
+			     PRIuMAX, (uintmax_t)p->opened[p->nr_opened - 1]);
+	err = keep_comment(it, 1, comment, end);
+	if (err)
+		return err;
+	p->cur = it->parent;
+	p->nr_opened--;
 	return 0;
 }
 
@@ -623,6 +693,7 @@ static int primary(struct parser *p, const char **sp, const char *end,
 		if (depth >= ARBO_MAX_DEPTH)
 			return error(p, "more than %d '(' and '!' inside each "
 				     "other", ARBO_MAX_DEPTH);
+		add_expr(p, "(", 1);
 		s = skip(s + 1, end);
 		err = chain(p, &s, end, depth + 1, ARBO_OP_OR, out);
 		if (err)
@@ -630,6 +701,7 @@ static int primary(struct parser *p, const char **sp, const char *end,
 		s = skip(s, end);
 		if (s == end || *s != ')')
 			return error(p, "'(' without ')'");
+		add_expr(p, ")", 1);
 		*sp = s + 1;
 		return 0;
 	}
@@ -663,6 +735,8 @@ static int primary(struct parser *p, const char **sp, const char *end,
 	}
 	if (err)
 		return err;
+	/* An operand is written as it is in the line. */
+	add_expr(p, *sp, (size_t)(s - *sp));
 	node = new_node(p, ARBO_OP_OPERAND);
 	p->nodes[node].lone = lone;
 	p->nodes[node].piece = first;
@@ -692,6 +766,7 @@ static int term(struct parser *p, const char **sp, const char *end,
 		if (depth >= ARBO_MAX_DEPTH)
 			return error(p, "more than %d '(' and '!' inside each "
 				     "other", ARBO_MAX_DEPTH);
+		add_expr(p, "!", 1);
 		s = skip(s + 1, end);
 		if (s < end && *s == '!')
 			err = term(p, &s, end, depth + 1, &a);
@@ -715,7 +790,11 @@ static int term(struct parser *p, const char **sp, const char *end,
 		return err;
 	op = cmpop(skip(s, end), end, &n);
 	if (op) {
-		s = skip(skip(s, end) + n, end);
+		s = skip(s, end);
+		add_expr(p, " ", 1);
+		add_expr(p, s, n);
+		add_expr(p, " ", 1);
+		s = skip(s + n, end);
 		err = primary(p, &s, end, depth, &b);
 		if (err)
 			return err;
@@ -760,6 +839,7 @@ static int chain(struct parser *p, const char **sp, const char *end,
 		q = skip(*sp, end);
 		if (end - q < 2 || q[0] != c || q[1] != c)
 			break;
+		add_expr(p, op == ARBO_OP_OR ? " || " : " && ", 4);
 		*sp = skip(q + 2, end);
 		if (op == ARBO_OP_OR)
 			err = chain(p, sp, end, depth, ARBO_OP_AND, &next);
@@ -781,25 +861,33 @@ static int chain(struct parser *p, const char **sp, const char *end,
 }
 
 /*
+ * Parse an expression. *sp points to its start and moves after it. *root
+ * gets the number of its top node.
+ */
+static int expression(struct parser *p, const char **sp, const char *end,
+		      size_t *root)
+{
+	p->len = 0;
+	p->nr_pieces = 0;
+	p->nr_nodes = 0;
+	p->expr_len = 0;
+	*sp = skip(*sp, end);
+	return chain(p, sp, end, 0, ARBO_OP_OR, root);
+}
+
+/*
  * Parse the expression of an `if` or `elif` line: s points after the
- * keyword. *root gets the number of its top node.
+ * keyword. *root gets the number of its top node, and *comment the
+ * comment after the expression, or NULL.
  */
 static int condition(struct parser *p, const char *s, const char *end,
-		     size_t *root)
+		     size_t *root, const char **comment)
 {
 	char tmp[12];
 	int err;
 
-	/* Each node has at least one byte of the line. */
-	err = BAZO_ALLOC_GROW(p->nodes, (size_t)(end - s) + 1, p->alloc_nodes);
-	if (err)
-		return err;
-	p->len = 0;
-	p->nr_pieces = 0;
-	p->nr_nodes = 0;
-	s = skip(s, end);
-	err = chain(p, &s, end, 0, ARBO_OP_OR, root);
-	if (err || tail(s, end))
+	err = expression(p, &s, end, root);
+	if (err || tail(s, end, comment))
 		return err;
 	s = skip(s, end);
 	if (*s == '=')
@@ -813,12 +901,11 @@ static int condition(struct parser *p, const char *s, const char *end,
 }
 
 /*
- * Add a branch to an `if`, with the expression that was parsed last. root
- * is the number of its top node, or NONE for `else`.
+ * Give the expression that was parsed last its own memory: one block for
+ * the nodes, the pieces, their text and the expression as it is written.
  */
-static int add_branch(struct parser *p, struct arbo_if *stmt, size_t root)
+static int make_cond(struct parser *p, size_t root, struct arbo_cond *out)
 {
-	struct arbo_branch *b;
 	struct arbo_piece *pieces;
 	struct arbo_expr *nodes;
 	const struct enode *n;
@@ -826,92 +913,104 @@ static int add_branch(struct parser *p, struct arbo_if *stmt, size_t root)
 	size_t nr = p->nr_nodes > p->nr_pieces ? p->nr_nodes : p->nr_pieces;
 	char *text;
 	size_t i;
+
+	if (p->expr_len >= SIZE_MAX - len ||
+	    nr > (SIZE_MAX - len - p->expr_len - 1) /
+		 (sizeof(*nodes) + sizeof(*pieces)))
+		return ARBO_ENOMEM;
+	nodes = bazo_malloc(p->nr_nodes * sizeof(*nodes) +
+			    p->nr_pieces * sizeof(*pieces) + len +
+			    p->expr_len + 1);
+	if (!nodes)
+		return ARBO_ENOMEM;
+	pieces = (struct arbo_piece *)(nodes + p->nr_nodes);
+	text = (char *)(pieces + p->nr_pieces);
+	memcpy(text, p->buf, len);
+	for (i = 0; i < p->nr_pieces; i++) {
+		pieces[i] = p->pieces[i];
+		pieces[i].s = text + (p->pieces[i].s - p->buf);
+	}
+	for (i = 0; i < p->nr_nodes; i++) {
+		n = &p->nodes[i];
+		nodes[i].op = n->op;
+		nodes[i].lone = n->lone;
+		nodes[i].pieces = pieces + n->piece;
+		nodes[i].nr_pieces = n->nr_pieces;
+		nodes[i].first = n->first == NONE ? NULL : &nodes[n->first];
+		nodes[i].next = n->next == NONE ? NULL : &nodes[n->next];
+	}
+	memcpy(text + len, p->expr, p->expr_len);
+	text[len + p->expr_len] = '\0';
+	out->mem = nodes;
+	out->root = &nodes[root];
+	out->text = text + len;
+	return 0;
+}
+
+/*
+ * Add a branch to an `if`, with the expression that was parsed last. root
+ * is the number of its top node, or NONE for `else`. `comment` is the
+ * comment at the end of the line, or NULL.
+ */
+static int add_branch(struct parser *p, struct arbo_item *stmt, size_t root,
+		      const char *comment, const char *end)
+{
+	struct arbo_cond cond = { NULL, NULL, NULL };
+	struct arbo_item *it;
 	int err;
 
-	err = BAZO_ALLOC_GROW(stmt->branches, stmt->nr + 1, stmt->alloc);
-	if (err)
+	if (root != NONE && (err = make_cond(p, root, &cond)))
 		return err;
-	b = &stmt->branches[stmt->nr];
-	b->expr = NULL;
-	b->mem = NULL;
-	b->lineno = p->lineno;
-	if (root != NONE) {
-		/* One memory block: the nodes, the pieces and the text. */
-		if (nr > (SIZE_MAX - len) / (sizeof(*nodes) + sizeof(*pieces)))
-			return ARBO_ENOMEM;
-		nodes = bazo_malloc(p->nr_nodes * sizeof(*nodes) +
-				    p->nr_pieces * sizeof(*pieces) + len);
-		if (!nodes)
-			return ARBO_ENOMEM;
-		pieces = (struct arbo_piece *)(nodes + p->nr_nodes);
-		text = (char *)(pieces + p->nr_pieces);
-		memcpy(text, p->buf, len);
-		for (i = 0; i < p->nr_pieces; i++) {
-			pieces[i] = p->pieces[i];
-			pieces[i].s = text + (p->pieces[i].s - p->buf);
-		}
-		for (i = 0; i < p->nr_nodes; i++) {
-			n = &p->nodes[i];
-			nodes[i].op = n->op;
-			nodes[i].lone = n->lone;
-			nodes[i].pieces = pieces + n->piece;
-			nodes[i].nr_pieces = n->nr_pieces;
-			nodes[i].first = n->first == NONE ? NULL :
-					 &nodes[n->first];
-			nodes[i].next = n->next == NONE ? NULL :
-					&nodes[n->next];
-		}
-		b->expr = &nodes[root];
-		b->mem = nodes;
+	err = arbo_item_add(stmt, NULL, ARBO_BRANCH, NULL, 0, &it);
+	if (err) {
+		free(cond.mem);
+		return err;
 	}
-	stmt->nr++;
-	return 0;
+	arbo_item_set_cond(it, &cond);
+	if (p->numbered)
+		it->lineno = p->lineno;
+	p->cur = it;
+	return keep_comment(it, 0, comment, end);
 }
 
 /* An `if` line: s points after the keyword. */
 static int open_if(struct parser *p, const char *s, const char *end)
 {
-	struct arbo_if *stmt;
+	const char *comment;
+	struct arbo_item *stmt;
 	size_t root;
 	int err;
 
-	if (p->cond && p->cond->depth + 1 >= ARBO_MAX_DEPTH)
+	if (p->depth >= ARBO_MAX_DEPTH)
 		return error(p, "more than %d 'if' statements inside each "
 			     "other", ARBO_MAX_DEPTH);
-	if ((err = condition(p, s, end, &root)) ||
-	    (err = arbo_add_if(p->t, &stmt)))
+	if ((err = condition(p, s, end, &root, &comment)) ||
+	    (err = push(p)) ||
+	    (err = add_item(p, ARBO_IF, NULL, 0, &stmt)))
 		return err;
-	stmt->up = p->cond;
-	stmt->up_branch = p->branch;
-	stmt->depth = p->cond ? p->cond->depth + 1 : 0;
-	stmt->block = p->block;
-	stmt->file = p->file;
-	if ((err = add_branch(p, stmt, root)) || (err = push(p, stmt)))
-		return err;
-	p->cond = stmt;
-	p->branch = 0;
-	return 0;
+	p->depth++;
+	return add_branch(p, stmt, root, comment, end);
 }
 
 /*
  * Find the open `if` of an `elif`, `else` or `endif` line. The line and
- * its `if` are in the same block. On an error, *out is NULL.
+ * its `if` are in the same block.
  */
-static int if_frame(struct parser *p, const char *keyword, struct frame **out)
+static int find_if(struct parser *p, const char *keyword,
+		   struct arbo_item **out)
 {
-	struct frame *f;
-	size_t i;
+	struct arbo_item *it;
 
-	*out = NULL;
-	for (i = p->nr_frames; i > 0 && !p->frames[i - 1].stmt; i--)
+	for (it = p->cur; it != p->base && it->kind != ARBO_BRANCH;
+	     it = it->parent)
 		;
-	if (!i)
+	if (it == p->base)
 		return error(p, "'%s' without 'if'", keyword);
-	f = &p->frames[p->nr_frames - 1];
-	if (!f->stmt)
+	if (it != p->cur)
 		return error(p, "'%s' before the '}' of the block of line %"
-			     PRIuMAX, keyword, (uintmax_t)f->lineno);
-	*out = f;
+			     PRIuMAX, keyword,
+			     (uintmax_t)p->opened[p->nr_opened - 1]);
+	*out = it->parent;
 	return 0;
 }
 
@@ -920,21 +1019,22 @@ static int next_branch(struct parser *p, const char *s, const char *end,
 		       int is_elif)
 {
 	const char *keyword = is_elif ? "elif" : "else";
+	const char *comment = NULL;
+	struct arbo_item *stmt = NULL;
 	size_t root = NONE;
-	struct frame *f;
 	const char *q;
 	int err;
 
-	err = if_frame(p, keyword, &f);
+	err = find_if(p, keyword, &stmt);
 	if (err)
 		return err;
-	if (f->has_else)
+	if (!arbo_last(stmt)->expr)
 		return error(p, "'%s' after 'else'", keyword);
 	if (is_elif) {
-		err = condition(p, s, end, &root);
+		err = condition(p, s, end, &root, &comment);
 		if (err)
 			return err;
-	} else if (!tail(s, end)) {
+	} else if (!tail(s, end, &comment)) {
 		q = skip(s, end);
 		if (end - q >= 2 && q[0] == 'i' && q[1] == 'f' &&
 		    (end - q == 2 || !is_plain(q[2])))
@@ -942,28 +1042,67 @@ static int next_branch(struct parser *p, const char *s, const char *end,
 				     "'elif'");
 		return error(p, "only a comment can follow 'else'");
 	}
-	err = add_branch(p, f->stmt, root);
-	if (err)
-		return err;
-	f->has_else = !is_elif;
-	p->branch = f->stmt->nr - 1;
-	return 0;
+	return add_branch(p, stmt, root, comment, end);
 }
 
 /* An `endif` line: s points after the keyword. */
 static int close_if(struct parser *p, const char *s, const char *end)
 {
-	struct frame *f;
+	const char *comment;
+	struct arbo_item *stmt = NULL;
 	int err;
 
-	if (!tail(s, end))
+	if (!tail(s, end, &comment))
 		return error(p, "only a comment can follow 'endif'");
-	err = if_frame(p, "endif", &f);
+	if ((err = find_if(p, "endif", &stmt)) ||
+	    (err = keep_comment(stmt, 1, comment, end)))
+		return err;
+	p->cur = stmt->parent;
+	p->nr_opened--;
+	p->depth--;
+	return 0;
+}
+
+/*
+ * A value line: the levels of its name are the pieces, and s points after
+ * the name.
+ */
+static int value_line(struct parser *p, const char *s, const char *end)
+{
+	const char *comment;
+	struct arbo_item *it;
+	const char *q;
+	char tmp[12];
+	int err;
+
+	err = add_item(p, ARBO_VALUE, p->pieces, p->nr_pieces, &it);
 	if (err)
 		return err;
-	p->cond = f->stmt->up;
-	p->branch = f->stmt->up_branch;
-	p->nr_frames--;
+	/* The item has its name. The room is for the words now. */
+	p->len = 0;
+	p->nr_pieces = 0;
+	for (;;) {
+		if (tail(s, end, &comment))
+			break;
+		q = skip(s, end);
+		if (q == s)
+			return error(p, "unexpected %s after the name; a "
+				     "space, a tab or '{' follows a name",
+				     show(*s, tmp));
+		s = q;
+		err = word(p, &s, end);
+		if (err)
+			return err;
+	}
+	err = keep_comment(it, 0, comment, end);
+	if (err)
+		return err;
+	if (p->nr_pieces)
+		return arbo_item_set_pieces(it, p->pieces, p->nr_pieces);
+	/* No words: text lines can follow. */
+	p->pending = it;
+	p->has_text = 0;
+	bazo_sbuf_setlen(&p->text, 0);
 	return 0;
 }
 
@@ -971,10 +1110,9 @@ static int close_if(struct parser *p, const char *s, const char *end)
 static int parse_line(struct parser *p, const char *s, size_t len)
 {
 	const char *end = s + len;
-	struct arbo_node *node;
+	const char *comment;
 	const char *keyword;
 	const char *q;
-	char tmp[12];
 	int plain;
 	int err;
 
@@ -985,8 +1123,12 @@ static int parse_line(struct parser *p, const char *s, size_t len)
 		return text_line(p, s + 1, end);
 	/* Every other line ends the text of a value line. */
 	err = flush(p);
-	if (err || s == end || *s == '#')
+	if (err)
 		return err;
+	if (s == end)
+		return blank_line(p);
+	if (*s == '#')
+		return comment_line(p, s, end);
 	if (*s == '}')
 		return close_block(p, s + 1, end);
 
@@ -1007,76 +1149,73 @@ static int parse_line(struct parser *p, const char *s, size_t len)
 			return error(p, "'%s' is not a keyword; write 'elif'",
 				     keyword);
 	}
-	err = resolve(p, &node);
-	if (err)
-		return err;
-
 	q = skip(s, end);
 	if (q < end && *q == '{') {
-		if (!tail(q + 1, end))
+		if (!tail(q + 1, end, &comment))
 			return error(p, "only a comment can follow '{'");
-		return open_block(p, node);
+		return open_block(p, comment, end);
 	}
-	for (;;) {
-		q = skip(s, end);
-		if (q == end || (*q == '#' && q > s))
-			break;
-		if (q == s)
-			return error(p, "unexpected %s after the name; a "
-				     "space, a tab or '{' follows a name",
-				     show(*s, tmp));
-		s = q;
-		err = word(p, &s, end);
-		if (err)
-			return err;
-	}
-	if (p->nr_pieces)
-		return add_line(p, node, p->lineno, 0, p->pieces, p->nr_pieces);
-	/* No words: the line is added when its text lines end. */
-	p->pending = node;
-	p->pending_lineno = p->lineno;
-	p->has_text = 0;
-	bazo_sbuf_setlen(&p->text, 0);
-	return 0;
+	return value_line(p, s, end);
 }
 
-/* The end of the file: every block and every `if` must be closed. */
+/* The end of the text: every block and every `if` must be closed. */
 static int finish(struct parser *p)
 {
-	struct frame *f;
 	int err;
 
 	err = flush(p);
-	if (err || !p->nr_frames)
+	if (err || !p->nr_opened)
 		return err;
-	f = &p->frames[p->nr_frames - 1];
-	p->lineno = f->lineno;
-	return error(p, f->stmt ? "'if' without 'endif'" : "'{' without '}'");
+	p->lineno = p->opened[p->nr_opened - 1];
+	return error(p, p->cur->kind == ARBO_BLOCK ? "'{' without '}'" :
+						     "'if' without 'endif'");
 }
 
-int arbo_parse(struct arbo *t, const char *file, const char *buf,
-	       size_t len, struct bazo_sbuf *msg)
+static void parser_init(struct parser *p)
 {
-	struct arbo_mark mark;
+	memset(p, 0, sizeof(*p));
+	bazo_sbuf_init(&p->text);
+}
+
+static void parser_release(struct parser *p)
+{
+	free(p->opened);
+	free(p->buf);
+	free(p->pieces);
+	free(p->nodes);
+	free(p->expr);
+	bazo_sbuf_release(&p->text);
+}
+
+/*
+ * Parse text and add its items to `parent`, before the item `before` or
+ * at the end. With `numbered`, each item gets the number of its line.
+ */
+static int parse_text(struct arbo_item *parent, struct arbo_item *before,
+		      const char *buf, size_t len, struct bazo_sbuf *msg,
+		      int numbered)
+{
+	const struct arbo_item *it;
 	const char *s = buf;
 	const char *nl;
 	struct parser p;
 	size_t used;
 	size_t n;
-	int err;
+	int err = 0;
 
-	err = arbo_start(t, &mark);
-	if (err)
-		return err;
-	memset(&p, 0, sizeof(p));
-	bazo_sbuf_init(&p.text);
-	p.t = t;
+	parser_init(&p);
+	p.file = parent->file->name;
 	p.msg = msg;
-	p.block = t->root;
+	p.numbered = numbered;
+	p.base = parent;
+	p.before = before;
+	p.cur = parent;
+	for (it = parent; it; it = it->parent)
+		if (it->kind == ARBO_BRANCH)
+			p.depth++;
 
-	err = arbo_add_file(t, file, &p.file);
 	/* A UTF-8 byte order mark at the start is skipped. */
-	if (!err && len >= 3 && !memcmp(s, "\xEF\xBB\xBF", 3)) {
+	if (len >= 3 && !memcmp(s, "\xEF\xBB\xBF", 3)) {
 		s += 3;
 		len -= 3;
 	}
@@ -1095,13 +1234,94 @@ int arbo_parse(struct arbo *t, const char *file, const char *buf,
 	}
 	if (!err)
 		err = finish(&p);
-	if (err)
-		arbo_undo(t, &mark);
-
-	free(p.frames);
-	free(p.buf);
-	free(p.pieces);
-	free(p.nodes);
-	bazo_sbuf_release(&p.text);
+	if (err) {
+		/* Remove the new items of the parent, the last one first. */
+		while (p.added--)
+			arbo_item_remove(before ? arbo_prev(before) :
+					 arbo_last(parent));
+	}
+	parser_release(&p);
 	return err;
+}
+
+int arbo_parse(struct arbo *t, const char *name, const char *buf,
+	       size_t len, struct bazo_sbuf *msg)
+{
+	struct arbo_item *file;
+	int err;
+
+	err = arbo_file_add(t, name, &file);
+	if (err)
+		return err;
+	err = parse_text(file, NULL, buf, len, msg, 1);
+	if (err)
+		arbo_file_remove(t, file);
+	return err;
+}
+
+int arbo_parse_items(struct arbo_item *parent, struct arbo_item *before,
+		     const char *buf, size_t len, struct bazo_sbuf *msg)
+{
+	if (!arbo_place_ok(parent, before))
+		return ARBO_EINVAL;
+	return parse_text(parent, before, buf, len, msg, 0);
+}
+
+int arbo_scan_name(const char *name, struct arbo_name *out)
+{
+	const char *end = name + strlen(name);
+	const char *s = name;
+	struct parser p;
+	int plain;
+	int err;
+
+	parser_init(&p);
+	err = reserve(&p, (size_t)(end - s));
+	if (!err)
+		err = parse_name(&p, &s, end, &plain);
+	if (!err && s != end)
+		err = ARBO_EDATA;
+	if (!err) {
+		/* The caller gets the memory of the levels. */
+		out->levels = p.pieces;
+		out->nr = p.nr_pieces;
+		out->buf = p.buf;
+		p.pieces = NULL;
+		p.buf = NULL;
+	}
+	parser_release(&p);
+	return err == ARBO_EDATA ? ARBO_EINVAL : err;
+}
+
+void arbo_name_release(struct arbo_name *name)
+{
+	free(name->levels);
+	free(name->buf);
+	name->levels = NULL;
+	name->nr = 0;
+	name->buf = NULL;
+}
+
+int arbo_scan_expr(const char *expr, struct arbo_cond *out)
+{
+	const char *end = expr + strlen(expr);
+	const char *s = expr;
+	struct parser p;
+	size_t root;
+	int err;
+
+	/* An expression is one line: it is written to a file as it is. */
+	if (strchr(expr, '\n'))
+		return ARBO_EINVAL;
+	parser_init(&p);
+	err = reserve(&p, (size_t)(end - s));
+	if (!err)
+		err = expression(&p, &s, end, &root);
+	/* Nothing follows the expression, also no comment. */
+	if (!err && skip(s, end) != end)
+		err = ARBO_EDATA;
+	if (!err)
+		err = make_cond(&p, root, out);
+	parser_release(&p);
+	return err == ARBO_EDATA ? ARBO_EINVAL : err;
 }

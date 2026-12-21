@@ -3,11 +3,97 @@
 #include <string.h>
 
 #include "arbo/arbo.h"
+#include "bazo/alloc/alloc.h"
 #include "bazo/error/error.h"
 #include "bazo/io/io.h"
+#include "bazo/list/list.h"
 #include "bazo/sbuf/sbuf.h"
 #include "bazo/svec/svec.h"
 #include "test.h"
+
+/*
+ * Is the list whole? Each link points back to the link before it, and the
+ * list has nr entries.
+ */
+static int list_ok(const struct bazo_list *head, size_t nr)
+{
+	const struct bazo_list *link = head;
+	size_t n;
+
+	for (n = 0; n <= nr; n++) {
+		if (!link->next || link->next->prev != link)
+			return 0;
+		link = link->next;
+		if (link == head)
+			return n == nr;
+	}
+	return 0;
+}
+
+/* The file with the number i of a tree, counted from 0, or NULL. */
+static struct arbo_item *file_at(const struct arbo *t, size_t i)
+{
+	struct arbo_item *file;
+
+	ARBO_FOR_EACH_FILE(file, t)
+		if (!i--)
+			return file;
+	return NULL;
+}
+
+/* The item with the number i in an item, counted from 0, or NULL. */
+static struct arbo_item *it_at(const struct arbo_item *p, size_t i)
+{
+	struct arbo_item *it;
+
+	ARBO_FOR_EACH_ITEM(it, p)
+		if (!i--)
+			return it;
+	return NULL;
+}
+
+/* The value line with the number i of a node, counted from 0, or NULL. */
+static struct arbo_item *value_at(const struct arbo_node *n, size_t i)
+{
+	struct arbo_item *it;
+
+	ARBO_FOR_EACH_VALUE(it, n)
+		if (!i--)
+			return it;
+	return NULL;
+}
+
+/* The block with the number i of a node, counted from 0, or NULL. */
+static struct arbo_item *block_at(const struct arbo_node *n, size_t i)
+{
+	struct arbo_item *it;
+
+	ARBO_FOR_EACH_BLOCK(it, n)
+		if (!i--)
+			return it;
+	return NULL;
+}
+
+/* The number of an item among the items of its parent, counted from 0. */
+static size_t pos_of(const struct arbo_item *it)
+{
+	size_t n = 0;
+
+	while ((it = arbo_prev(it)))
+		n++;
+	return n;
+}
+
+/* The child with the number i of a node, counted from 0, or NULL. */
+static struct arbo_node *child_at(const struct arbo_node *n, size_t i)
+{
+	struct arbo_node *child;
+
+	ARBO_FOR_EACH_CHILD(child, n)
+		if (!i--)
+			return child;
+	return NULL;
+}
 
 /* A name and the words of its value, for lookup(). */
 struct var {
@@ -22,13 +108,18 @@ static const struct var vars[] = {
 	{ "D", { "" } },		/* one empty word */
 	{ "E", { NULL } },		/* no words */
 	{ "X", { "16" } },
-	{ "T", { "esp32" } },
+	{ "T", { "linux" } },
 	{ "Q", { "\"q\"", "${A}", "\\" } },
 	{ "a.b", { "7" } },
 	{ NULL, { NULL } }
 };
 
 static int nlookups;	/* calls of lookup() */
+
+/* The end of the message for a `\` that starts no escape. */
+#define NO_ESCAPE \
+	" is not an escape; '\\' stands before 'n', 'r' or 't', or before a " \
+	"character that is not a letter or a digit"
 
 /* Give the value of a name from the array of struct var in data. */
 static int lookup(const struct arbo_ctx *ctx, const char *name,
@@ -53,10 +144,24 @@ static int lookup(const struct arbo_ctx *ctx, const char *name,
 	return ARBO_ENOENT;
 }
 
+/* Parse text as the file `name`. */
+static int parse_as(struct arbo *t, const char *name, const char *text,
+		    struct bazo_sbuf *msg)
+{
+	return arbo_parse(t, name, text, strlen(text), msg);
+}
+
 /* Parse text as the file "f". */
 static int parse(struct arbo *t, const char *text, struct bazo_sbuf *msg)
 {
-	return arbo_parse(t, "f", text, strlen(text), msg);
+	return parse_as(t, "f", text, msg);
+}
+
+/* Add the lines of text at a place of a tree. */
+static int add_lines(struct arbo_item *parent, struct arbo_item *before,
+		     const char *text, struct bazo_sbuf *msg)
+{
+	return arbo_parse_items(parent, before, text, strlen(text), msg);
 }
 
 /*
@@ -66,12 +171,11 @@ static int parse(struct arbo *t, const char *text, struct bazo_sbuf *msg)
  */
 static void dump(const struct arbo_node *n, struct bazo_sbuf *sb)
 {
-	const struct arbo_line *line;
-	size_t i;
+	const struct arbo_item *line;
+	const struct arbo_node *child;
 	size_t j;
 
-	for (i = 0; i < n->nr_values; i++) {
-		line = n->values[i];
+	ARBO_FOR_EACH_VALUE(line, n) {
 		check(!arbo_path(n, sb) && !bazo_sbuf_addch(sb, '='));
 		if (!line->words)
 			check(!bazo_sbuf_addch(sb, '?'));
@@ -81,8 +185,8 @@ static void dump(const struct arbo_node *n, struct bazo_sbuf *sb)
 	}
 	if (n->parent && !n->nr_values && !n->nr_children)
 		check(!arbo_path(n, sb) && !bazo_sbuf_addch(sb, '\n'));
-	for (i = 0; i < n->nr_children; i++)
-		dump(n->children[i], sb);
+	ARBO_FOR_EACH_CHILD(child, n)
+		dump(child, sb);
 }
 
 /* Is `want` the text form of the tree? */
@@ -109,14 +213,248 @@ static int said(const struct bazo_sbuf *msg, const char *want)
 	return ok;
 }
 
+/* Is `want` the text that arbo_write() gives for the item? */
+static int writes(const struct arbo_item *item, const char *want)
+{
+	struct bazo_sbuf sb = BAZO_SBUF_INIT;
+	int ok;
+
+	ok = item && !arbo_write(item, &sb) && !strcmp(sb.buf, want);
+	if (!ok)
+		printf("# the text is:\n%s# end of the text\n", sb.buf);
+	bazo_sbuf_release(&sb);
+	return ok;
+}
+
+/*
+ * Add all that a tree holds to sb: the text of each file, and each node
+ * with its value lines and blocks, in their order.
+ */
+/*
+ * Add the place of an item: its file, and its number in each parent.
+ * Empty lines do not count: arbo_write() leaves some of them out.
+ */
+static void show_place(const struct arbo_item *it, struct bazo_sbuf *sb)
+{
+	const struct arbo_item *x;
+	unsigned long n = 0;
+
+	if (!it->parent) {
+		check(!bazo_sbuf_addstr(sb, it->name));
+		return;
+	}
+	show_place(it->parent, sb);
+	for (x = arbo_prev(it); x; x = arbo_prev(x))
+		n += x->kind != ARBO_BLANK;
+	check(!bazo_sbuf_addf(sb, "/%lu", n));
+}
+
+/*
+ * The first item in `top`, at any depth, that names the node or a node
+ * under it, or NULL. An item is before the items in it.
+ */
+static const struct arbo_item *first_in(const struct arbo_item *top,
+					const struct arbo_node *n)
+{
+	const struct arbo_item *it;
+	const struct arbo_item *x;
+	const struct arbo_node *m;
+
+	ARBO_FOR_EACH_ITEM(it, top) {
+		for (m = it->node; m && m != n; m = m->parent)
+			;
+		x = m ? it : first_in(it, n);
+		if (x)
+			return x;
+	}
+	return NULL;
+}
+
+static void show_node(const struct arbo *t, const struct arbo_node *n,
+		      struct bazo_sbuf *sb)
+{
+	const struct arbo_item *line;
+	const struct arbo_item *first = NULL;
+	const struct arbo_node *child;
+
+	check(!arbo_path(n, sb) && !bazo_sbuf_addch(sb, '\n'));
+	/* The node knows the first item that names it or a node under it. */
+	if (n->parent) {
+		ARBO_FOR_EACH_FILE(line, t) {
+			first = first_in(line, n);
+			if (first)
+				break;
+		}
+		check(first && n->first == first);
+	}
+	/* Each list is whole, and it has as many entries as its number says. */
+	check(list_ok(&n->values, n->nr_values) &&
+	      list_ok(&n->blocks, n->nr_blocks) &&
+	      list_ok(&n->children, n->nr_children));
+	ARBO_FOR_EACH_VALUE(line, n) {
+		check(line->node == n && line->kind == ARBO_VALUE);
+		check(!bazo_sbuf_addstr(sb, " v "));
+		show_place(line, sb);
+		check(!bazo_sbuf_addstr(sb, ": ") && !arbo_write(line, sb));
+	}
+	ARBO_FOR_EACH_BLOCK(line, n) {
+		check(line->node == n && line->kind == ARBO_BLOCK);
+		check(!bazo_sbuf_addstr(sb, " b "));
+		show_place(line, sb);
+		check(!bazo_sbuf_addf(sb, ": %s\n", line->name));
+	}
+	/* A node lives only while a line names it or a node under it. */
+	check(!n->parent || n->nr_values || n->nr_blocks || n->nr_children);
+	check(n->index.nr == n->nr_children);
+	ARBO_FOR_EACH_CHILD(child, n) {
+		check(child->parent == n && child->first);
+		check(arbo_child(n, child->name) == child);
+		show_node(t, child, sb);
+	}
+}
+
+static void show(const struct arbo *t, struct bazo_sbuf *sb)
+{
+	const struct arbo_item *file;
+
+	ARBO_FOR_EACH_FILE(file, t) {
+		check(!bazo_sbuf_addf(sb, "== %s\n", file->name));
+		check(!arbo_write(file, sb));
+	}
+	check(!bazo_sbuf_addstr(sb, "== nodes\n"));
+	show_node(t, t->root, sb);
+}
+
+/* Is the file in the files of the tree, after the files with smaller keys? */
+static int file_ok(const struct arbo *t, const struct arbo_item *file)
+{
+	const struct arbo_item *prev = NULL;
+	const struct arbo_item *f;
+
+	ARBO_FOR_EACH_FILE(f, t) {
+		if (f == file)
+			return !prev || prev->key < f->key;
+		prev = f;
+	}
+	return 0;
+}
+
+/* Are the pointers of an item right, and of the items in it? */
+static int linked(const struct arbo *t, const struct arbo_item *it)
+{
+	const struct arbo_item *p = it->parent;
+	const struct arbo_item *prev;
+	const struct arbo_item *x;
+	const struct arbo_node *n;
+	int ok;
+
+	/* The list of the items in it is whole, and the keys grow. */
+	if (!list_ok(&it->items, it->nr_items))
+		return 0;
+	ARBO_FOR_EACH_ITEM(x, it) {
+		prev = arbo_prev(x);
+		if (x->parent != it || (prev && prev->key >= x->key))
+			return 0;
+	}
+	if (!p)
+		ok = it->kind == ARBO_FILE && it->file == it &&
+		     it->block == t->root && file_ok(t, it);
+	else
+		ok = it->kind != ARBO_FILE && it->file == p->file &&
+		     it->block ==
+			     (p->kind == ARBO_BLOCK ? p->node : p->block) &&
+		     (it->kind == ARBO_BRANCH) == (p->kind == ARBO_IF);
+	if (it->kind == ARBO_VALUE || it->kind == ARBO_BLOCK) {
+		/* The node is under the block of the line. */
+		for (n = it->node; n && n != it->block; n = n->parent)
+			;
+		ok = ok && it->node && it->name && n && it->node != it->block;
+	} else {
+		ok = ok && !it->node;
+	}
+	if (it->kind == ARBO_VALUE || it->kind == ARBO_BLOCK)
+		/* The line is among the lines of its node. */
+		ok = ok && it->node_link.next && it->node_link.prev;
+	else
+		ok = ok && !it->node_link.next && !it->node_link.prev;
+	if (it->kind == ARBO_IF) {
+		/* Only the last branch can be `else`. */
+		ok = ok && it->nr_items;
+		ARBO_FOR_EACH_ITEM(x, it)
+			ok = ok && (x->expr || !arbo_next(x));
+	}
+	if (it->kind == ARBO_VALUE || it->kind == ARBO_COMMENT ||
+	    it->kind == ARBO_BLANK)
+		ok = ok && !it->nr_items;
+	ARBO_FOR_EACH_ITEM(x, it) {
+		ok = ok && linked(t, x);
+		if (!ok)
+			break;
+	}
+	return ok;
+}
+
+/*
+ * Is the tree sound? It is when the parse of its written text gives the
+ * same tree: the same text, and the same nodes with the same lines in
+ * the same order.
+ */
+static int sound(const struct arbo *t)
+{
+	struct arbo t2 = ARBO_INIT(t2);
+	struct bazo_sbuf a = BAZO_SBUF_INIT;
+	struct bazo_sbuf b = BAZO_SBUF_INIT;
+	const struct arbo_item *file;
+	/* A tree without files holds no memory. */
+	int ok = (t->nr_files == 0) == (t->root == &arbo_empty) &&
+		 list_ok(&t->files, t->nr_files);
+
+	if (ok) {
+		ARBO_FOR_EACH_FILE(file, t) {
+			bazo_sbuf_setlen(&a, 0);
+			ok = linked(t, file) && !arbo_write(file, &a) &&
+			     !arbo_parse(&t2, file->name, a.buf, a.len, NULL);
+			if (!ok)
+				break;
+		}
+	}
+	bazo_sbuf_setlen(&a, 0);
+	show(t, &a);
+	show(&t2, &b);
+	ok = ok && !strcmp(a.buf, b.buf);
+	if (!ok)
+		printf("# the tree is:\n%s# its parse is:\n%s# end\n", a.buf,
+		       b.buf);
+	arbo_release(&t2);
+	bazo_sbuf_release(&a);
+	bazo_sbuf_release(&b);
+	return ok;
+}
+
+/* Is the tree the same as when `was` was filled by show()? */
+static int unchanged(const struct arbo *t, const struct bazo_sbuf *was)
+{
+	struct bazo_sbuf sb = BAZO_SBUF_INIT;
+	int ok;
+
+	show(t, &sb);
+	ok = !strcmp(sb.buf, was->buf);
+	if (!ok)
+		printf("# the tree was:\n%s# and is:\n%s# end\n", was->buf,
+		       sb.buf);
+	bazo_sbuf_release(&sb);
+	return ok;
+}
+
 /* Does the text parse, and is `want` the text form of its tree? */
 static int parses(const char *text, const char *want)
 {
-	struct arbo t = ARBO_INIT;
+	struct arbo t = ARBO_INIT(t);
 	struct bazo_sbuf msg = BAZO_SBUF_INIT;
 	int ok;
 
-	ok = !parse(&t, text, &msg) && said(&msg, "") && same(&t, want);
+	ok = !parse(&t, text, &msg) && said(&msg, "") && same(&t, want) &&
+	     sound(&t);
 	arbo_release(&t);
 	bazo_sbuf_release(&msg);
 	return ok;
@@ -125,13 +463,33 @@ static int parses(const char *text, const char *want)
 /* Is the text a syntax error with the message `want`, and no tree? */
 static int bad(const char *text, const char *want)
 {
-	struct arbo t = ARBO_INIT;
+	struct arbo t = ARBO_INIT(t);
 	struct bazo_sbuf msg = BAZO_SBUF_INIT;
 	int ok;
 
 	ok = parse(&t, text, &msg) == ARBO_EDATA && said(&msg, want) &&
-	     !t.nr_lines && !t.root->nr_children;
+	     !t.nr_files && t.root == &arbo_empty && bazo_list_empty(&t.files);
 	arbo_release(&t);
+	bazo_sbuf_release(&msg);
+	return ok;
+}
+
+/*
+ * Does the text parse, and is `want` its written text? The written text
+ * is the same when it is parsed and written again.
+ */
+static int formats(const char *text, const char *want)
+{
+	struct arbo t = ARBO_INIT(t);
+	struct arbo t2 = ARBO_INIT(t2);
+	struct bazo_sbuf msg = BAZO_SBUF_INIT;
+	int ok;
+
+	ok = !parse(&t, text, &msg) && said(&msg, "") &&
+	     writes(file_at(&t, 0), want) && sound(&t) &&
+	     !parse(&t2, want, &msg) && writes(file_at(&t2, 0), want);
+	arbo_release(&t);
+	arbo_release(&t2);
 	bazo_sbuf_release(&msg);
 	return ok;
 }
@@ -142,15 +500,15 @@ static int bad(const char *text, const char *want)
  */
 static int evals(const char *text, const char *want)
 {
-	struct arbo t = ARBO_INIT;
-	struct arbo out = ARBO_INIT;
+	struct arbo t = ARBO_INIT(t);
+	struct arbo out = ARBO_INIT(out);
 	struct bazo_sbuf msg = BAZO_SBUF_INIT;
 	struct arbo_ctx ctx =
 		ARBO_CTX_INIT(lookup, (void *)vars, &msg);
 	int ok;
 
 	ok = !parse(&t, text, &msg) && !arbo_eval_tree(&t, &ctx, &out) &&
-	     said(&msg, "") && same(&out, want);
+	     said(&msg, "") && same(&out, want) && sound(&out);
 	arbo_release(&t);
 	arbo_release(&out);
 	bazo_sbuf_release(&msg);
@@ -160,8 +518,8 @@ static int evals(const char *text, const char *want)
 /* Does the text parse, and fail in the evaluation with the message `want`? */
 static int fails(const char *text, const char *want)
 {
-	struct arbo t = ARBO_INIT;
-	struct arbo out = ARBO_INIT;
+	struct arbo t = ARBO_INIT(t);
+	struct arbo out = ARBO_INIT(out);
 	struct bazo_sbuf msg = BAZO_SBUF_INIT;
 	struct arbo_ctx ctx =
 		ARBO_CTX_INIT(lookup, (void *)vars, &msg);
@@ -169,7 +527,8 @@ static int fails(const char *text, const char *want)
 
 	ok = !parse(&t, text, &msg) &&
 	     arbo_eval_tree(&t, &ctx, &out) == ARBO_EDATA &&
-	     said(&msg, want) && !out.nr_lines && !out.root->nr_children;
+	     said(&msg, want) && !out.nr_files && out.root == &arbo_empty &&
+	     bazo_list_empty(&out.files);
 	arbo_release(&t);
 	arbo_release(&out);
 	bazo_sbuf_release(&msg);
@@ -182,8 +541,8 @@ static int fails(const char *text, const char *want)
  */
 static int cond(const char *expr)
 {
-	struct arbo t = ARBO_INIT;
-	struct arbo out = ARBO_INIT;
+	struct arbo t = ARBO_INIT(t);
+	struct arbo out = ARBO_INIT(out);
 	struct bazo_sbuf sb = BAZO_SBUF_INIT;
 	struct arbo_ctx ctx =
 		ARBO_CTX_INIT(lookup, (void *)vars, NULL);
@@ -193,9 +552,12 @@ static int cond(const char *expr)
 	check(!bazo_sbuf_addf(&sb, "if %s\nr 1\nelse\nr 0\nendif\n", expr));
 	if (!parse(&t, sb.buf, NULL) && !arbo_eval_tree(&t, &ctx, &out)) {
 		r = arbo_find(out.root, "r");
-		if (r && r->nr_values == 1 && r->values[0]->nr_words == 1)
-			res = !strcmp(r->values[0]->words[0], "1");
+		if (r && r->nr_values == 1 && value_at(r, 0)->nr_words == 1)
+			res = !strcmp(value_at(r, 0)->words[0], "1");
 	}
+	/* The written expression means the same. */
+	if (res >= 0)
+		check(sound(&t));
 	arbo_release(&t);
 	arbo_release(&out);
 	bazo_sbuf_release(&sb);
@@ -262,26 +624,36 @@ static void errors(void)
 
 static void empty(void)
 {
-	struct arbo t = ARBO_INIT;
-	struct arbo out = ARBO_INIT;
+	struct arbo t = ARBO_INIT(t);
+	struct arbo out = ARBO_INIT(out);
 	struct arbo_ctx ctx = ARBO_CTX_INIT(NULL, NULL, NULL);
 	struct arbo_values vals = ARBO_VALUES_INIT;
 	struct arbo t2;
 
-	/* A tree without nodes needs no memory, and it has a root. */
+	/* A tree without files needs no memory, and it has a root. */
 	check(t.root == &arbo_empty && !t.root->name[0] &&
-	      !t.root->parent && !t.root->nr_children && !t.nr_lines);
+	      !t.root->parent && !t.root->nr_children && !t.nr_files &&
+	      bazo_list_empty(&t.files));
 	check(!arbo_find(t.root, "a") && !arbo_child(t.root, "a"));
 	check(!arbo_eval(t.root, &ctx, &vals) && !vals.nr);
-	check(!arbo_eval_tree(&t, &ctx, &out) && same(&out, ""));
+	check(!arbo_eval_tree(&t, &ctx, &out) && same(&out, "") &&
+	      !out.nr_files && out.root == &arbo_empty);
+	check(sound(&t));
 	arbo_release(&t);
 	check(t.root == &arbo_empty);
 	arbo_init(&t2);
-	check(t2.root == &arbo_empty && !t2.nr_lines);
+	check(t2.root == &arbo_empty && !t2.nr_files);
 
 	/* A file without lines gives a root without children. */
 	check(!arbo_parse(&t, "f", NULL, 0, NULL));
-	check(!t.root->nr_children && !t.root->parent && same(&t, ""));
+	check(t.root != &arbo_empty && !t.root->nr_children &&
+	      !t.root->parent && same(&t, ""));
+	check(t.nr_files == 1 && !file_at(&t, 0)->nr_items &&
+	      writes(file_at(&t, 0), ""));
+	/* The result of an evaluation has the file too. */
+	check(!arbo_eval_tree(&t, &ctx, &out) && out.nr_files == 1 &&
+	      !strcmp(file_at(&out, 0)->name, "f") &&
+	      !file_at(&out, 0)->nr_items);
 	check(parses("\n\n# only a comment\n \t\n", ""));
 	arbo_release(&t);
 	arbo_release(&out);
@@ -290,8 +662,8 @@ static void empty(void)
 
 static void values(void)
 {
-	struct arbo t = ARBO_INIT;
-	const struct arbo_line *line;
+	struct arbo t = ARBO_INIT(t);
+	const struct arbo_item *line;
 	const struct arbo_node *n;
 
 	check(!parse(&t, "src a.c\tb.c  \n  name\nsrc c.c # a comment\n",
@@ -300,27 +672,34 @@ static void values(void)
 	n = arbo_find(t.root, "src");
 	check(n && !strcmp(n->name, "src") && n->parent == t.root);
 	check(n && n->nr_values == 2 && !n->nr_blocks && !n->nr_children);
-	line = n ? n->values[1] : NULL;
-	check(line && !strcmp(line->file, "f") && line->lineno == 3);
+	line = n ? value_at(n, 1) : NULL;
+	check(line && !strcmp(line->file->name, "f") && line->lineno == 3);
 	check(line && line->node == n && line->block == t.root);
-	check(line && !line->is_block && !line->cond);
+	check(line && line->kind == ARBO_VALUE && !strcmp(line->name, "src"));
 	check(line && line->nr_words == 1 && !line->words[1]);
-	/* All lines, in the order of the file. */
-	check(t.nr_lines == 3 && t.lines[0]->lineno == 1 &&
-	      t.lines[1]->lineno == 2 && t.lines[2] == line);
+	check(line && !strcmp(line->comment, "a comment") && !line->is_text);
+	/* The lines of the file, in their order. */
+	check(t.nr_files == 1 && file_at(&t, 0)->nr_items == 3 &&
+	      it_at(file_at(&t, 0), 0)->lineno == 1 &&
+	      it_at(file_at(&t, 0), 1)->lineno == 2 &&
+	      it_at(file_at(&t, 0), 2) == line &&
+	      line->parent == file_at(&t, 0));
+	/* A name alone is a value without words. */
+	line = it_at(file_at(&t, 0), 1);
+	check(line->words && !line->nr_words && !line->words[0]);
 	arbo_release(&t);
 
 	/* Quotes, escapes and comments. */
-	check(parses("x esp32 \"esp32\" \"\" \"a b\" -DNAME=\"a b\" a\"\"b\n",
-		     "x=[esp32][esp32][][a b][-DNAME=a b][ab]\n"));
+	check(parses("x linux \"linux\" \"\" \"a b\" -DNAME=\"a b\" a\"\"b\n",
+		     "x=[linux][linux][][a b][-DNAME=a b][ab]\n"));
 	check(parses("x \"a#b '{}\" a#b \\# #c\n", "x=[a#b '{}][a#b][#]\n"));
 	check(parses("run sh -c \"echo \\\"\\$HOME\\\"\"\n",
 		     "run=[sh][-c][echo \"$HOME\"]\n"));
 	check(parses("x \\\\ \\' \"'\" \\{ \\} a\\ b \\\"\n",
 		     "x=[\\]['][']" "[{][}][a b][\"]\n"));
 	/* A word is text: no types, and no value of a name. */
-	check(parses("v 1.10 no 010 CFLAGS |x a|b\n",
-		     "v=[1.10][no][010][CFLAGS][|x][a|b]\n"));
+	check(parses("v 1.10 no 010 FLAGS |x a|b\n",
+		     "v=[1.10][no][010][FLAGS][|x][a|b]\n"));
 	check(parses("x \xc5\xa1 \"\xc5\xa1\" \\\xc5\xa1\n",
 		     "x=[\xc5\xa1][\xc5\xa1][\xc5\xa1]\n"));
 	/* A line with a lookup has no words before an evaluation. */
@@ -329,36 +708,51 @@ static void values(void)
 
 static void names(void)
 {
-	struct arbo t = ARBO_INIT;
+	struct arbo t = ARBO_INIT(t);
 	struct bazo_sbuf sb = BAZO_SBUF_INIT;
 	const struct arbo_node *n;
 	char longname[301];
 
 	check(!parse(&t,
-		     "component.spi_flash.src a.c\n"
-		     "file.\"main.c\".cflags -O2\n"
+		     "program.edit.sources a.c\n"
+		     "file.\"main.c\".flags -O2\n"
 		     "\"a\\\"b\\\\c\\$d e\" 1\n"
 		     "n-1_ 2\n",
 		     NULL));
 	check(same(&t,
-		   "component.spi_flash.src=[a.c]\n"
-		   "file.\"main.c\".cflags=[-O2]\n"
+		   "program.edit.sources=[a.c]\n"
+		   "file.\"main.c\".flags=[-O2]\n"
 		   "\"a\\\"b\\\\c\\$d e\"=[1]\n"
 		   "n-1_=[2]\n"));
-	n = arbo_find(t.root, "component.spi_flash.src");
-	check(n && !strcmp(n->name, "src") &&
-	      !strcmp(n->parent->name, "spi_flash") &&
+	n = arbo_find(t.root, "program.edit.sources");
+	check(n && !strcmp(n->name, "sources") &&
+	      !strcmp(n->parent->name, "edit") &&
 	      n->parent->parent->parent == t.root);
-	check(arbo_find(arbo_find(t.root, "component"), "spi_flash.src") == n);
-	check(arbo_child(n ? n->parent : NULL, "src") == n);
-	/* A level with a dot is found only by arbo_child(). */
-	check(!arbo_find(t.root, "file.main.c.cflags"));
+	check(arbo_find(arbo_find(t.root, "program"), "edit.sources") == n);
+	check(arbo_child(n ? n->parent : NULL, "sources") == n);
+	/* A level with a dot needs quotes in a path. */
+	check(!arbo_find(t.root, "file.main.c.flags"));
 	n = arbo_child(arbo_child(t.root, "file"), "main.c");
-	check(n && arbo_child(n, "cflags"));
-	check(arbo_child(t.root, "a\"b\\c$d e"));
-	check(!arbo_find(t.root, "component.spi_flash.nope"));
-	check(!arbo_find(t.root, "component..src"));
+	check(n && arbo_child(n, "flags"));
+	check(arbo_find(t.root, "file.\"main.c\"") == n);
+	check(arbo_find(t.root, "file.\"main.c\".flags") ==
+	      arbo_child(n, "flags"));
+	check(arbo_find(t.root, "\"file\".\"main\\.c\"") == n);
+	/* The path of a node is the path that finds it. */
+	n = arbo_child(t.root, "a\"b\\c$d e");
+	check(n && !arbo_path(n, &sb) &&
+	      !strcmp(sb.buf, "\"a\\\"b\\\\c\\$d e\"") &&
+	      arbo_find(t.root, sb.buf) == n);
+	bazo_sbuf_setlen(&sb, 0);
+	check(!arbo_find(t.root, "program.edit.nope"));
+	check(!arbo_find(t.root, "program..sources"));
 	check(!arbo_find(t.root, "") && !arbo_find(t.root, "."));
+	check(!arbo_find(t.root, "program.") && !arbo_find(t.root, ".program"));
+	/* A path that is not a name finds nothing. */
+	check(!arbo_find(t.root, "\"file") && !arbo_find(t.root, "file.\"\""));
+	check(!arbo_find(t.root, "\"file\"x") && !arbo_find(t.root, "fi le"));
+	check(!arbo_find(t.root, "\"a$b\"") && !arbo_find(t.root, "\"a\\x\""));
+	check(!arbo_find(t.root, "\"a\\") && !arbo_find(t.root, "file "));
 	check(!arbo_find(NULL, "a") && !arbo_child(NULL, "a"));
 	/* The path of the root is empty. */
 	check(!bazo_sbuf_addstr(&sb, "x:") && !arbo_path(t.root, &sb));
@@ -369,35 +763,53 @@ static void names(void)
 	memset(longname, 'n', 300);
 	longname[300] = '\0';
 	bazo_sbuf_setlen(&sb, 0);
-	check(!bazo_sbuf_addf(&sb, "a.%s.b 1\na.%sx.b 2\n", longname,
-			      longname));
+	check(!bazo_sbuf_addf(&sb, "a.%s.b 1\na.%sx.b 2\na.\"%s y\".b 3\n",
+			      longname, longname, longname));
 	check(!parse(&t, sb.buf, NULL));
 	bazo_sbuf_setlen(&sb, 0);
 	check(!bazo_sbuf_addf(&sb, "a.%s.b", longname));
 	n = arbo_find(t.root, sb.buf);
-	check(n && n->nr_values == 1 && !strcmp(n->values[0]->words[0], "1"));
+	check(n && n->nr_values == 1 && !strcmp(value_at(n, 0)->words[0], "1"));
 	check(!bazo_sbuf_addch(&sb, 'x') && !arbo_find(t.root, sb.buf));
+	bazo_sbuf_setlen(&sb, 0);
+	check(!bazo_sbuf_addf(&sb, "a.\"%s\\ y\".b", longname));
+	n = arbo_find(t.root, sb.buf);
+	check(n && n->nr_values == 1 && !strcmp(value_at(n, 0)->words[0], "3"));
+	bazo_sbuf_setlen(&sb, 0);
+	check(!bazo_sbuf_addf(&sb, "a.\"%s z\".b", longname));
+	check(!arbo_find(t.root, sb.buf));
 	arbo_release(&t);
 	bazo_sbuf_release(&sb);
 
 	/* The keywords are names in other places and in quotes. */
 	check(parses("ifx 1\nif.x 2\nif-1\n\"if\" 3\nx.if 4\nIF 5\n"
 		     "\"elseif\" 6\nelse.b 7\n",
-		     "ifx=[1]\nif=[3]\nif.x=[2]\nif-1=\nx.if=[4]\nIF=[5]\n"
-		     "elseif=[6]\nelse.b=[7]\n"));
+		     "ifx=[1]\n\"if\"=[3]\nif.x=[2]\nif-1=\nx.if=[4]\nIF=[5]\n"
+		     "\"elseif\"=[6]\nelse.b=[7]\n"));
+	/* A keyword alone needs quotes in a path too. */
+	check(!parse(&t, "\"if\" 3\n\"endif\".else 4\n", NULL));
+	n = arbo_child(t.root, "if");
+	check(n && arbo_find(t.root, "\"if\"") == n &&
+	      arbo_find(t.root, "if") == n);
+	check(arbo_find(t.root, "endif.else") ==
+	      arbo_child(arbo_child(t.root, "endif"), "else"));
+	check(!strcmp(it_at(file_at(&t, 0), 0)->name, "\"if\"") &&
+	      !strcmp(it_at(file_at(&t, 0), 1)->name, "endif.else"));
+	arbo_release(&t);
 }
 
 static void blocks(void)
 {
-	struct arbo t = ARBO_INIT;
+	struct arbo t = ARBO_INIT(t);
 	const struct arbo_node *a;
 	const struct arbo_node *b;
+	const struct arbo_item *it;
 
 	/* A block and a path give the same tree. */
-	check(parses("component.spi_flash {\n\tsrc a.c\n}\n",
-		     "component.spi_flash.src=[a.c]\n"));
-	check(parses("component.spi_flash.src a.c\n",
-		     "component.spi_flash.src=[a.c]\n"));
+	check(parses("program.edit {\n\tsources a.c\n}\n",
+		     "program.edit.sources=[a.c]\n"));
+	check(parses("program.edit.sources a.c\n",
+		     "program.edit.sources=[a.c]\n"));
 	/* Lines with the same path are the same node. */
 	check(parses("a.b 1\na {\n c 2\n}\na{ #c\n}\n", "a.b=[1]\na.c=[2]\n"));
 	/* The children are in the order of their first line. */
@@ -419,23 +831,31 @@ static void blocks(void)
 	check(same(&t, "a.x=[1]\na.b.c.y=[2]\na.z=[3]\nw=[4]\n"));
 	a = arbo_find(t.root, "a");
 	b = arbo_find(t.root, "a.b.c");
-	check(a && a->nr_blocks == 1 && a->blocks[0]->is_block &&
-	      a->blocks[0]->lineno == 1 && a->blocks[0]->node == a &&
-	      a->blocks[0]->block == t.root && !a->blocks[0]->nr_words);
-	check(b && b->nr_blocks == 1 && b->blocks[0]->block == a);
-	check(b && b->children[0]->values[0]->block == b);
-	check(a && a->children[2]->values[0]->block == a);
-	check(t.root->children[1]->values[0]->block == t.root);
-	/* The block lines are in the lines of the tree too. */
-	check(t.nr_lines == 6 && t.lines[0] == (a ? a->blocks[0] : NULL) &&
-	      t.lines[2] == (b ? b->blocks[0] : NULL));
+	check(a && a->nr_blocks == 1 && block_at(a, 0)->kind == ARBO_BLOCK &&
+	      block_at(a, 0)->lineno == 1 && block_at(a, 0)->node == a &&
+	      block_at(a, 0)->block == t.root && !block_at(a, 0)->nr_words &&
+	      !block_at(a, 0)->words);
+	check(b && b->nr_blocks == 1 && block_at(b, 0)->block == a &&
+	      !strcmp(block_at(b, 0)->name, "b.c"));
+	check(b && value_at(child_at(b, 0), 0)->block == b);
+	check(a && value_at(child_at(a, 2), 0)->block == a);
+	check(value_at(child_at(t.root, 1), 0)->block == t.root);
+	/* The block holds its lines, and the file holds the block. */
+	it = it_at(file_at(&t, 0), 0);
+	check(file_at(&t, 0)->nr_items == 2 &&
+	      it == (a ? block_at(a, 0) : NULL) && it->nr_items == 3 &&
+	      it_at(it, 1) == (b ? block_at(b, 0) : NULL) &&
+	      it_at(it, 1)->parent == it && it_at(it, 1)->nr_items == 1 &&
+	      it_at(it_at(it, 1), 0)->lineno == 4);
 	arbo_release(&t);
 }
 
 static void text_lines(void)
 {
-	check(parses("help\n| Sets the tick (see\n| the docs).\nx 1\n",
-		     "help=[Sets the tick (see\nthe docs).]\nx=[1]\n"));
+	struct arbo t = ARBO_INIT(t);
+
+	check(parses("help\n| Edits text files (see\n| the docs).\nx 1\n",
+		     "help=[Edits text files (see\nthe docs).]\nx=[1]\n"));
 	/* The text is kept as written. Only one space after `|` is removed. */
 	check(parses("t\n\t|  two \\n \"q\" ${A} # no\n|\n|x\n",
 		     "t=[ two \\n \"q\" ${A} # no\n\nx]\n"));
@@ -445,11 +865,20 @@ static void text_lines(void)
 	check(parses("a {\n  t\n  | x\n}\n", "a.t=[x]\n"));
 	/* The last line of a file can be a text line without a line end. */
 	check(parses("t\n| a\n| b", "t=[a\nb]\n"));
+
+	/* The line knows that its word is written as text lines. */
+	check(!parse(&t, "t\n| a\nu a\nv\n", NULL));
+	check(it_at(file_at(&t, 0), 0)->is_text &&
+	      !it_at(file_at(&t, 0), 1)->is_text &&
+	      !it_at(file_at(&t, 0), 2)->is_text);
+	check(it_at(file_at(&t, 0), 0)->nr_words == 1 &&
+	      it_at(file_at(&t, 0), 1)->lineno == 3);
+	arbo_release(&t);
 }
 
 static void line_ends(void)
 {
-	struct arbo t = ARBO_INIT;
+	struct arbo t = ARBO_INIT(t);
 	struct bazo_sbuf msg = BAZO_SBUF_INIT;
 
 	check(parses("a 1\r\nb {\r\n\tc 2\r\n}\r\nt\r\n| x\r\n",
@@ -461,11 +890,14 @@ static void line_ends(void)
 	check(parses("a 1\rb\n", "a=[1\rb]\n"));
 	/* A NUL byte is an error, also in a comment and in a text line. */
 	check(arbo_parse(&t, "f", "a 1\nb \0 2\n", 10, &msg) == ARBO_EDATA);
-	check(said(&msg, "f:2: NUL byte") && !t.nr_lines &&
-	      !t.root->nr_children);
+	check(said(&msg, "f:2: NUL byte") && !t.nr_files &&
+	      t.root == &arbo_empty);
 	bazo_sbuf_setlen(&msg, 0);
 	check(arbo_parse(&t, "f", "a\n| \0\n", 6, &msg) == ARBO_EDATA);
 	check(said(&msg, "f:2: NUL byte"));
+	bazo_sbuf_setlen(&msg, 0);
+	check(arbo_parse(&t, "f", "# \0\n", 4, &msg) == ARBO_EDATA);
+	check(said(&msg, "f:1: NUL byte"));
 	arbo_release(&t);
 	bazo_sbuf_release(&msg);
 }
@@ -489,9 +921,7 @@ static void syntax(void)
 	check(bad("a..b 1\n", "f:1: '.' without a name level after it"));
 	check(bad("a.", "f:1: '.' without a name level after it"));
 	check(bad("\"a$b\" 1\n", "f:1: '$' in a name needs '\\' before it"));
-	check(bad("\"a\\n\" 1\n",
-		  "f:1: '\\n' has no meaning; '\\' stands only before a "
-		  "character that is not a letter or a digit"));
+	check(bad("\"a\\x\" 1\n", "f:1: '\\x'" NO_ESCAPE));
 	check(bad("\"a\\", "f:1: '\\' at the end of the line"));
 	check(bad("a=1\n", "f:1: unexpected '=' after the name; a space, a "
 		  "tab or '{' follows a name"));
@@ -510,12 +940,9 @@ static void syntax(void)
 	check(bad("a b {\n", "f:1: '{' in a word needs quotes"));
 	check(bad("a }\n", "f:1: '}' in a word needs quotes"));
 	check(bad("a \"b\n", "f:1: '\"' without the closing '\"'"));
-	check(bad("a b\\n\n",
-		  "f:1: '\\n' has no meaning; '\\' stands only before a "
-		  "character that is not a letter or a digit"));
-	check(bad("a C:\\Users\n",
-		  "f:1: '\\U' has no meaning; '\\' stands only before a "
-		  "character that is not a letter or a digit"));
+	check(bad("a b\\a\n", "f:1: '\\a'" NO_ESCAPE));
+	check(bad("a C:\\Users\n", "f:1: '\\U'" NO_ESCAPE));
+	check(bad("a \"\\0\"\n", "f:1: '\\0'" NO_ESCAPE));
 	check(bad("a b\\\n", "f:1: '\\' at the end of the line"));
 	check(bad("a $b\n", "f:1: '$' needs '{' after it; write '\\$' for a "
 		  "dollar sign"));
@@ -530,7 +957,7 @@ static void syntax(void)
 	check(bad("a ${a..b}\n", "f:1: empty name level in '${}'"));
 	check(bad("a ${.a}\n", "f:1: empty name level in '${}'"));
 	check(bad("a ${a.}\n", "f:1: empty name level in '${}'"));
-	check(bad("a ${a b}\n", "f:1: unexpected a space in '${}'; the name "
+	check(bad("a ${a b}\n", "f:1: unexpected space in '${}'; the name "
 		  "has only letters, digits, '_', '-' and '.'"));
 	check(bad("a ${\"b\"}\n", "f:1: unexpected '\"' in '${}'; the name has "
 		  "only letters, digits, '_', '-' and '.'"));
@@ -541,10 +968,13 @@ static void syntax(void)
 	check(bad("a {# c\n}\n", "f:1: only a comment can follow '{'"));
 	check(bad("a {\n} x\n", "f:2: only a comment can follow '}'"));
 	check(bad("a {\n}}\n", "f:2: only a comment can follow '}'"));
+	check(bad("a {\n}# c\n", "f:2: only a comment can follow '}'"));
 	check(bad("a 1\n}\n", "f:2: '}' without a block"));
 	check(bad("if 1\n}\nendif\n", "f:2: '}' without a block"));
 	check(bad("a {\nif 1\n}\nendif\n",
 		  "f:3: '}' before the 'endif' of the 'if' of line 2"));
+	check(bad("a {\nif 1\nelse\n}\nendif\n",
+		  "f:4: '}' before the 'endif' of the 'if' of line 2"));
 	check(bad("a {\nb {\n}\n", "f:1: '{' without '}'"));
 	check(bad("a {\nb {\n", "f:2: '{' without '}'"));
 
@@ -563,6 +993,7 @@ static void syntax(void)
 	/* Conditions. */
 	check(bad("if 1\nx 1\n", "f:1: 'if' without 'endif'"));
 	check(bad("a {\nif 1\n", "f:2: 'if' without 'endif'"));
+	check(bad("if 1\nelse\nx 1\n", "f:1: 'if' without 'endif'"));
 	check(bad("else\n", "f:1: 'else' without 'if'"));
 	check(bad("a {\nelif 1\n}\n", "f:2: 'elif' without 'if'"));
 	check(bad("endif\n", "f:1: 'endif' without 'if'"));
@@ -583,11 +1014,11 @@ static void syntax(void)
 	/* Expressions. */
 	check(bad("if\n", "f:1: the condition ends before a value"));
 	check(bad("if 1 &&\n", "f:1: the condition ends before a value"));
-	check(bad("if IDF_TARGET eq \"esp32\"\nendif\n",
-		  "f:1: 'IDF_TARGET' is a word without quotes; write "
+	check(bad("if os eq \"linux\"\nendif\n",
+		  "f:1: 'os' is a word without quotes; write "
 		  "'${name}' for a value, or quotes around text"));
-	check(bad("if ${T} eq esp32\nendif\n",
-		  "f:1: 'esp32' is a word without quotes; write '${name}' "
+	check(bad("if ${T} eq linux\nendif\n",
+		  "f:1: 'linux' is a word without quotes; write '${name}' "
 		  "for a value, or quotes around text"));
 	check(bad("if ${A} = 1\nendif\n", "f:1: '=' is not an operator; "
 		  "write '==' for numbers, or 'eq' for text"));
@@ -618,10 +1049,8 @@ static void syntax(void)
 		  "is '${name}', a string in quotes, a number or '('"));
 	check(bad("if 1 && # c\nendif\n", "f:1: unexpected '#'; a value is "
 		  "'${name}', a string in quotes, a number or '('"));
-	check(bad("if \"a\\n\" eq \"a\"\nendif\n",
-		  "f:1: '\\n' has no meaning; '\\' stands only before a "
-		  "character that is not a letter or a digit"));
-	check(bad("if ${a b}\nendif\n", "f:1: unexpected a space in '${}'; "
+	check(bad("if \"a\\q\" eq \"a\"\nendif\n", "f:1: '\\q'" NO_ESCAPE));
+	check(bad("if ${a b}\nendif\n", "f:1: unexpected space in '${}'; "
 		  "the name has only letters, digits, '_', '-' and '.'"));
 	check(bad("if - 1\nendif\n",
 		  "f:1: '-' is a word without quotes; write '${name}' for a "
@@ -644,6 +1073,32 @@ static void syntax(void)
 	bazo_sbuf_release(&sb);
 }
 
+/* `\n`, `\r` and `\t` are the escapes with a letter. */
+static void escapes(void)
+{
+	struct arbo t = ARBO_INIT(t);
+	const struct arbo_node *n;
+
+	check(parses("x a\\nb \"c\\td\" \\r \"\\n\"\n",
+		     "x=[a\nb][c\td][\r][\n]\n"));
+	/* In a name, and in an expression. */
+	check(parses("\"a\\nb\".\"\\t\" 1\n", "\"a\\nb\".\"\\t\"=[1]\n"));
+	check(cond("\"a\\tb\" eq \"a\tb\"") == 1);
+	check(cond("\"a\\nb\" ne \"anb\"") == 1);
+	/* Every other escape gives the character after `\`. */
+	check(parses("x \\  \\| \\. \\\\n\n", "x=[ ][|][.][\\n]\n"));
+	/* A text line has no escapes. */
+	check(parses("x\n| a\\nb\n", "x=[a\\nb]\n"));
+
+	/* A path with an escape finds the node. */
+	check(!parse(&t, "\"a\\nb\".c 1\n", NULL));
+	n = arbo_child(t.root, "a\nb");
+	check(n && arbo_find(t.root, "\"a\\nb\"") == n &&
+	      arbo_find(t.root, "\"a\\nb\".c") == arbo_child(n, "c"));
+	check(!arbo_find(t.root, "\"anb\""));
+	arbo_release(&t);
+}
+
 /* A failed parse leaves the tree as it was. */
 static void undo(void)
 {
@@ -661,45 +1116,47 @@ static void undo(void)
 		"    h 'x'\n"
 		"  endif\n"
 		"}\n";
-	struct arbo t = ARBO_INIT;
+	struct arbo t = ARBO_INIT(t);
 	struct bazo_sbuf msg = BAZO_SBUF_INIT;
+	struct bazo_sbuf was = BAZO_SBUF_INIT;
 	const struct arbo_node *a;
-	size_t nr;
 
 	check(!parse(&t, "a.b 1\nif ${A}\na.c ${X}\nendif\nd {\n}\n", &msg));
 	check(same(&t, before));
 	a = arbo_find(t.root, "a");
-	nr = t.nr_lines;
-	check(arbo_parse(&t, "g", text, strlen(text), &msg) ==
+	show(&t, &was);
+	check(parse_as(&t, "g", text, &msg) ==
 	      ARBO_EDATA);
 	check(said(&msg, "g:9: \"'\" is not a quote; write '\"' for quotes, or "
 		   "\"\\'\" for the character"));
-	check(same(&t, before) && t.nr_lines == nr);
+	check(same(&t, before) && unchanged(&t, &was) && t.nr_files == 1);
 	check(arbo_find(t.root, "a") == a && a && a->nr_children == 2);
 	check(!arbo_find(t.root, "a.new") && !arbo_find(t.root, "d.e"));
 	/* The tree still takes a file. */
-	check(!arbo_parse(&t, "g", "a.new 3\nd.e 4\n", 14, &msg));
+	check(!parse_as(&t, "g", "a.new 3\nd.e 4\n", &msg));
 	check(same(&t, "a.b=[1]\na.c=?\na.new=[3]\nd.e=[4]\n"));
-	check(!strcmp(t.lines[t.nr_lines - 1]->file, "g") &&
-	      !strcmp(t.lines[0]->file, "f"));
+	check(t.nr_files == 2 && !strcmp(file_at(&t, 1)->name, "g") &&
+	      !strcmp(file_at(&t, 0)->name, "f") && sound(&t));
+	check(value_at(arbo_find(t.root, "a.new"), 0)->file == file_at(&t, 1));
 	arbo_release(&t);
 	bazo_sbuf_release(&msg);
+	bazo_sbuf_release(&was);
 }
 
 static void conditions(void)
 {
-	static const char chip[] =
-		"if ${T} eq \"esp32\"\n"
+	static const char id[] =
+		"if ${T} eq \"linux\"\n"
 		"\tID 0x0000\n"
-		"elif ${T} eq \"esp32s2\"\n"
+		"elif ${T} eq \"windows\"\n"
 		"\tID 0x0002\n"
 		"else\n"
 		"\tID 0xFFFF\n"
 		"endif\n";
 
-	check(parses(chip, "ID=[0x0000]\nID=[0x0002]\nID=[0xFFFF]\n"));
-	check(evals(chip, "ID=[0x0000]\n"));
-	check(evals("if ${T} eq \"x\"\na 1\nelif ${T} eq \"esp32\"\na 2\n"
+	check(parses(id, "ID=[0x0000]\nID=[0x0002]\nID=[0xFFFF]\n"));
+	check(evals(id, "ID=[0x0000]\n"));
+	check(evals("if ${T} eq \"x\"\na 1\nelif ${T} eq \"linux\"\na 2\n"
 		    "elif 1\na 3\nelse\na 4\nendif\n", "a=[2]\n"));
 	check(evals("if ${B}\na 1\nelif ${B}\na 2\nelse\na 4\nendif\n",
 		    "a=[4]\n"));
@@ -715,6 +1172,9 @@ static void conditions(void)
 	/* A node that only a false branch names is not in the result. */
 	check(evals("if ${B}\n a.b 1\n c {\n }\nendif\nd 1\n", "d=[1]\n"));
 	check(evals("if ${A}\n c {\n }\nendif\n", "c\n"));
+	/* The lines in a dropped block are dropped too. */
+	check(evals("if ${B}\n c {\n  d 1\n  e {\n  }\n }\nendif\nc.f 2\n",
+		    "c.f=[2]\n"));
 	/* The children are in the order of the first line that is kept. */
 	check(evals("if ${B}\n x 1\nendif\ny 1\nx 2\n", "y=[1]\nx=[2]\n"));
 	/* 64 `if` statements inside each other. */
@@ -741,8 +1201,8 @@ static void conditions(void)
 /* How many lookups does the evaluation of the whole text need? */
 static int count(const char *text)
 {
-	struct arbo t = ARBO_INIT;
-	struct arbo out = ARBO_INIT;
+	struct arbo t = ARBO_INIT(t);
+	struct arbo out = ARBO_INIT(out);
 	struct arbo_ctx ctx =
 		ARBO_CTX_INIT(lookup, (void *)vars, NULL);
 	int n = -1;
@@ -758,7 +1218,7 @@ static int count(const char *text)
 /* Only what a kept line needs is tested and looked up. */
 static void lazy(void)
 {
-	struct arbo t = ARBO_INIT;
+	struct arbo t = ARBO_INIT(t);
 	struct arbo_ctx ctx =
 		ARBO_CTX_INIT(lookup, (void *)vars, NULL);
 	struct arbo_values vals = ARBO_VALUES_INIT;
@@ -781,6 +1241,7 @@ static void lazy(void)
 	/* A condition without a line in it is not tested. */
 	check(evals("if ${NOPE}\nendif\na 1\n", "a=[1]\n"));
 	check(evals("if ${A}\na 1\nelif ${NOPE}\nendif\n", "a=[1]\n"));
+	check(evals("if ${NOPE}\n# only a comment\n\nendif\na 1\n", "a=[1]\n"));
 
 	/* One node: only the conditions around its lines are tested. */
 	check(!parse(&t,
@@ -803,11 +1264,11 @@ static void lazy(void)
 	check(nlookups == 3 && vals.nr == 3);
 	check(vals.nr == 3 && vals.v[0].words.nr == 1 &&
 	      !strcmp(vals.v[0].words.v[0], "1") &&
-	      vals.v[0].line->lineno == 5);
+	      vals.v[0].item->lineno == 5);
 	check(vals.nr == 3 && vals.v[1].words.nr == 2 &&
 	      !strcmp(vals.v[1].words.v[1], "16") &&
-	      vals.v[1].line->lineno == 9);
-	check(vals.nr == 3 && vals.v[2].line->lineno == 10);
+	      vals.v[1].item->lineno == 9);
+	check(vals.nr == 3 && vals.v[2].item->lineno == 10);
 	arbo_values_release(&vals);
 	check(!vals.v && !vals.nr && !vals.alloc);
 	arbo_release(&t);
@@ -831,10 +1292,10 @@ static void expressions(void)
 	check(cond("-0x8000000000000000 == -9223372036854775808") == 1);
 	check(cond("${a.b} == 7") == 1 && cond("\"${X}\" == 16") == 1);
 	/* Text. */
-	check(cond("${T} eq \"esp32\"") == 1 && cond("${T} ne \"esp32\"") == 0);
-	check(cond("\"esp32\" eq \"ESP32\"") == 0);
-	check(cond("${T} eq \"esp32s2\"") == 0 && cond("${T} ne \"e\"") == 1);
-	check(cond("\"${T}s2\" eq \"esp32s2\"") == 1);
+	check(cond("${T} eq \"linux\"") == 1 && cond("${T} ne \"linux\"") == 0);
+	check(cond("\"linux\" eq \"LINUX\"") == 0);
+	check(cond("${T} eq \"linux64\"") == 0 && cond("${T} ne \"l\"") == 1);
+	check(cond("\"${T}64\" eq \"linux64\"") == 1);
 	check(cond("\"1.10\" eq \"1.1\"") == 0 && cond("16 eq 0x10") == 0);
 	check(cond("${C} eq \"x y\"") == 1 && cond("\"${C}\" eq \"x y\"") == 1);
 	check(cond("${D} eq \"\"") == 1 && cond("${E} eq \"\"") == 1);
@@ -863,13 +1324,13 @@ static void expressions(void)
 
 	/* A value that is tested or compared as a number must be one. */
 	check(cond_fails("${T}",
-			 "f:1: ${T} is 'esp32', which is not a number"));
-	check(cond_fails("${T} == \"esp32\"",
-			 "f:1: ${T} is 'esp32', which is not a number"));
+			 "f:1: ${T} is 'linux', which is not a number"));
+	check(cond_fails("${T} == \"linux\"",
+			 "f:1: ${T} is 'linux', which is not a number"));
 	check(cond_fails("16 < \"abc\"", "f:1: 'abc' is not a number"));
 	check(cond_fails("!\"x\"", "f:1: 'x' is not a number"));
 	check(cond_fails("${A} && ${T}",
-			 "f:1: ${T} is 'esp32', which is not a number"));
+			 "f:1: ${T} is 'linux', which is not a number"));
 	check(cond_fails("${B} || \"y\"", "f:1: 'y' is not a number"));
 	check(cond_fails("${E}", "f:1: ${E} is '', which is not a number"));
 	check(cond_fails("${D} == 0",
@@ -899,14 +1360,14 @@ static void expressions(void)
 	check(cond_fails("${NOPE} eq \"\"", "f:1: unknown name 'NOPE'"));
 	/* The message has the line of the `elif`. */
 	check(fails("if ${B}\nx 1\nelif ${T}\nx 2\nendif\n",
-		    "f:3: ${T} is 'esp32', which is not a number"));
+		    "f:3: ${T} is 'linux', which is not a number"));
 }
 
 static void lookups(void)
 {
-	/* The example of arbo.md, with C for CFLAGS. */
-	check(evals("cflags ${C} \"${C}\" -I${T}/include\n",
-		    "cflags=[x][y][x y][-Iesp32/include]\n"));
+	/* The example of the README, with C for flags and T for dir. */
+	check(evals("cmd ${C} \"${C}\" -I${T}/include\n",
+		    "cmd=[x][y][x y][-Ilinux/include]\n"));
 	/* A word that is only `${name}` gives all the words of the value. */
 	check(evals("v ${E} ${D} ${C} end\n", "v=[][x][y][end]\n"));
 	check(evals("v ${E}\n", "v=\n"));
@@ -962,8 +1423,8 @@ static int record(const struct arbo_ctx *ctx, const char *name,
 static int sees(const char *text, const char *name, enum arbo_use use,
 		const char *block, size_t lineno)
 {
-	struct arbo t = ARBO_INIT;
-	struct arbo out = ARBO_INIT;
+	struct arbo t = ARBO_INIT(t);
+	struct arbo out = ARBO_INIT(out);
 	struct arbo_ctx ctx;
 	int ok;
 
@@ -995,7 +1456,7 @@ static void context(void)
 	/* Text: a word, a string in quotes, and next to `eq` or `ne`. */
 	check(sees("x ${A}\n", "A", ARBO_TEXT, "", 1));
 	check(sees("x a${A}\n", "A", ARBO_TEXT, "", 1));
-	check(sees("if ${T} eq \"esp32\"\nx 1\nendif\n", "T", ARBO_TEXT,
+	check(sees("if ${T} eq \"linux\"\nx 1\nendif\n", "T", ARBO_TEXT,
 		   "", 1));
 	check(sees("if \"a\" ne ${T}\nx 1\nendif\n", "T", ARBO_TEXT, "", 1));
 	check(sees("if \"${X}\" == 16\nx 1\nendif\n", "X", ARBO_TEXT, "", 1));
@@ -1025,7 +1486,7 @@ static int option(const struct arbo_ctx *ctx, const char *name,
 {
 	const struct tool *tool = data;
 	const struct arbo_node *opt = arbo_child(tool->t->root, name);
-	const struct arbo_line *line;
+	const struct arbo_item *line;
 	const struct var *v;
 	int err;
 
@@ -1045,126 +1506,139 @@ static int option(const struct arbo_ctx *ctx, const char *name,
 }
 
 /*
- * Ask the config tool for an option of the text. Return its value as a
- * number, or -1 with the message of the error in msg.
+ * Ask the config tool for an option of the text. Is `want` its value? An
+ * error has no value: then `want` is NULL, and the message is in msg.
  */
 static int ask(const char *text, const struct var *user, const char *name,
-	       struct bazo_sbuf *msg)
+	       const char *want, struct bazo_sbuf *msg)
 {
-	struct arbo t = ARBO_INIT;
+	struct arbo t = ARBO_INIT(t);
 	struct bazo_svec value = BAZO_SVEC_INIT;
 	struct tool tool;
 	struct arbo_ctx ctx = ARBO_CTX_INIT(option, &tool, msg);
-	int res = -1;
+	int ok;
+	int err;
 
 	tool.t = &t;
 	tool.user = user;
 	bazo_sbuf_setlen(msg, 0);
 	nlookups = 0;
-	if (!parse(&t, text, msg) &&
-	    !arbo_lookup(&ctx, name, ARBO_TEXT, &value) &&
-	    value.nr == 1)
-		res = atoi(value.v[0]);
+	err = parse(&t, text, msg);
+	if (!err)
+		err = arbo_lookup(&ctx, name, ARBO_TEXT, &value);
+	if (err)
+		ok = !want && !value.nr;
 	else
-		check(!value.nr);
+		ok = want && value.nr == 1 && !strcmp(value.v[0], want);
+	if (!ok && value.nr)
+		printf("# the value is: %s\n", value.v[0]);
 	bazo_svec_release(&value);
 	arbo_release(&t);
-	return res;
+	return ok;
 }
 
-/* The examples of arbo.md: a config tool, a loop and a forced value. */
+/* The examples of the README: a config tool, a loop and a forced value. */
 static void config(void)
 {
 	static const char defaults[] =
-		"A {\n"
+		"log {\n"
 		"\tdefault 1\n"
 		"}\n"
-		"B {\n"
-		"\tif ${A}\n"
+		"color {\n"
+		"\tif ${log}\n"
 		"\t\tdefault 1\n"
 		"\tendif\n"
 		"}\n"
-		"C {\n"
-		"\tif ${B}\n"
-		"\t\tdefault 10\n"
+		"format {\n"
+		"\tif ${color}\n"
+		"\t\tdefault ansi\n"
 		"\telse\n"
-		"\t\tdefault 20\n"
+		"\t\tdefault plain\n"
 		"\tendif\n"
 		"}\n";
 	static const char loop[] =
-		"A {\n"
-		"\tif ${B}\n"
+		"net {\n"
+		"\tif ${tls}\n"
 		"\t\tdefault 1\n"
 		"\tendif\n"
 		"}\n"
-		"B {\n"
-		"\tif ${A}\n"
+		"tls {\n"
+		"\tif ${net}\n"
 		"\t\tdefault 1\n"
 		"\tendif\n"
 		"}\n";
 	static const char force[] =
-		"X {\n"
+		"debug {\n"
 		"\ttype bool\n"
 		"}\n"
-		"if ${X}\n"
-		"\tT.force 1\n"
+		"if ${debug}\n"
+		"\tlog.force 1\n"
 		"endif\n";
-	/* The ESP-IDF options of components/bt/esp_ble_audio, in arbo. */
-	static const char bt[] =
-		"SERVER {\n"
+	/* A forced value that depends on a default of another option. */
+	static const char chain[] =
+		"server {\n"
 		"}\n"
-		"if ${SERVER}\n"
-		"\tASCS.force 1\n"
-		"\tif ${ASE_SNK}\n"
-		"\t\tPAC_SNK.force 1\n"
+		"if ${server}\n"
+		"\tnet.force 1\n"
+		"\tif ${tls}\n"
+		"\t\tcerts.force 1\n"
 		"\tendif\n"
 		"endif\n"
-		"if ${ASCS}\n"
-		"\tASE_SNK.default 1\n"
+		"if ${net}\n"
+		"\ttls.default 1\n"
 		"endif\n";
-	static const struct var a0[] = { { "A", { "0" } }, { NULL, { NULL } } };
-	static const struct var x1[] = { { "X", { "1" } }, { NULL, { NULL } } };
-	static const struct var x1t0[] = {
-		{ "X", { "1" } }, { "T", { "0" } }, { NULL, { NULL } }
+	static const struct var log0[] = {
+		{ "log", { "0" } }, { NULL, { NULL } }
 	};
-	static const struct var t1[] = { { "T", { "1" } }, { NULL, { NULL } } };
-	static const struct var s1[] = {
-		{ "SERVER", { "1" } }, { NULL, { NULL } }
+	static const struct var net0[] = {
+		{ "net", { "0" } }, { NULL, { NULL } }
+	};
+	static const struct var debug1[] = {
+		{ "debug", { "1" } }, { NULL, { NULL } }
+	};
+	static const struct var debug1log0[] = {
+		{ "debug", { "1" } }, { "log", { "0" } }, { NULL, { NULL } }
+	};
+	static const struct var log1[] = {
+		{ "log", { "1" } }, { NULL, { NULL } }
+	};
+	static const struct var server1[] = {
+		{ "server", { "1" } }, { NULL, { NULL } }
 	};
 	struct bazo_sbuf msg = BAZO_SBUF_INIT;
 
-	/* C needs B, and B needs A: three lookups. */
-	check(ask(defaults, NULL, "C", &msg) == 10 && nlookups == 3);
-	check(ask(defaults, a0, "C", &msg) == 20 && said(&msg, ""));
-	check(ask(defaults, NULL, "A", &msg) == 1 && nlookups == 1);
+	/* format needs color, and color needs log: three lookups. */
+	check(ask(defaults, NULL, "format", "ansi", &msg) && nlookups == 3);
+	check(ask(defaults, log0, "format", "plain", &msg) && said(&msg, ""));
+	check(ask(defaults, NULL, "log", "1", &msg) && nlookups == 1);
 
-	/* A needs B, and B needs A. */
-	check(ask(loop, NULL, "A", &msg) == -1);
-	check(said(&msg, "f:2: loop: B -> A -> B"));
-	check(ask(loop, NULL, "B", &msg) == -1);
-	check(said(&msg, "f:7: loop: A -> B -> A"));
-	check(ask(loop, a0, "B", &msg) == 0 && said(&msg, ""));
+	/* net needs tls, and tls needs net. */
+	check(ask(loop, NULL, "net", NULL, &msg));
+	check(said(&msg, "f:2: loop: tls -> net -> tls"));
+	check(ask(loop, NULL, "tls", NULL, &msg));
+	check(said(&msg, "f:7: loop: net -> tls -> net"));
+	check(ask(loop, net0, "tls", "0", &msg) && said(&msg, ""));
 
 	/* A forced value wins over the value from the user. */
-	check(ask(force, NULL, "T", &msg) == 0);
-	check(ask(force, x1, "T", &msg) == 1);
-	check(ask(force, x1t0, "T", &msg) == 1);
-	check(ask(force, t1, "T", &msg) == 1);
-	check(ask("if ${T}\nT.force 1\nendif\n", NULL, "T", &msg) == -1);
-	check(said(&msg, "f:1: loop: T -> T"));
+	check(ask(force, NULL, "log", "0", &msg));
+	check(ask(force, debug1, "log", "1", &msg));
+	check(ask(force, debug1log0, "log", "1", &msg));
+	check(ask(force, log1, "log", "1", &msg));
+	check(ask("if ${log}\nlog.force 1\nendif\n", NULL, "log", NULL, &msg));
+	check(said(&msg, "f:1: loop: log -> log"));
 
-	/* No loop: ASCS needs only its own line under `if ${SERVER}`. */
-	check(ask(bt, s1, "ASCS", &msg) == 1 && said(&msg, ""));
-	check(ask(bt, s1, "ASE_SNK", &msg) == 1 && said(&msg, ""));
-	check(ask(bt, s1, "PAC_SNK", &msg) == 1 && said(&msg, ""));
-	check(ask(bt, NULL, "PAC_SNK", &msg) == 0 && said(&msg, ""));
+	/* No loop: net needs only its own line under `if ${server}`. */
+	check(ask(chain, server1, "net", "1", &msg) && said(&msg, ""));
+	check(ask(chain, server1, "tls", "1", &msg) && said(&msg, ""));
+	check(ask(chain, server1, "certs", "1", &msg) && said(&msg, ""));
+	check(ask(chain, NULL, "certs", "0", &msg) && said(&msg, ""));
 
 	/* The message of the lookup function, with the place of `${name}`. */
-	check(ask("A {\n if ${NOPE}\n  default 1\n endif\n}\n", NULL, "A",
-		  &msg) == -1);
+	check(ask("log {\n if ${NOPE}\n  default 1\n endif\n}\n", NULL, "log",
+		  NULL, &msg));
 	check(said(&msg, "f:2: no option 'NOPE'"));
 	/* The program asked for the name, so there is no place. */
-	check(ask("A 1\n", NULL, "NOPE", &msg) == -1);
+	check(ask("log 1\n", NULL, "NOPE", NULL, &msg));
 	check(said(&msg, "no option 'NOPE'"));
 	bazo_sbuf_release(&msg);
 }
@@ -1200,19 +1674,19 @@ static int scoped(const struct arbo_ctx *ctx, const char *name,
 /* The same name in two blocks is two names: no loop. */
 static void scopes(void)
 {
-	struct arbo t = ARBO_INIT;
+	struct arbo t = ARBO_INIT(t);
 	struct bazo_sbuf msg = BAZO_SBUF_INIT;
 	struct arbo_ctx ctx = ARBO_CTX_INIT(scoped, &t, &msg);
 	struct arbo_values vals = ARBO_VALUES_INIT;
 
 	check(!parse(&t,
 		     "target.lib {\n"
-		     "\tcflags -DLIB\n"
-		     "\tpublic ${cflags} -Ilib\n"
+		     "\tflags -DLIB\n"
+		     "\tpublic ${flags} -Ilib\n"
 		     "}\n"
 		     "target.app {\n"
-		     "\tcflags ${target.lib.public} -DAPP\n"
-		     "\trecipe cc ${cflags}\n"
+		     "\tflags ${target.lib.public} -DAPP\n"
+		     "\trecipe cc ${flags}\n"
 		     "\trecipe ld ${output}\n"
 		     "}\n"
 		     "output a.out\n"
@@ -1270,7 +1744,7 @@ static int inst(const struct arbo_ctx *ctx, const char *name,
 /* The same lookup with other data is not a loop. */
 static void instances(void)
 {
-	struct arbo t = ARBO_INIT;
+	struct arbo t = ARBO_INIT(t);
 	struct bazo_sbuf msg = BAZO_SBUF_INIT;
 	struct bazo_svec words = BAZO_SVEC_INIT;
 	struct inst boot = { &t, "boot", NULL };
@@ -1334,8 +1808,8 @@ static void asks(void)
 	struct bazo_svec value = BAZO_SVEC_INIT;
 	struct arbo_ctx ctx = ARBO_CTX_INIT(lookup, (void *)vars, &msg);
 	struct arbo_ctx none = ARBO_CTX_INIT(NULL, NULL, &msg);
-	struct arbo t = ARBO_INIT;
-	struct arbo out = ARBO_INIT;
+	struct arbo t = ARBO_INIT(t);
+	struct arbo out = ARBO_INIT(out);
 	int last;
 
 	/* The words are added at the end. */
@@ -1391,12 +1865,12 @@ static void asks(void)
 
 static void eval_node(void)
 {
-	struct arbo t = ARBO_INIT;
+	struct arbo t = ARBO_INIT(t);
 	struct bazo_sbuf msg = BAZO_SBUF_INIT;
 	struct arbo_ctx ctx = ARBO_CTX_INIT(lookup, (void *)vars, &msg);
 	struct arbo_values vals = ARBO_VALUES_INIT;
 	struct bazo_svec words = BAZO_SVEC_INIT;
-	const struct arbo_line *line;
+	const struct arbo_item *line;
 	const struct arbo_node *n;
 
 	check(!parse(&t,
@@ -1420,11 +1894,11 @@ static void eval_node(void)
 	/* All the values of a node, in the order of the lines. */
 	n = arbo_find(t.root, "src");
 	check(!arbo_eval(n, &ctx, &vals) && vals.nr == 3);
-	check(vals.nr == 3 && vals.v[0].line == n->values[0] &&
+	check(vals.nr == 3 && vals.v[0].item == value_at(n, 0) &&
 	      vals.v[0].words.nr == 1 && !vals.v[0].words.v[1]);
-	check(vals.nr == 3 && vals.v[1].line == n->values[1] &&
+	check(vals.nr == 3 && vals.v[1].item == value_at(n, 1) &&
 	      vals.v[1].words.nr == 3 && !strcmp(vals.v[1].words.v[2], "y"));
-	check(vals.nr == 3 && vals.v[2].line == n->values[3] &&
+	check(vals.nr == 3 && vals.v[2].item == value_at(n, 3) &&
 	      !vals.v[2].words.nr);
 	/* The next values are added at the end. */
 	check(!arbo_eval(arbo_find(t.root, "one"), &ctx, &vals));
@@ -1440,10 +1914,10 @@ static void eval_node(void)
 
 	/* A node with at most one value. */
 	check(!bazo_svec_push(&words, "old"));
-	line = n->values[0];
+	line = value_at(n, 0);
 	check(!arbo_eval_one(arbo_find(t.root, "none"), &ctx, &words, &line));
 	check(!line && words.nr == 1);
-	line = n->values[0];
+	line = value_at(n, 0);
 	check(!arbo_eval_one(NULL, &ctx, &words, &line) && !line);
 	check(!arbo_eval_one(arbo_find(t.root, "one"), &ctx, &words, &line));
 	check(line && line->lineno == 4 && words.nr == 2 &&
@@ -1475,102 +1949,1679 @@ static void eval_node(void)
 	bazo_sbuf_release(&msg);
 }
 
-/* The example of arbo.md. */
+/* The example of the README. arbo_write() gives the same text. */
 static const char example[] =
-	"# The tick rate of FreeRTOS.\n"
-	"FREERTOS_HZ {\n"
-	"\ttype int\n"
-	"\tprompt \"configTICK_RATE_HZ\"\n"
-	"\trange 1 1000\n"
-	"\thelp\n"
-	"\t| Sets the FreeRTOS tick interrupt frequency in Hz (see\n"
-	"\t| configTICK_RATE_HZ documentation for more details).\n"
-	"}\n"
-	"FREERTOS_HZ 100\n"
-	"\n"
-	"component.spi_flash {\n"
-	"\tinclude include\n"
-	"\tif ${IDF_TARGET} eq \"linux\"\n"
-	"\t\tsrc linux/spi_flash_linux.c linux/flash_mmap.c\n"
-	"\t\trequires esp_hal_mspi esp_mspi esp_blockdev\n"
+	"# The text editor of the project.\n"
+	"program.edit {\n"
+	"\tversion 1.10\n"
+	"\tsummary \"A small text editor\"\n"
+	"\tsources main.c buffer.c\n"
+	"\tif ${os} eq \"windows\"\n"
+	"\t\tsources console_win.c\n"
+	"\t\tlibs user32\n"
 	"\telse\n"
-	"\t\tsrc spi_flash_chip_generic.c esp_flash_api.c\n"
-	"\t\trequires hal esp_hal_mspi esp_mspi esp_blockdev\n"
-	"\t\tif ${IDF_TARGET} eq \"esp32s2\"\n"
-	"\t\t\tpriv_requires esp_security\n"
+	"\t\tsources console_posix.c\n"
+	"\t\tif ${os} eq \"linux\"\n"
+	"\t\t\tflags -D_GNU_SOURCE\n"
 	"\t\tendif\n"
 	"\tendif\n"
+	"\thelp\n"
+	"\t\t| Edits text files.\n"
+	"\t\t| Press F1 for the list of keys.\n"
 	"}\n";
+
+static const struct var os_linux[] = {
+	{ "os", { "linux" } }, { NULL, { NULL } }
+};
+
+static const struct var os_windows[] = {
+	{ "os", { "windows" } }, { NULL, { NULL } }
+};
 
 static void eval_tree(void)
 {
-	static const struct var s2[] = {
-		{ "IDF_TARGET", { "esp32s2" } }, { NULL, { NULL } }
-	};
-	static const struct var linux_target[] = {
-		{ "IDF_TARGET", { "linux" } }, { NULL, { NULL } }
-	};
-	struct arbo t = ARBO_INIT;
-	struct arbo out = ARBO_INIT;
+	struct arbo t = ARBO_INIT(t);
+	struct arbo out = ARBO_INIT(out);
 	struct bazo_sbuf msg = BAZO_SBUF_INIT;
-	struct arbo_ctx ctx = ARBO_CTX_INIT(lookup, (void *)s2, &msg);
+	struct arbo_ctx ctx = ARBO_CTX_INIT(lookup, (void *)os_linux, &msg);
 	const struct arbo_node *n;
 
-	check(!arbo_parse(&t, "example.arbo", example, strlen(example), &msg));
+	check(!parse_as(&t, "example.arbo", example, &msg));
+	check(writes(file_at(&t, 0), example));
 	nlookups = 0;
 	check(!arbo_eval_tree(&t, &ctx, &out) && nlookups == 2);
 	check(same(&out,
-		   "FREERTOS_HZ=[100]\n"
-		   "FREERTOS_HZ.type=[int]\n"
-		   "FREERTOS_HZ.prompt=[configTICK_RATE_HZ]\n"
-		   "FREERTOS_HZ.range=[1][1000]\n"
-		   "FREERTOS_HZ.help=[Sets the FreeRTOS tick interrupt "
-		   "frequency in Hz (see\nconfigTICK_RATE_HZ documentation "
-		   "for more details).]\n"
-		   "component.spi_flash.include=[include]\n"
-		   "component.spi_flash.src=[spi_flash_chip_generic.c]"
-		   "[esp_flash_api.c]\n"
-		   "component.spi_flash.requires=[hal][esp_hal_mspi][esp_mspi]"
-		   "[esp_blockdev]\n"
-		   "component.spi_flash.priv_requires=[esp_security]\n"));
+		   "program.edit.version=[1.10]\n"
+		   "program.edit.summary=[A small text editor]\n"
+		   "program.edit.sources=[main.c][buffer.c]\n"
+		   "program.edit.sources=[console_posix.c]\n"
+		   "program.edit.flags=[-D_GNU_SOURCE]\n"
+		   "program.edit.help=[Edits text files.\n"
+		   "Press F1 for the list of keys.]\n"));
+	/* The result is a file without conditions and comments. */
+	check(out.nr_files == 1 && writes(file_at(&out, 0),
+	      "program.edit {\n"
+	      "\tversion 1.10\n"
+	      "\tsummary \"A small text editor\"\n"
+	      "\tsources main.c buffer.c\n"
+	      "\tsources console_posix.c\n"
+	      "\tflags -D_GNU_SOURCE\n"
+	      "\thelp\n"
+	      "\t\t| Edits text files.\n"
+	      "\t\t| Press F1 for the list of keys.\n"
+	      "}\n"));
 
 	/* The result does not need the first tree. */
 	arbo_release(&t);
-	n = arbo_find(out.root, "component.spi_flash.priv_requires");
-	check(n && n->nr_values == 1 && !n->values[0]->cond &&
-	      !strcmp(n->values[0]->file, "example.arbo") &&
-	      n->values[0]->lineno == 21 &&
-	      n->values[0]->block == n->parent && n->values[0]->node == n);
-	n = arbo_find(out.root, "FREERTOS_HZ");
-	check(n && n->nr_blocks == 1 && n->blocks[0]->lineno == 2 &&
-	      n->blocks[0]->block == out.root && n->nr_values == 1 &&
-	      n->values[0]->lineno == 10);
-	check(out.nr_lines == 11);
+	n = arbo_find(out.root, "program.edit.flags");
+	check(n && n->nr_values == 1 &&
+	      !strcmp(value_at(n, 0)->file->name, "example.arbo") &&
+	      value_at(n, 0)->lineno == 12 &&
+	      value_at(n, 0)->block == n->parent && value_at(n, 0)->node == n &&
+	      value_at(n, 0)->parent->kind == ARBO_BLOCK);
+	n = arbo_find(out.root, "program.edit");
+	check(n && n->nr_blocks == 1 && block_at(n, 0)->lineno == 2 &&
+	      block_at(n, 0)->block == out.root && !n->nr_values &&
+	      block_at(n, 0)->nr_items == 6 && !block_at(n, 0)->comment);
+	check(sound(&out));
 
 	/* The result of another evaluation is added to the tree. */
-	ctx.data = (void *)linux_target;
-	check(!parse(&t, "extra {\n\tx ${IDF_TARGET}\n}\nFREERTOS_HZ 200\n",
-		     &msg));
+	ctx.data = (void *)os_windows;
+	check(!parse(&t, "extra {\n\tx ${os}\n}\nprogram.edit.libs m\n", &msg));
 	check(!arbo_eval_tree(&t, &ctx, &out));
-	n = arbo_find(out.root, "FREERTOS_HZ");
-	check(n && n->nr_values == 2 && !strcmp(n->values[1]->file, "f") &&
-	      !strcmp(n->values[1]->words[0], "200"));
+	n = arbo_find(out.root, "program.edit.libs");
+	check(n && n->nr_values == 1 &&
+	      !strcmp(value_at(n, 0)->file->name, "f") &&
+	      !strcmp(value_at(n, 0)->words[0], "m"));
 	n = arbo_find(out.root, "extra.x");
-	check(n && !strcmp(n->values[0]->words[0], "linux") &&
-	      out.nr_lines == 14);
+	check(n && !strcmp(value_at(n, 0)->words[0], "windows") &&
+	      out.nr_files == 2 && sound(&out));
 
 	/* On an error, the tree does not change. */
 	arbo_release(&t);
 	check(!parse(&t, "more.a 1\nextra.y 2\nmore.b ${NOPE}\n", &msg));
 	check(arbo_eval_tree(&t, &ctx, &out) == ARBO_EDATA);
-	check(said(&msg, "f:3: unknown name 'NOPE'") && out.nr_lines == 14);
+	check(said(&msg, "f:3: unknown name 'NOPE'") && out.nr_files == 2);
 	check(!arbo_find(out.root, "more") &&
 	      !arbo_find(out.root, "extra.y") &&
-	      arbo_find(out.root, "extra.x"));
+	      arbo_find(out.root, "extra.x") && sound(&out));
 
 	arbo_release(&t);
 	arbo_release(&out);
 	bazo_sbuf_release(&msg);
+}
+
+/* The lines of a file as items: what the file says. */
+static void items(void)
+{
+	static const char text[] =
+		"# head\n"
+		"\n"
+		"\n"
+		"a 1 # one\n"
+		"b { #open\n"
+		"  c\n"
+		"  | t\n"
+		"} # close\n"
+		"if ${A}==1 # yes\n"
+		"  d 2\n"
+		"elif !${B}\n"
+		"else # no\n"
+		"  #!x\n"
+		"endif # done\n";
+	struct arbo t = ARBO_INIT(t);
+	struct bazo_sbuf sb = BAZO_SBUF_INIT;
+	const struct arbo_item *f;
+	const struct arbo_item *it;
+	const struct arbo_item *in;
+
+	check(!parse(&t, text, NULL));
+	f = file_at(&t, 0);
+	check(t.nr_files == 1 && f->kind == ARBO_FILE &&
+	      !strcmp(f->name, "f") && !f->parent && f->file == f &&
+	      f->block == t.root && f->nr_items == 5 && !f->lineno &&
+	      !f->node && !f->comment);
+
+	it = it_at(f, 0);
+	check(it->kind == ARBO_COMMENT && !strcmp(it->comment, "head") &&
+	      it->lineno == 1 && it->parent == f && it->file == f &&
+	      it->block == t.root && !it->node && !it->name && !it->nr_items);
+	/* A row of empty lines is one item. */
+	it = it_at(f, 1);
+	check(it->kind == ARBO_BLANK && it->lineno == 2 && !it->comment);
+
+	it = it_at(f, 2);
+	check(it->kind == ARBO_VALUE && !strcmp(it->name, "a") &&
+	      it->nr_words == 1 && !strcmp(it->words[0], "1") &&
+	      !strcmp(it->comment, "one") && it->lineno == 4 &&
+	      it->node == arbo_find(t.root, "a") && !it->end_comment &&
+	      !it->expr);
+
+	it = it_at(f, 3);
+	check(it->kind == ARBO_BLOCK && !strcmp(it->name, "b") &&
+	      !strcmp(it->comment, "open") &&
+	      !strcmp(it->end_comment, "close") && it->lineno == 5 &&
+	      it->nr_items == 1 && it->node == arbo_find(t.root, "b"));
+	in = it_at(it, 0);
+	check(in->kind == ARBO_VALUE && !strcmp(in->name, "c") &&
+	      in->is_text && in->nr_words == 1 && !strcmp(in->words[0], "t") &&
+	      in->block == it->node && in->parent == it && in->lineno == 6 &&
+	      in->file == f);
+
+	/* An `if` statement holds its branches, and a branch its lines. */
+	it = it_at(f, 4);
+	check(it->kind == ARBO_IF && it->lineno == 9 && it->nr_items == 3 &&
+	      !strcmp(it->end_comment, "done") && !it->expr && !it->comment &&
+	      !it->node && !it->name && it->block == t.root);
+	in = it_at(it, 0);
+	check(in->kind == ARBO_BRANCH && !strcmp(in->expr, "${A} == 1") &&
+	      !strcmp(in->comment, "yes") && in->lineno == 9 &&
+	      in->parent == it && in->block == t.root && in->nr_items == 1 &&
+	      it_at(in, 0)->kind == ARBO_VALUE &&
+	      it_at(in, 0)->parent == in && it_at(in, 0)->lineno == 10);
+	in = it_at(it, 1);
+	check(in->kind == ARBO_BRANCH && !strcmp(in->expr, "!${B}") &&
+	      in->lineno == 11 && !in->nr_items && !in->comment);
+	in = it_at(it, 2);
+	check(in->kind == ARBO_BRANCH && !in->expr &&
+	      !strcmp(in->comment, "no") && in->lineno == 12 &&
+	      in->nr_items == 1 && it_at(in, 0)->kind == ARBO_COMMENT &&
+	      !strcmp(it_at(in, 0)->comment, "!x") &&
+	      it_at(in, 0)->lineno == 13);
+
+	check(writes(f,
+		     "# head\n"
+		     "\n"
+		     "a 1 # one\n"
+		     "b { #open\n"
+		     "\tc\n"
+		     "\t\t| t\n"
+		     "} # close\n"
+		     "if ${A} == 1 # yes\n"
+		     "\td 2\n"
+		     "elif !${B}\n"
+		     "else # no\n"
+		     "\t#!x\n"
+		     "endif # done\n"));
+	/* The text of one item: its lines, without the tabs around it. */
+	check(writes(it_at(it_at(f, 3), 0), "c\n\t| t\n"));
+	check(writes(it_at(f, 3), "b { #open\n\tc\n\t\t| t\n} # close\n"));
+	check(writes(it_at(it_at(it_at(f, 4), 0), 0), "d 2\n"));
+	check(writes(it_at(f, 0), "# head\n") && writes(it_at(f, 1), "\n"));
+	check(writes(it_at(f, 2), "a 1 # one\n"));
+	/* A branch is only a part of its `if` statement. */
+	check(arbo_write(it_at(it_at(f, 4), 0), &sb) == ARBO_EINVAL &&
+	      !sb.len);
+	check(sound(&t));
+	arbo_release(&t);
+	bazo_sbuf_release(&sb);
+}
+
+/* Empty lines: a row of them is one line in the text. */
+static void blanks(void)
+{
+	struct arbo t = ARBO_INIT(t);
+	struct arbo_item *f;
+	struct arbo_item *it;
+
+	/* The parser makes one item from a row of empty lines. */
+	check(!parse(&t, "a 1\n\n\n\nb 2\n", NULL));
+	f = file_at(&t, 0);
+	check(f->nr_items == 3 && it_at(f, 1)->kind == ARBO_BLANK);
+	/* New empty lines after an empty line are a part of its row. */
+	check(!add_lines(f, it_at(f, 2), "\n\n", NULL) && f->nr_items == 3);
+	/* Before an empty line, a new empty line is an item of its own. */
+	check(!add_lines(f, it_at(f, 1), "\nc 3\n", NULL) && f->nr_items == 5);
+	check(writes(f, "a 1\n\nc 3\n\nb 2\n") && sound(&t));
+	/* A program can add two empty lines in a row: one is written. */
+	check(!arbo_add_blank(f, it_at(f, 1), &it) && f->nr_items == 6 &&
+	      it->kind == ARBO_BLANK && arbo_next(it)->kind == ARBO_BLANK);
+	check(writes(f, "a 1\n\nc 3\n\nb 2\n") && sound(&t));
+	/* None is written at the start or at the end. */
+	check(!arbo_add_blank(f, arbo_first(f), NULL) &&
+	      !arbo_add_blank(f, NULL, NULL) && !arbo_add_blank(f, NULL, NULL));
+	check(f->nr_items == 9 && writes(f, "a 1\n\nc 3\n\nb 2\n") &&
+	      sound(&t));
+	arbo_release(&t);
+}
+
+/* The lists of a tree: the loops, and the functions that give one item. */
+static void lists(void)
+{
+	static const char text[] =
+		"# head\n"
+		"a 1\n"
+		"b {\n"
+		"  a 2\n"
+		"  c 3\n"
+		"}\n"
+		"a 4\n"
+		"if ${A}\n"
+		"  b.c 5\n"
+		"else\n"
+		"endif\n"
+		"b {\n"
+		"}\n";
+	static const char *const w[] = { "w" };
+	struct arbo t = ARBO_INIT(t);
+	const struct arbo_node *a;
+	const struct arbo_node *b;
+	const struct arbo_node *bc;
+	const struct arbo_node *child;
+	struct arbo_item *f;
+	struct arbo_item *g;
+	struct arbo_item *it;
+	struct arbo_item *next;
+	struct arbo_item *blk;
+	struct arbo_item *cond;
+	size_t n;
+	int err = 0;
+
+	/* A tree without files. */
+	check(!arbo_first_file(&t) && !arbo_last_file(&t));
+	n = 0;
+	ARBO_FOR_EACH_FILE(f, &t)
+		n++;
+	check(!n && !f);
+	n = 0;
+	ARBO_FOR_EACH_CHILD(child, t.root)
+		n++;
+	check(!n && !child);
+
+	/* The files, in the order they were added. */
+	check(!parse(&t, text, NULL));
+	f = arbo_first_file(&t);
+	check(f && f == arbo_last_file(&t) && !strcmp(f->name, "f"));
+	check(!parse_as(&t, "g", "a 6\n", NULL));
+	g = arbo_last_file(&t);
+	check(arbo_first_file(&t) == f && g != f && !strcmp(g->name, "g"));
+	check(!arbo_add_file(&t, "h", &it) && arbo_last_file(&t) == it &&
+	      arbo_first_file(&t) == f);
+	n = 0;
+	ARBO_FOR_EACH_FILE(it, &t)
+		check(it == (n == 0 ? f : n == 1 ? g : arbo_last_file(&t)) &&
+		      n++ < 3);
+	check(n == 3 && !it && t.nr_files == 3);
+	check(!arbo_remove(&t, arbo_last_file(&t)) &&
+	      arbo_last_file(&t) == g && t.nr_files == 2);
+
+	/* The items in a file: the first, the last and the neighbors. */
+	it = arbo_first(f);
+	check(it->kind == ARBO_COMMENT && !arbo_prev(it) && f->nr_items == 6);
+	it = arbo_next(it);
+	check(writes(it, "a 1\n") && arbo_prev(it) == arbo_first(f));
+	blk = arbo_next(it);
+	check(blk->kind == ARBO_BLOCK && arbo_prev(blk) == it);
+	it = arbo_last(f);
+	check(it->kind == ARBO_BLOCK && it != blk && !arbo_next(it));
+	cond = arbo_prev(it);
+	check(cond->kind == ARBO_IF && arbo_next(cond) == it);
+	n = 0;
+	ARBO_FOR_EACH_ITEM(it, f)
+		check(it->parent == f && it_at(f, n++) == it);
+	check(n == 6 && !it);
+	/* A break keeps the item. */
+	ARBO_FOR_EACH_ITEM(it, f)
+		if (it->kind == ARBO_IF)
+			break;
+	check(it == cond);
+
+	/* The loop does not go into the items. */
+	check(blk->nr_items == 2 && writes(arbo_first(blk), "a 2\n") &&
+	      writes(arbo_last(blk), "c 3\n") &&
+	      arbo_next(arbo_first(blk)) == arbo_last(blk) &&
+	      !arbo_next(arbo_last(blk)) && !arbo_prev(arbo_first(blk)));
+	/* An `if` statement holds its branches. */
+	check(cond->nr_items == 2 && arbo_first(cond)->expr &&
+	      !arbo_last(cond)->expr &&
+	      arbo_next(arbo_first(cond)) == arbo_last(cond));
+	/* An item without items. */
+	check(!arbo_first(arbo_first(f)) && !arbo_last(arbo_first(f)) &&
+	      !arbo_first(arbo_last(cond)) && !arbo_first(arbo_last(f)));
+
+	/* The value lines of a node, in the order of the files and lines. */
+	a = arbo_find(t.root, "a");
+	b = arbo_find(t.root, "b");
+	bc = arbo_find(t.root, "b.c");
+	check(a && b && bc && a->nr_values == 3 && bc->nr_values == 2);
+	n = 0;
+	ARBO_FOR_EACH_VALUE(it, a) {
+		check(it->node == a && it->kind == ARBO_VALUE);
+		check(writes(it, n == 0 ? "a 1\n" :
+				 n == 1 ? "a 4\n" : "a 6\n"));
+		check(it->file == (n < 2 ? f : g));
+		n++;
+	}
+	check(n == 3 && !it);
+	n = 0;
+	ARBO_FOR_EACH_VALUE(it, bc) {
+		check(writes(it, n ? "b.c 5\n" : "c 3\n"));
+		n++;
+	}
+	check(n == 2 && !it);
+	/* A node without value lines. */
+	n = 0;
+	ARBO_FOR_EACH_VALUE(it, b)
+		n++;
+	check(!n && !it && !b->nr_values);
+
+	/* The blocks of a node. */
+	n = 0;
+	ARBO_FOR_EACH_BLOCK(it, b) {
+		check(it->node == b && it->kind == ARBO_BLOCK);
+		check(it == (n ? arbo_last(f) : blk));
+		n++;
+	}
+	check(n == 2 && !it && b->nr_blocks == 2);
+	n = 0;
+	ARBO_FOR_EACH_BLOCK(it, a)
+		n++;
+	check(!n && !it);
+
+	/* The children of a node, in the order of their first line. */
+	n = 0;
+	ARBO_FOR_EACH_CHILD(child, t.root) {
+		check(child->parent == t.root && child == (n ? b : a));
+		n++;
+	}
+	check(n == 2 && !child && t.root->nr_children == 2);
+	n = 0;
+	ARBO_FOR_EACH_CHILD(child, b) {
+		check(!strcmp(child->name, n ? "c" : "a"));
+		n++;
+	}
+	check(n == 2 && !child);
+	n = 0;
+	ARBO_FOR_EACH_CHILD(child, a)
+		n++;
+	check(!n && !child);
+
+	/* Every other step is a macro of bazo list. */
+	check(BAZO_LIST_FIRST_ENTRY(&b->blocks, struct arbo_item,
+				    node_link) == blk);
+	check(BAZO_LIST_LAST_ENTRY(&a->values, struct arbo_item,
+				   node_link) == arbo_first(g));
+	check(BAZO_LIST_NEXT_ENTRY(f, &t.files, struct arbo_item, link) == g &&
+	      !BAZO_LIST_NEXT_ENTRY(g, &t.files, struct arbo_item, link));
+	check(BAZO_LIST_FIRST_ENTRY(&t.root->children, struct arbo_node,
+				    link) == a);
+
+	/* arbo_next() is the place after an item. */
+	it = arbo_first(blk);
+	check(!arbo_add_value(blk, arbo_next(it), "x", w, 1, &next) &&
+	      arbo_next(it) == next && writes(blk, "b {\n"
+						   "\ta 2\n"
+						   "\tx w\n"
+						   "\tc 3\n"
+						   "}\n"));
+	it = arbo_last(blk);
+	check(!arbo_add_value(blk, arbo_next(it), "y", w, 1, &next) &&
+	      arbo_last(blk) == next && arbo_prev(next) == it);
+
+	/* A loop that removes items reads the next item first. */
+	for (it = arbo_first(blk); it && !err; it = next) {
+		next = arbo_next(it);
+		if (strcmp(it->name, "c"))
+			err = arbo_remove(&t, it);
+	}
+	check(!err && blk->nr_items == 1 && writes(blk, "b {\n\tc 3\n}\n"));
+	for (it = arbo_first(f); it && !err; it = next) {
+		next = arbo_next(it);
+		err = arbo_remove(&t, it);
+	}
+	check(!err && !f->nr_items && !arbo_first(f) && !arbo_last(f) &&
+	      writes(f, ""));
+	check(a->nr_values == 1 && !arbo_find(t.root, "b") &&
+	      same(&t, "a=[6]\n"));
+	check(sound(&t));
+	arbo_release(&t);
+	check(!arbo_first_file(&t) && !arbo_last_file(&t));
+}
+
+/* The text that arbo_write() gives has one form. */
+static void write(void)
+{
+	struct arbo t = ARBO_INIT(t);
+	struct bazo_sbuf sb = BAZO_SBUF_INIT;
+
+	/* One space between words, and one tab for each block and branch. */
+	check(formats("  a   1\t2  \n\tb\n", "a 1 2\nb\n"));
+	check(formats("a {\nb.c {\nd 1\n}\n}\n",
+		      "a {\n\tb.c {\n\t\td 1\n\t}\n}\n"));
+	check(formats("a{\nif 1\nif 0\nb 1\nelse\nc {\n}\nendif\nendif\n}\n",
+		      "a {\n\tif 1\n\t\tif 0\n\t\t\tb 1\n\t\telse\n"
+		      "\t\t\tc {\n\t\t\t}\n\t\tendif\n\tendif\n}\n"));
+
+	/* Quotes stay where the file has them. A word gets them when needed. */
+	check(formats("a \"b\" c \"\" \"d e\"\n", "a \"b\" c \"\" \"d e\"\n"));
+	check(formats("a b\\ c \\#d \\$e \\{ x\\\"y \\\\\n",
+		      "a \"b c\" \"#d\" \"\\$e\" \"{\" \"x\\\"y\" \"\\\\\"\n"));
+	check(formats("a -DNAME=\"x y\" a\"\"b\n",
+		      "a \"-DNAME=x y\" \"ab\"\n"));
+	check(formats("a \"'\" \\' x#y \"#z\" | }x{\n", "") == 0);
+	check(formats("a \"'\" \\' x#y \"#z\" |\n",
+		      "a \"'\" \"'\" x#y \"#z\" |\n"));
+	/* Lookups are written as they are. */
+	check(formats("a ${X} \"${X}\" a${X}b \"${X} ${Y}\" ${X}${Y} "
+		      "\"\"${X}\n",
+		      "a ${X} \"${X}\" a${X}b \"${X} ${Y}\" ${X}${Y} "
+		      "\"${X}\"\n"));
+	check(formats("a \"x\"${X} ${a.b}/\\$\n",
+		      "a \"x${X}\" \"${a.b}/\\$\"\n"));
+
+	/* Comments keep their text. The spaces at the end go away. */
+	check(formats("#x\n# x\n#\n#   \n#  two\n#\ty\n",
+		      "#x\n# x\n#\n#\n#  two\n#\ty\n"));
+	check(formats("a 1 #c\na 2     # d  \nb { # e\n} #f\nc #\n",
+		      "a 1 #c\na 2 # d\nb { # e\n} #f\nc #\n"));
+	check(formats("if 1 #a\nelif 0 # b\nelse #c \nendif\t#  d\n",
+		      "if 1 #a\nelif 0 # b\nelse #c\nendif #  d\n"));
+
+	/* At most one empty line, and none at a start or at an end. */
+	check(formats("\n\na 1\n\n\n\nb {\n\n c 1\n\n\n d 2\n\n}\n\n",
+		      "a 1\n\nb {\n\tc 1\n\n\td 2\n}\n"));
+	check(formats("if 1\n\n a 1\n\nelse\n\n\n b 1\n\nendif\n",
+		      "if 1\n\ta 1\nelse\n\tb 1\nendif\n"));
+	check(formats("\n \n\t\n", "") && formats("", ""));
+	check(formats("a {\n\n}\nif 1\n\nendif\n", "a {\n}\nif 1\nendif\n"));
+
+	/* Text lines are one tab deeper than their value line. */
+	check(formats("t\n|x\n|  y \n|\n", "t\n\t| x\n\t|  y \n\t|\n"));
+	check(formats("a {\nt # c\n| x\n}\n", "a {\n\tt # c\n\t\t| x\n}\n"));
+	check(formats("t\n|\n", "t\n\t|\n"));
+
+	/* An expression has one space around `&&`, `||` and a comparison. */
+	check(formats("if(${A})&&!  ${B}||1<2\nendif\n",
+		      "if (${A}) && !${B} || 1 < 2\nendif\n"));
+	check(formats("if \"a\"eq\"b\"||${X}>=0x10&&-1!=${a.b}\n"
+		      "elif ! ! ( ${A} )\nendif\n",
+		      "if \"a\" eq \"b\" || ${X} >= 0x10 && -1 != ${a.b}\n"
+		      "elif !!(${A})\nendif\n"));
+	check(formats("if\t\"a b\"\tne\t\"a\\\"\\$b\"\nendif\n",
+		      "if \"a b\" ne \"a\\\"\\$b\"\nendif\n"));
+
+	/* A name has quotes only where it needs them. */
+	check(formats("\"a\".b.\"c d\" 1\n\"x\" {\n}\n\"if\" 2\n"
+		      "\"if\".\"y\" 3\n",
+		      "a.b.\"c d\" 1\nx {\n}\n\"if\" 2\nif.y 3\n"));
+	check(formats("\"a\\.b\".\"c\\\"\\\\\\$\" 1\n",
+		      "\"a.b\".\"c\\\"\\\\\\$\" 1\n"));
+
+	/* The line ends are LF, and the last line has one. */
+	check(formats("a 1\r\nb {\r\n}\r\n", "a 1\nb {\n}\n"));
+	check(formats("\xEF\xBB\xBF" "a 1", "a 1\n"));
+
+	/* A word with a line end or a tab is written with an escape. */
+	check(formats("a 1\r", "a \"1\\r\"\n"));
+	check(formats("a \"x\\ty\" b\\nc \"x\ty\"\n",
+		      "a \"x\\ty\" \"b\\nc\" \"x\\ty\"\n"));
+	/* One word with a newline is written as text lines. */
+	check(formats("a \"b\\nc\"\n", "a\n\t| b\n\t| c\n"));
+	check(formats("a \"\\n\"\n", "a\n\t|\n\t|\n"));
+	/* A text line cannot end with a CR, so the word gets quotes. */
+	check(formats("a\n| x\r\r\n", "a \"x\\r\"\n"));
+	check(formats("a\n| x\r\r\n| y\n", "a \"x\\r\\ny\"\n"));
+	check(formats("a\n| x\ry\n", "a\n\t| x\ry\n"));
+
+	/* The text is added at the end of the buffer. */
+	check(!parse(&t, "a 1\n", NULL) && !bazo_sbuf_addstr(&sb, "old:"));
+	check(!arbo_write(file_at(&t, 0), &sb) && !strcmp(sb.buf, "old:a 1\n"));
+	arbo_release(&t);
+
+	/* A string in quotes, for an expression. */
+	bazo_sbuf_setlen(&sb, 0);
+	check(!arbo_quote("", &sb) && !strcmp(sb.buf, "\"\""));
+	check(!arbo_quote("a \"b\" $c \\ \n\t\r'#{}", &sb));
+	check(!strcmp(sb.buf, "\"\"\"a \\\"b\\\" \\$c \\\\ \\n\\t\\r'#{}\""));
+	bazo_sbuf_release(&sb);
+}
+
+/* Is `want` the first value of the node at `path`, after an evaluation? */
+static int gives(const struct arbo *t, const struct var *user,
+		 const char *path, const char *want)
+{
+	struct arbo_ctx ctx = ARBO_CTX_INIT(lookup, (void *)user, NULL);
+	struct arbo_values vals = ARBO_VALUES_INIT;
+	struct bazo_sbuf sb = BAZO_SBUF_INIT;
+	size_t i;
+	size_t j;
+	int ok;
+
+	ok = !arbo_eval(arbo_find(t->root, path), &ctx, &vals);
+	for (i = 0; ok && i < vals.nr; i++) {
+		for (j = 0; j < vals.v[i].words.nr; j++)
+			check(!bazo_sbuf_addf(&sb, "[%s]",
+					      vals.v[i].words.v[j]));
+		check(!bazo_sbuf_addch(&sb, '\n'));
+	}
+	ok = ok && !strcmp(sb.buf, want);
+	if (!ok)
+		printf("# the values are:\n%s# end of the values\n", sb.buf);
+	arbo_values_release(&vals);
+	bazo_sbuf_release(&sb);
+	return ok;
+}
+
+/* A program makes a file: the example of the README. */
+static void build(void)
+{
+	static const char *const version[] = { "1.10" };
+	static const char *const summary[] = { "A small text editor" };
+	static const char *const sources[] = { "main.c", "buffer.c" };
+	static const char *const win[] = { "console_win.c" };
+	static const char *const user32[] = { "user32" };
+	static const char *const posix[] = { "console_posix.c" };
+	static const char *const gnu[] = { "-D_GNU_SOURCE" };
+	static const char *const odd[] = {
+		"${x}", "a b", "", "#c", "it's", "a#b", "{", "x\ty", "$", "\\"
+	};
+	struct arbo t = ARBO_INIT(t);
+	struct bazo_sbuf msg = BAZO_SBUF_INIT;
+	struct arbo_ctx ctx = ARBO_CTX_INIT(lookup, (void *)os_linux, &msg);
+	struct arbo out = ARBO_INIT(out);
+	struct arbo_values vals = ARBO_VALUES_INIT;
+	struct arbo_item *file = NULL;
+	struct arbo_item *block = NULL;
+	struct arbo_item *branch = NULL;
+	struct arbo_item *inner = NULL;
+	struct arbo_item *it = NULL;
+	size_t i;
+
+	check(!arbo_add_file(&t, "example.arbo", &file));
+	check(file && file->kind == ARBO_FILE && t.nr_files == 1 &&
+	      file_at(&t, 0) == file && t.root != &arbo_empty &&
+	      file->block == t.root && !file->nr_items);
+	check(!arbo_add_comment(file, NULL, "The text editor of the project.",
+				&it));
+	check(it && it->kind == ARBO_COMMENT && it->parent == file &&
+	      !it->lineno);
+	check(!arbo_add_block(file, NULL, "program.edit", &block));
+	check(block && block->node == arbo_find(t.root, "program.edit"));
+	check(!arbo_add_value(block, NULL, "version", version, 1, NULL));
+	check(!arbo_add_value(block, NULL, "summary", summary, 1, NULL));
+	check(!arbo_add_value(block, NULL, "sources", sources, 2, &it));
+	check(it && it->nr_words == 2 && !strcmp(it->words[1], "buffer.c") &&
+	      !it->words[2] && it->block == block->node &&
+	      it->node == arbo_find(t.root, "program.edit.sources"));
+	check(!arbo_add_if(block, NULL, "${os}  eq\"windows\"", &branch));
+	check(branch && branch->kind == ARBO_BRANCH &&
+	      branch->parent->kind == ARBO_IF &&
+	      branch->parent->parent == block &&
+	      !strcmp(branch->expr, "${os} eq \"windows\""));
+	check(!arbo_add_value(branch, NULL, "sources", win, 1, NULL));
+	check(!arbo_add_value(branch, NULL, "libs", user32, 1, NULL));
+	check(!arbo_add_else(branch, &branch));
+	check(branch && branch->kind == ARBO_BRANCH && !branch->expr);
+	check(!arbo_add_value(branch, NULL, "sources", posix, 1, NULL));
+	check(!arbo_add_if(branch, NULL, "${os} eq \"linux\"", &inner));
+	check(!arbo_add_value(inner, NULL, "flags", gnu, 1, NULL));
+	check(!arbo_add_text(block, NULL, "help", "Edits text files.\n"
+			     "Press F1 for the list of keys.", &it));
+	check(it && it->is_text && it->nr_words == 1);
+	check(writes(file, example) && sound(&t));
+
+	/* The tree is evaluated as the tree of a parsed file. */
+	check(gives(&t, os_linux, "program.edit.sources",
+		    "[main.c][buffer.c]\n[console_posix.c]\n"));
+	check(gives(&t, os_windows, "program.edit.sources",
+		    "[main.c][buffer.c]\n[console_win.c]\n"));
+	check(gives(&t, os_linux, "program.edit.flags", "[-D_GNU_SOURCE]\n"));
+	check(gives(&t, os_windows, "program.edit.flags", ""));
+	check(!arbo_eval_tree(&t, &ctx, &out) && sound(&out));
+	check(arbo_find(out.root, "program.edit.flags") &&
+	      !arbo_find(out.root, "program.edit.libs"));
+	arbo_release(&out);
+
+	/* A word is plain text: arbo writes its quotes and escapes. */
+	check(!arbo_add_value(file, NULL, "odd", odd, 10, &it));
+	for (i = 0; it && i < 10; i++)
+		check(!strcmp(it->words[i], odd[i]));
+	check(writes(it, "odd \"\\${x}\" \"a b\" \"\" \"#c\" \"it's\" a#b "
+		     "\"{\" \"x\\ty\" \"\\$\" \"\\\\\"\n"));
+	check(gives(&t, NULL, "odd",
+		    "[${x}][a b][][#c][it's][a#b][{][x\ty][$][\\]\n"));
+	/* A value without words, and text of one line. */
+	check(!arbo_add_value(file, NULL, "none", NULL, 0, &it));
+	check(it && it->words && !it->nr_words && writes(it, "none\n"));
+	check(!arbo_add_text(file, NULL, "one", "a \"b\" ${c} # d", &it));
+	check(writes(it, "one\n\t| a \"b\" ${c} # d\n"));
+	check(gives(&t, NULL, "one", "[a \"b\" ${c} # d]\n"));
+	check(!arbo_add_text(file, NULL, "one", "", &it));
+	check(writes(it, "one\n\t|\n") && sound(&t));
+
+	/* A name is written as in a file, also with quotes. */
+	check(!arbo_add_value(file, NULL, "file.\"main.c\".flags", gnu, 1,
+			      &it));
+	check(it && !strcmp(it->name, "file.\"main.c\".flags") &&
+	      it->node == arbo_child(arbo_child(arbo_child(t.root, "file"),
+						"main.c"), "flags"));
+	check(!arbo_add_block(file, NULL, "\"a\".\"if\"", &it));
+	check(it && !strcmp(it->name, "a.if"));
+	check(!arbo_add_value(file, NULL, "\"else\"", NULL, 0, &it));
+	check(it && !strcmp(it->name, "\"else\"") && sound(&t));
+	check(arbo_add_value(file, NULL, "", NULL, 0, &it) == ARBO_EINVAL);
+	check(arbo_add_value(file, NULL, "a b", NULL, 0, &it) == ARBO_EINVAL);
+	check(arbo_add_value(file, NULL, "a..b", NULL, 0, &it) == ARBO_EINVAL);
+	check(arbo_add_value(file, NULL, "a.", NULL, 0, &it) == ARBO_EINVAL);
+	check(arbo_add_value(file, NULL, "${a}", NULL, 0, &it) == ARBO_EINVAL);
+	check(arbo_add_value(file, NULL, "\"a", NULL, 0, &it) == ARBO_EINVAL);
+	check(arbo_add_value(file, NULL, "a ", NULL, 0, &it) == ARBO_EINVAL);
+	check(arbo_add_block(file, NULL, "a{", &it) == ARBO_EINVAL);
+	check(arbo_add_text(file, NULL, "a#", "x", &it) == ARBO_EINVAL);
+
+	/* Only a file, a block and a branch hold lines. */
+	it = it_at(file, 0);
+	check(arbo_add_value(it, NULL, "a", NULL, 0, NULL) == ARBO_EINVAL);
+	check(arbo_add_block(branch->parent, NULL, "a", NULL) == ARBO_EINVAL);
+	check(arbo_add_blank(it_at(block, 0), NULL, NULL) == ARBO_EINVAL);
+	check(arbo_add_comment(NULL, NULL, "x", NULL) == ARBO_EINVAL);
+	check(arbo_add_if(it, NULL, "1", NULL) == ARBO_EINVAL);
+	/* The item before the new one is in the same place. */
+	check(arbo_add_value(file, it_at(block, 0), "a", NULL, 0, NULL) ==
+	      ARBO_EINVAL);
+	check(arbo_add_if(block, it_at(file, 0), "1", NULL) == ARBO_EINVAL);
+	check(arbo_add_comment(file, branch, "x", NULL) == ARBO_EINVAL);
+
+	/* An expression is written as after `if` in a file. */
+	check(arbo_add_if(file, NULL, "", &it) == ARBO_EINVAL);
+	check(arbo_add_if(file, NULL, "linux", &it) == ARBO_EINVAL);
+	check(arbo_add_if(file, NULL, "${a} ==", &it) == ARBO_EINVAL);
+	check(arbo_add_if(file, NULL, "${a} # c", &it) == ARBO_EINVAL);
+	check(arbo_add_if(file, NULL, "${a}) ", &it) == ARBO_EINVAL);
+	check(arbo_add_if(file, NULL, "1\nx 1", &it) == ARBO_EINVAL);
+	check(arbo_add_if(file, NULL, "\"a\nb\" eq \"\"", &it) == ARBO_EINVAL);
+	check(arbo_add_elif(branch, "\"a\nb\" eq \"\"", &it) == ARBO_EINVAL);
+	check(arbo_add_if(file, NULL, NULL, &it) == ARBO_EINVAL);
+	check(arbo_add_elif(branch, "1 <", &it) == ARBO_EINVAL);
+	check(arbo_add_elif(branch, NULL, &it) == ARBO_EINVAL);
+	check(arbo_add_elif(block, "1", &it) == ARBO_EINVAL);
+	check(arbo_add_elif(NULL, "1", &it) == ARBO_EINVAL);
+	check(arbo_add_else(file, &it) == ARBO_EINVAL);
+	/* Only one `else`, and `elif` goes before it. */
+	check(arbo_add_else(branch, &it) == ARBO_EINVAL);
+	check(arbo_add_else(branch->parent, &it) == ARBO_EINVAL);
+	/* `else` has no expression. */
+	check(arbo_set_expr(branch, "1") == ARBO_EINVAL);
+	check(!arbo_add_elif(branch, " ${os}eq\"mac\" ", &it));
+	check(it && pos_of(it) == 1 && pos_of(branch) == 2 &&
+	      !strcmp(it->expr, "${os} eq \"mac\"") &&
+	      it->parent == branch->parent);
+	check(!arbo_add_elif(branch->parent, "0", &it) && it &&
+	      pos_of(it) == 2);
+	check(writes(branch->parent,
+		     "if ${os} eq \"windows\"\n"
+		     "\tsources console_win.c\n"
+		     "\tlibs user32\n"
+		     "elif ${os} eq \"mac\"\n"
+		     "elif 0\n"
+		     "else\n"
+		     "\tsources console_posix.c\n"
+		     "\tif ${os} eq \"linux\"\n"
+		     "\t\tflags -D_GNU_SOURCE\n"
+		     "\tendif\n"
+		     "endif\n"));
+	check(arbo_add_comment(file, NULL, "a\nb", &it) == ARBO_EINVAL);
+	check(sound(&t));
+
+	/* A line that a program added has no number. */
+	check(!add_lines(inner, NULL, "bad ${NOPE}\n", &msg));
+	check(arbo_eval(arbo_find(t.root, "program.edit.bad"), &ctx, &vals) ==
+	      ARBO_EDATA);
+	check(said(&msg, "example.arbo: unknown name 'NOPE'") && !vals.nr);
+	arbo_values_release(&vals);
+	arbo_release(&t);
+	bazo_sbuf_release(&msg);
+}
+
+/* A program changes a file that it has parsed. */
+static void edit(void)
+{
+	static const char text[] =
+		"# settings\n"
+		"name old\n"
+		"list {\n"
+		"\titem a\n"
+		"\titem c\n"
+		"}\n"
+		"if ${A}\n"
+		"\tflag 1\n"
+		"endif\n"
+		"note\n"
+		"\t| x\n";
+	static const char *const two[] = { "new", "two words" };
+	static const char *const b[] = { "b" };
+	static const char *const lines[] = { "l1\nl2" };
+	struct arbo t = ARBO_INIT(t);
+	struct arbo other = ARBO_INIT(other);
+	struct arbo_item *file;
+	struct arbo_item *list;
+	struct arbo_item *stmt;
+	struct arbo_item *note;
+	struct arbo_item *it = NULL;
+	struct arbo_item *br = NULL;
+	const struct arbo_node *n;
+
+	check(!parse(&t, text, NULL) && !parse(&other, "x 1\n", NULL));
+	file = file_at(&t, 0);
+	list = it_at(file, 2);
+	stmt = it_at(file, 3);
+	note = it_at(file, 4);
+
+	/* The words of a value line. */
+	check(!arbo_set_words(it_at(file, 1), two, 2));
+	check(writes(it_at(file, 1), "name new \"two words\"\n"));
+	check(it_at(file, 1)->nr_words == 2 && it_at(file, 1)->lineno == 2);
+	check(!arbo_set_words(it_at(file, 1), NULL, 0));
+	check(writes(it_at(file, 1), "name\n") && !it_at(file, 1)->nr_words);
+	/* The words can be the words of the line. */
+	check(!arbo_set_words(it_at(file, 1), two, 2));
+	check(!arbo_set_words(it_at(file, 1), it_at(file, 1)->words, 1));
+	check(writes(it_at(file, 1), "name new\n"));
+	/* Text lines stay text lines while the value has one word. */
+	check(!arbo_set_words(note, lines, 1) && note->is_text);
+	check(writes(note, "note\n\t| l1\n\t| l2\n"));
+	check(!arbo_set_words(note, b, 1) && writes(note, "note\n\t| b\n"));
+	check(!arbo_set_words(note, two, 2) && !note->is_text);
+	check(writes(note, "note new \"two words\"\n"));
+	check(!arbo_set_words(note, b, 1) && writes(note, "note b\n"));
+	check(arbo_set_words(list, b, 1) == ARBO_EINVAL);
+	check(arbo_set_words(file, b, 1) == ARBO_EINVAL);
+	check(arbo_set_words(NULL, b, 1) == ARBO_EINVAL);
+
+	/* The expression of a branch. */
+	check(gives(&t, vars, "flag", "[1]\n"));
+	check(!arbo_set_expr(it_at(stmt, 0), " ${B}||!${A} "));
+	check(!strcmp(it_at(stmt, 0)->expr, "${B} || !${A}") &&
+	      it_at(stmt, 0)->lineno == 7);
+	check(gives(&t, vars, "flag", "") && sound(&t));
+	check(writes(stmt, "if ${B} || !${A}\n\tflag 1\nendif\n"));
+	check(arbo_set_expr(it_at(stmt, 0), "${A} &&") == ARBO_EINVAL);
+	check(arbo_set_expr(it_at(stmt, 0), "\"a\nb\" eq \"\"") == ARBO_EINVAL);
+	check(arbo_set_expr(it_at(stmt, 0), NULL) == ARBO_EINVAL);
+	check(arbo_set_expr(stmt, "1") == ARBO_EINVAL);
+	check(arbo_set_expr(list, "1") == ARBO_EINVAL);
+	check(arbo_set_expr(NULL, "1") == ARBO_EINVAL);
+	check(!strcmp(it_at(stmt, 0)->expr, "${B} || !${A}"));
+	check(!arbo_set_expr(it_at(stmt, 0), "${A}"));
+
+	/* A new line between two lines of the same node. */
+	check(!arbo_add_value(list, it_at(list, 1), "item", b, 1, &it));
+	n = arbo_find(t.root, "list.item");
+	check(n && n->nr_values == 3 && value_at(n, 1) == it && it &&
+	      pos_of(it) == 1 && !it->lineno && sound(&t));
+	check(same(&t, "name=[new]\nlist.item=[a]\nlist.item=[b]\n"
+		   "list.item=[c]\nflag=[1]\nnote=[b]\n"));
+
+	/* The comments. */
+	check(!arbo_set_comment(it, "added") &&
+	      writes(it, "item b # added\n"));
+	check(!arbo_set_comment(it, "  again  ") &&
+	      writes(it, "item b #   again\n"));
+	/* A file cannot keep spaces or a CR at the end of a line. */
+	check(!strcmp(it->comment, "  again") &&
+	      !arbo_set_comment(it, "cr \t\r") && !strcmp(it->comment, "cr"));
+	check(!arbo_set_comment(it, "") && writes(it, "item b #\n"));
+	check(!arbo_set_comment(it, NULL) && writes(it, "item b\n") &&
+	      !it->comment);
+	check(!arbo_set_comment(it_at(file, 0), "new settings"));
+	check(!strcmp(it_at(file, 0)->comment, "new settings"));
+	check(!arbo_set_comment(list, "open") &&
+	      !arbo_set_end_comment(list, "close"));
+	check(!arbo_set_comment(it_at(stmt, 0), "why") &&
+	      !arbo_set_end_comment(stmt, "end"));
+	check(!arbo_set_comment(note, "a note") && sound(&t));
+	check(writes(file,
+		     "# new settings\n"
+		     "name new\n"
+		     "list { # open\n"
+		     "\titem a\n"
+		     "\titem b\n"
+		     "\titem c\n"
+		     "} # close\n"
+		     "if ${A} # why\n"
+		     "\tflag 1\n"
+		     "endif # end\n"
+		     "note b # a note\n"));
+	check(!arbo_set_end_comment(list, NULL) && !list->end_comment);
+	check(!arbo_set_end_comment(stmt, NULL) && !stmt->end_comment);
+	/* An item has only the comments that its lines can have. */
+	check(arbo_set_comment(it_at(file, 0), NULL) == ARBO_EINVAL);
+	check(arbo_set_comment(file, "x") == ARBO_EINVAL);
+	check(arbo_set_comment(stmt, "x") == ARBO_EINVAL);
+	check(arbo_set_comment(NULL, "x") == ARBO_EINVAL);
+	check(arbo_set_comment(it, "a\nb") == ARBO_EINVAL);
+	check(arbo_set_end_comment(it, "x") == ARBO_EINVAL);
+	check(arbo_set_end_comment(it_at(stmt, 0), "x") == ARBO_EINVAL);
+	check(arbo_set_end_comment(file, "x") == ARBO_EINVAL);
+	check(arbo_set_end_comment(list, "a\nb") == ARBO_EINVAL);
+	check(!arbo_add_blank(file, list, &it) && it && pos_of(it) == 2);
+	check(arbo_set_comment(it, "x") == ARBO_EINVAL);
+	check(arbo_set_end_comment(it, "x") == ARBO_EINVAL);
+
+	/* More branches for an `if` of the file. */
+	check(!arbo_add_elif(stmt, "${B}", &br));
+	check(!arbo_add_value(br, NULL, "flag", b, 1, NULL));
+	check(!arbo_add_else(br, &br));
+	check(!arbo_add_block(br, NULL, "list", &it));
+	check(!arbo_add_comment(it, NULL, "empty", NULL) && sound(&t));
+	check(writes(stmt,
+		     "if ${A} # why\n"
+		     "\tflag 1\n"
+		     "elif ${B}\n"
+		     "\tflag b\n"
+		     "else\n"
+		     "\tlist {\n"
+		     "\t\t# empty\n"
+		     "\t}\n"
+		     "endif\n"));
+	n = arbo_find(t.root, "list");
+	check(n && n->nr_blocks == 2 && block_at(n, 0) == list &&
+	      block_at(n, 1) == it);
+
+	/* Remove lines. A node goes away with its last line. */
+	check(arbo_remove(&t, it_at(stmt, 0)) == ARBO_EINVAL);
+	check(arbo_remove(&t, NULL) == ARBO_EINVAL);
+	check(arbo_remove(&other, it_at(file, 1)) == ARBO_EINVAL);
+	check(arbo_remove(&other, file) == ARBO_EINVAL);
+	check(!arbo_remove(&t, it_at(stmt, 1)) && stmt->nr_items == 2);
+	check(!arbo_remove(&t, it_at(file, 1)) && !arbo_find(t.root, "name"));
+	check(!arbo_remove(&t, it) && n->nr_blocks == 1 && sound(&t));
+	check(!arbo_remove(&t, it_at(stmt, 1)) && stmt->nr_items == 1);
+	check(!arbo_remove(&t, stmt) && !arbo_find(t.root, "flag"));
+	check(!arbo_remove(&t, list) && !arbo_find(t.root, "list") &&
+	      !arbo_find(t.root, "list.item") && sound(&t));
+	check(writes(file, "# new settings\n\nnote b # a note\n"));
+	check(!arbo_remove(&t, it_at(file, 0)) &&
+	      !arbo_remove(&t, it_at(file, 0)));
+	check(writes(file, "note b # a note\n") && t.root->nr_children == 1);
+	check(!arbo_remove(&t, file) && !t.nr_files && t.root == &arbo_empty &&
+	      bazo_list_empty(&t.files));
+	check(sound(&t) && sound(&other));
+	arbo_release(&t);
+	arbo_release(&other);
+}
+
+/* The lines of a node and its children stay in the order of the files. */
+static void order(void)
+{
+	static const char *const w[] = { "0", "1.5", "9" };
+	struct arbo t = ARBO_INIT(t);
+	struct arbo_item *f;
+	struct arbo_item *g;
+	struct arbo_item *it = NULL;
+	struct arbo_item *blk = NULL;
+	const struct arbo_node *x;
+
+	check(!parse(&t, "x 1\na.b 1\nx 2\nc 1\n", NULL));
+	f = file_at(&t, 0);
+	x = arbo_find(t.root, "x");
+	check(same(&t, "x=[1]\nx=[2]\na.b=[1]\nc=[1]\n"));
+
+	/* A line before the first line of the other children. */
+	check(!arbo_add_value(f, it_at(f, 0), "c", w, 1, &it));
+	check(same(&t, "c=[0]\nc=[1]\nx=[1]\nx=[2]\na.b=[1]\n") && sound(&t));
+	/* A node stays at its address. */
+	check(arbo_find(t.root, "x") == x && child_at(t.root, 1) == x);
+	/* A line between two lines of its node. */
+	check(!arbo_add_value(f, it_at(f, 3), "x", w + 1, 1, NULL));
+	check(same(&t, "c=[0]\nc=[1]\nx=[1]\nx=[1.5]\nx=[2]\na.b=[1]\n") &&
+	      sound(&t));
+	/* The first line of a node goes away: the node moves back. */
+	check(!arbo_remove(&t, it));
+	check(same(&t, "x=[1]\nx=[1.5]\nx=[2]\na.b=[1]\nc=[1]\n") &&
+	      sound(&t) && arbo_find(t.root, "x") == x);
+	/* A new node with levels, in a block at the start. */
+	check(!arbo_add_block(f, it_at(f, 0), "a", &blk));
+	check(!arbo_add_value(blk, NULL, "d.e", w, 1, &it));
+	check(same(&t, "a.d.e=[0]\na.b=[1]\nx=[1]\nx=[1.5]\nx=[2]\nc=[1]\n") &&
+	      sound(&t));
+	check(!arbo_add_value(blk, it, "b", w + 2, 1, NULL));
+	check(same(&t, "a.b=[9]\na.b=[1]\na.d.e=[0]\nx=[1]\nx=[1.5]\nx=[2]\n"
+		   "c=[1]\n") && sound(&t));
+	/* The block goes away with its lines. `a` still has a line. */
+	check(!arbo_remove(&t, blk) && !arbo_find(t.root, "a.d"));
+	check(same(&t, "x=[1]\nx=[1.5]\nx=[2]\na.b=[1]\nc=[1]\n") && sound(&t));
+
+	/* Lines in branches are in the order of the file too. */
+	check(!add_lines(f, it_at(f, 1),
+			 "if ${A}\n x 1.1\n c 0\nelse\n x 1.2\nendif\n", NULL));
+	check(same(&t, "x=[1]\nx=[1.1]\nx=[1.2]\nx=[1.5]\nx=[2]\nc=[0]\n"
+		   "c=[1]\na.b=[1]\n") && sound(&t));
+	it = it_at(it_at(f, 1), 0);
+	check(!arbo_add_value(it, it_at(it, 0), "x", w, 1, NULL));
+	check(arbo_find(t.root, "x") == x && x->nr_values == 6 &&
+	      !strcmp(value_at(x, 1)->words[0], "0") && sound(&t));
+
+	/* A second file: its lines are after the lines of the first one. */
+	check(!parse_as(&t, "g", "x 3\nnew 1\na.b 2\n", NULL));
+	g = file_at(&t, 1);
+	check(!arbo_add_value(f, NULL, "x", w + 2, 1, NULL));
+	check(!arbo_add_value(f, NULL, "last", w, 1, NULL));
+	check(x->nr_values == 8 && !strcmp(value_at(x, 6)->words[0], "9") &&
+	      value_at(x, 7)->file == g && sound(&t));
+	check(child_at(t.root, 3) == arbo_find(t.root, "last") &&
+	      child_at(t.root, 4) == arbo_find(t.root, "new"));
+	/* Without the first file, only the lines of the second one are left. */
+	check(!arbo_remove(&t, f) && t.nr_files == 1 && file_at(&t, 0) == g);
+	check(same(&t, "x=[3]\nnew=[1]\na.b=[2]\n") && sound(&t));
+	check(!arbo_add_file(&t, "h", &it) && !arbo_remove(&t, g));
+	check(same(&t, "") && t.nr_files == 1 && t.root != &arbo_empty &&
+	      !t.root->nr_children && sound(&t));
+	check(!arbo_remove(&t, it) && t.root == &arbo_empty && !t.nr_files);
+	arbo_release(&t);
+}
+
+/* An item moves to another place, and its lines keep their nodes. */
+/* The item in `top`, at any depth, that has the text `text`, or NULL. */
+static struct arbo_item *item_of(const struct arbo_item *top,
+				 const char *text)
+{
+	struct bazo_sbuf sb = BAZO_SBUF_INIT;
+	struct arbo_item *found = NULL;
+	struct arbo_item *it;
+
+	ARBO_FOR_EACH_ITEM(it, top) {
+		bazo_sbuf_setlen(&sb, 0);
+		/* A branch has no text of its own. */
+		if (it->kind != ARBO_BRANCH && !arbo_write(it, &sb) &&
+		    !strcmp(sb.buf, text))
+			found = it;
+		else
+			found = item_of(it, text);
+		if (found)
+			break;
+	}
+	bazo_sbuf_release(&sb);
+	return found;
+}
+
+/*
+ * Does the text give the nodes `want` after the lines `add` are added
+ * before the item with the text `at`? With `up`, they are added before
+ * the item that is `up` levels above it.
+ */
+static int places(const char *text, const char *at, int up, const char *add,
+		  const char *want)
+{
+	struct arbo t = ARBO_INIT(t);
+	struct arbo_item *it;
+	int ok;
+
+	ok = !parse(&t, text, NULL);
+	it = ok ? item_of(file_at(&t, 0), at) : NULL;
+	for (; it && up; up--)
+		it = it->parent;
+	ok = it && !add_lines(it->parent, it, add, NULL) && same(&t, want) &&
+	     sound(&t);
+	arbo_release(&t);
+	return ok;
+}
+
+/*
+ * A new line gets its place among the lines of its node, and a new node
+ * among the children of its parent. Three searches look for the place:
+ * back from the new line, forth from it, and back from the last line of
+ * the node. In each case here, another one of them finds the place first.
+ */
+static void search(void)
+{
+	struct arbo t = ARBO_INIT(t);
+	struct arbo_item *f;
+	struct arbo_item *it;
+
+	/* Lines: the search back from the new line finds the place. */
+	check(places("x 1\nx 2\no 1\no 2\nx 3\nx 4\nx 5\n", "o 1\n", 0,
+		     "x n\n",
+		     "x=[1]\nx=[2]\nx=[n]\nx=[3]\nx=[4]\nx=[5]\n"
+		     "o=[1]\no=[2]\n"));
+	/* It goes into the items before the new line. */
+	check(places("x 1\nif ${A}\n x 2\nendif\no 1\no 2\no 3\no 4\n"
+		     "x 3\nx 4\nx 5\nx 6\nx 7\nx 8\n", "o 1\n", 0, "x n\n",
+		     "x=[1]\nx=[2]\nx=[n]\nx=[3]\nx=[4]\nx=[5]\nx=[6]\n"
+		     "x=[7]\nx=[8]\no=[1]\no=[2]\no=[3]\no=[4]\n"));
+	/* It goes out of the item of the new line. */
+	check(places("x 1\nif ${A}\n o 0\nendif\no 1\no 2\no 3\no 4\n"
+		     "x 3\nx 4\nx 5\nx 6\nx 7\nx 8\n", "o 0\n", 0, "x n\n",
+		     "x=[1]\nx=[n]\nx=[3]\nx=[4]\nx=[5]\nx=[6]\nx=[7]\n"
+		     "x=[8]\no=[0]\no=[1]\no=[2]\no=[3]\no=[4]\n"));
+	/* Lines: the search forth finds it, in an item after the new line. */
+	check(places("x 1\no 1\no 2\no 3\no 4\nif ${A}\n x 2\nendif\n"
+		     "x 3\nx 4\nx 5\nx 6\nx 7\nx 8\n", "x 2\n", 2, "x n\n",
+		     "x=[1]\nx=[n]\nx=[2]\nx=[3]\nx=[4]\nx=[5]\nx=[6]\n"
+		     "x=[7]\nx=[8]\no=[1]\no=[2]\no=[3]\no=[4]\n"));
+	/* Lines: the search back from the last line of the node finds it. */
+	check(places("x 1\no 1\no 2\no 3\no 4\no 5\no 6\no 7\no 8\nx 2\n"
+		     "x 3\n", "o 5\n", 0, "x n\n",
+		     "x=[1]\nx=[n]\nx=[2]\nx=[3]\no=[1]\no=[2]\no=[3]\n"
+		     "o=[4]\no=[5]\no=[6]\no=[7]\no=[8]\n"));
+	/* A block of the node is not one of its value lines. */
+	check(places("a 1\na {\n}\no 1\na 2\na 3\na 4\n", "o 1\n", 0, "a 9\n",
+		     "a=[1]\na=[9]\na=[2]\na=[3]\na=[4]\no=[1]\n"));
+	check(!parse(&t, "a {\n}\na 1\no 1\na {\n}\na {\n}\na {\n}\n", NULL));
+	f = file_at(&t, 0);
+	check(!arbo_add_block(f, item_of(f, "o 1\n"), "a", &it));
+	check(block_at(arbo_find(t.root, "a"), 1) == it && sound(&t));
+	arbo_release(&t);
+	/* Lines that move together: the second one has no place yet. */
+	check(!parse(&t, "x 1\nif ${A}\n x 2\n x 3\nendif\no 1\nx 4\nx 5\n"
+		     "x 6\n", NULL));
+	f = file_at(&t, 0);
+	check(!arbo_move(it_at(f, 1), f, item_of(f, "x 5\n")));
+	check(same(&t, "x=[1]\nx=[4]\nx=[2]\nx=[3]\nx=[5]\nx=[6]\no=[1]\n") &&
+	      sound(&t));
+	arbo_release(&t);
+
+	/* Nodes: the search back from the new line finds the place. */
+	check(places("c1 1\nc2 1\nc3 1\nc1 2\nc1 3\nc1 4\nc4 1\nc5 1\nc6 1\n"
+		     "c7 1\n", "c1 2\n", 0, "n 1\n",
+		     "c1=[1]\nc1=[2]\nc1=[3]\nc1=[4]\nc2=[1]\nc3=[1]\nn=[1]\n"
+		     "c4=[1]\nc5=[1]\nc6=[1]\nc7=[1]\n"));
+	/* Nodes: the search forth finds it. */
+	check(places("c1 1\nc2 1\nc1 2\nc3 1\nc4 1\nc5 1\nc6 1\n", "c3 1\n", 0,
+		     "n 1\n",
+		     "c1=[1]\nc1=[2]\nc2=[1]\nn=[1]\nc3=[1]\nc4=[1]\nc5=[1]\n"
+		     "c6=[1]\n"));
+	/* Only the first line of a node is its place. */
+	check(places("c1 1\nc2 1\nc3 1\nc1 2\nc4 1\nc5 1\nc6 1\n", "c4 1\n", 0,
+		     "n 1\n",
+		     "c1=[1]\nc1=[2]\nc2=[1]\nc3=[1]\nn=[1]\nc4=[1]\nc5=[1]\n"
+		     "c6=[1]\n"));
+	check(places("c1 1\nc2 1\nc3 1\nc2 2\nc1 2\nc4 1\nc5 1\nc6 1\n",
+		     "c1 2\n", 0, "n 1\n",
+		     "c1=[1]\nc1=[2]\nc2=[1]\nc2=[2]\nc3=[1]\nn=[1]\nc4=[1]\n"
+		     "c5=[1]\nc6=[1]\n"));
+	/* The same in a block, with names that have more levels. */
+	check(places("a {\n c1.p 1\n c2 1\n c1.q 2\n c3.r.s 1\n c4 1\n c5 1\n"
+		     " c6 1\n}\n", "c3.r.s 1\n", 0, "n.m 1\n",
+		     "a.c1.p=[1]\na.c1.q=[2]\na.c2=[1]\na.n.m=[1]\n"
+		     "a.c3.r.s=[1]\na.c4=[1]\na.c5=[1]\na.c6=[1]\n"));
+	/* Nodes: the search back from the last node finds it. */
+	check(places("c1 1\nc1 2\nc1 3\nc1 4\nc1 5\nc1 6\nc1 7\nc1 8\nc2 1\n"
+		     "c3 1\n", "c1 5\n", 0, "n 1\n",
+		     "c1=[1]\nc1=[2]\nc1=[3]\nc1=[4]\nc1=[5]\nc1=[6]\nc1=[7]\n"
+		     "c1=[8]\nn=[1]\nc2=[1]\nc3=[1]\n"));
+
+	/* The place of a node is its first line, a block or a line under it. */
+	check(parses("a {\n}\nb 1\na 2\n", "a=[2]\nb=[1]\n"));
+	check(parses("a.x 1\nb 1\na 2\n", "a=[2]\na.x=[1]\nb=[1]\n"));
+	check(parses("a {\n x 1\n}\nb 1\na.x 2\n",
+		     "a.x=[1]\na.x=[2]\nb=[1]\n"));
+	/* Without its first line, the node is after the next node. */
+	check(!parse(&t, "a 1\nb 1\na {\n c 1\n}\n", NULL));
+	f = file_at(&t, 0);
+	check(same(&t, "a=[1]\na.c=[1]\nb=[1]\n"));
+	check(!arbo_remove(&t, it_at(f, 0)) && same(&t, "b=[1]\na.c=[1]\n") &&
+	      sound(&t));
+	arbo_release(&t);
+}
+
+/*
+ * Each item has a key that grows along its list. Many new items at one
+ * place leave no key free there: then the items around it get new keys.
+ */
+static void keys(void)
+{
+	struct arbo t = ARBO_INIT(t);
+	struct bazo_sbuf want = BAZO_SBUF_INIT;
+	struct bazo_sbuf num = BAZO_SBUF_INIT;
+	const struct arbo_node *x;
+	struct arbo_item *f;
+	struct arbo_item *at;
+	const char *word;
+	size_t n;
+	int i;
+
+	check(!parse(&t, "x a\nx z\n", NULL));
+	f = file_at(&t, 0);
+	x = arbo_find(t.root, "x");
+
+	/* Before one line: each new line is after the new lines before it. */
+	at = arbo_last(f);
+	check(!bazo_sbuf_addstr(&want, "x=[a]\n"));
+	for (i = 0; i < 300; i++) {
+		bazo_sbuf_setlen(&num, 0);
+		check(!bazo_sbuf_addf(&num, "%d", i) &&
+		      !bazo_sbuf_addf(&want, "x=[%d]\n", i));
+		word = num.buf;
+		check(!arbo_add_value(f, at, "x", &word, 1, NULL));
+	}
+	check(!bazo_sbuf_addstr(&want, "x=[z]\n"));
+	check(same(&t, want.buf) && x->nr_values == 302 && sound(&t));
+
+	/* After one line: each new line is before the new lines before it. */
+	for (i = 0; i < 300; i++) {
+		bazo_sbuf_setlen(&num, 0);
+		check(!bazo_sbuf_addf(&num, "r%d", i));
+		word = num.buf;
+		check(!arbo_add_value(f, arbo_next(arbo_first(f)), "x", &word,
+				      1, NULL));
+	}
+	check(x->nr_values == 602 && sound(&t) &&
+	      !strcmp(value_at(x, 1)->words[0], "r299") &&
+	      !strcmp(value_at(x, 300)->words[0], "r0") &&
+	      !strcmp(value_at(x, 301)->words[0], "0"));
+
+	/* At many places, and at one place again after lines went away. */
+	for (i = 0; i < 300; i++) {
+		n = (size_t)i * 7919 % f->nr_items;
+		check(!arbo_add_value(f, it_at(f, n), "y", NULL, 0, NULL));
+	}
+	check(f->nr_items == 902 && sound(&t));
+	for (i = 0; i < 400; i++)
+		check(!arbo_remove(&t, it_at(f, (size_t)i + 1)));
+	at = it_at(f, 250);
+	for (i = 0; i < 200; i++)
+		check(!arbo_add_value(f, at, "y", NULL, 0, NULL));
+	check(f->nr_items == 702 && sound(&t));
+	arbo_release(&t);
+
+	/*
+	 * The ends of the key range. A program gets there only with 2^31
+	 * lines at one end of a list, so the test sets the keys.
+	 */
+	check(!parse(&t, "x 1\nx 2\nx 3\n", NULL));
+	f = file_at(&t, 0);
+	it_at(f, 0)->key = 0;
+	it_at(f, 1)->key = 1;
+	it_at(f, 2)->key = 2;
+	for (i = 0; i < 100; i++)
+		check(!arbo_add_value(f, arbo_first(f), "y", NULL, 0, NULL));
+	check(sound(&t));
+	for (i = 0; i < 100; i++)
+		check(!arbo_add_value(f, it_at(f, 101), "y", NULL, 0, NULL));
+	check(f->nr_items == 203 && sound(&t));
+	arbo_last(f)->key = UINT64_MAX - 1;
+	for (i = 0; i < 100; i++)
+		check(!arbo_add_value(f, NULL, "y", NULL, 0, NULL));
+	check(sound(&t));
+	for (i = 0; i < 100; i++)
+		check(!arbo_add_value(f, arbo_last(f), "y", NULL, 0, NULL));
+	x = arbo_find(t.root, "x");
+	check(f->nr_items == 403 && sound(&t) && x->nr_values == 3 &&
+	      !strcmp(value_at(x, 0)->words[0], "1") &&
+	      !strcmp(value_at(x, 1)->words[0], "2") &&
+	      !strcmp(value_at(x, 2)->words[0], "3"));
+	arbo_release(&t);
+	bazo_sbuf_release(&want);
+	bazo_sbuf_release(&num);
+}
+
+static void move(void)
+{
+	static const char text[] =
+		"# top\n"
+		"x 1\n"
+		"a {\n"
+		"\tb 1\n"
+		"\tif ${A}\n"
+		"\t\tb 2\n"
+		"\tendif\n"
+		"}\n"
+		"x 2\n"
+		"if ${B}\n"
+		"\tx 3\n"
+		"else\n"
+		"\tx 4\n"
+		"endif\n";
+	struct arbo t = ARBO_INIT(t);
+	struct arbo other = ARBO_INIT(other);
+	struct bazo_sbuf was = BAZO_SBUF_INIT;
+	struct bazo_sbuf deep = BAZO_SBUF_INIT;
+	struct arbo_item *f;
+	struct arbo_item *g;
+	struct arbo_item *blk;
+	struct arbo_item *stmt;
+	struct arbo_item *in;
+	struct arbo_item *line;
+	struct arbo_item *br = NULL;
+	struct arbo_item *blk2 = NULL;
+	const struct arbo_node *x;
+	const struct arbo_node *b;
+	int i;
+
+	check(!parse(&t, text, NULL) && !parse_as(&t, "g", "x 5\n", NULL));
+	check(!parse(&other, "x 1\n", NULL));
+	f = file_at(&t, 0);
+	g = file_at(&t, 1);
+	blk = it_at(f, 2);
+	stmt = it_at(f, 4);
+	in = it_at(blk, 1);
+	x = arbo_find(t.root, "x");
+	b = arbo_find(t.root, "a.b");
+
+	/* A line goes under a new condition. */
+	line = it_at(f, 1);
+	check(!arbo_add_if(f, line, "${A} == 1", &br));
+	check(!arbo_move(line, br, NULL) && line->parent == br && sound(&t));
+	check(writes(it_at(f, 1), "if ${A} == 1\n\tx 1\nendif\n"));
+	check(line->lineno == 2 && value_at(x, 0) == line && f->nr_items == 5);
+	check(gives(&t, vars, "x", "[1]\n[2]\n[4]\n[5]\n"));
+
+	/* Into a branch, before one of its lines: the values change places. */
+	line = it_at(f, 3);
+	check(!arbo_move(line, it_at(stmt, 1), it_at(it_at(stmt, 1), 0)));
+	check(same(&t, "x=[1]\nx=[3]\nx=[2]\nx=[4]\nx=[5]\na.b=[1]\n"
+		   "a.b=[2]\n") && sound(&t));
+	check(arbo_find(t.root, "x") == x && value_at(x, 2) == line &&
+	      !pos_of(line) && line->parent == it_at(stmt, 1));
+	/* Out of a branch, to the start of the file. */
+	line = it_at(it_at(stmt, 0), 0);
+	check(!arbo_move(line, f, it_at(f, 0)) && !it_at(stmt, 0)->nr_items);
+	check(same(&t, "x=[3]\nx=[1]\nx=[2]\nx=[4]\nx=[5]\na.b=[1]\n"
+		   "a.b=[2]\n") && sound(&t));
+	/* To another place in the same list. */
+	check(!arbo_move(it_at(f, 1), f, line) && it_at(f, 1) == line &&
+	      it_at(f, 0)->kind == ARBO_COMMENT && sound(&t));
+	show(&t, &was);
+	/* An item that is at the place already. */
+	check(!arbo_move(line, f, line) && !arbo_move(line, f, it_at(f, 2)) &&
+	      !arbo_move(stmt, f, NULL) && unchanged(&t, &was));
+	check(writes(f,
+		     "# top\n"
+		     "x 3\n"
+		     "if ${A} == 1\n"
+		     "\tx 1\n"
+		     "endif\n"
+		     "a {\n"
+		     "\tb 1\n"
+		     "\tif ${A}\n"
+		     "\t\tb 2\n"
+		     "\tendif\n"
+		     "}\n"
+		     "if ${B}\n"
+		     "else\n"
+		     "\tx 2\n"
+		     "\tx 4\n"
+		     "endif\n"));
+
+	/* In a block: the names start from the node of the block. */
+	line = it_at(blk, 0);
+	check(!arbo_move(line, it_at(in, 0), NULL) && blk->nr_items == 1);
+	check(same(&t, "x=[3]\nx=[1]\nx=[2]\nx=[4]\nx=[5]\na.b=[2]\n"
+		   "a.b=[1]\n") && sound(&t));
+	/* An `if` statement moves with its lines, also to another file. */
+	check(!arbo_add_block(g, NULL, "a", &blk2));
+	check(!arbo_move(in, blk2, NULL) && !blk->nr_items && sound(&t));
+	check(in->file == g && !in->lineno && it_at(in, 0)->file == g &&
+	      !it_at(in, 0)->lineno && line->file == g && !line->lineno &&
+	      line->block == blk2->node && in->parent == blk2);
+	check(arbo_find(t.root, "a.b") == b && b->nr_values == 2 &&
+	      value_at(b, 1) == line);
+	check(writes(g, "x 5\na {\n\tif ${A}\n\t\tb 2\n\t\tb 1\n\tendif\n"
+		     "}\n") && writes(blk, "a {\n}\n"));
+	line = it_at(g, 0);
+	check(!arbo_move(line, f, it_at(f, 0)) && line->file == f &&
+	      !line->lineno && it_at(f, 1)->lineno == 1 && sound(&t));
+	check(same(&t, "x=[5]\nx=[3]\nx=[1]\nx=[2]\nx=[4]\na.b=[2]\n"
+		   "a.b=[1]\n"));
+
+	/* What cannot move, and where an item cannot go. */
+	bazo_sbuf_setlen(&was, 0);
+	show(&t, &was);
+	check(arbo_move(f, g, NULL) == ARBO_EINVAL);
+	check(arbo_move(it_at(stmt, 1), f, NULL) == ARBO_EINVAL);
+	check(arbo_move(NULL, f, NULL) == ARBO_EINVAL);
+	check(arbo_move(line, NULL, NULL) == ARBO_EINVAL);
+	check(arbo_move(line, it_at(f, 1), NULL) == ARBO_EINVAL);
+	check(arbo_move(line, stmt, NULL) == ARBO_EINVAL);
+	check(arbo_move(line, f, it_at(it_at(stmt, 1), 0)) == ARBO_EINVAL);
+	check(arbo_move(line, g, it_at(f, 1)) == ARBO_EINVAL);
+	/* Into itself. */
+	check(arbo_move(stmt, it_at(stmt, 0), NULL) == ARBO_EINVAL);
+	check(arbo_move(blk2, it_at(in, 0), NULL) == ARBO_EINVAL);
+	/* Into a block and out of a block: the names would change. */
+	check(arbo_move(line, blk, NULL) == ARBO_EINVAL);
+	check(arbo_move(line, it_at(in, 0), NULL) == ARBO_EINVAL);
+	check(arbo_move(in, f, NULL) == ARBO_EINVAL);
+	check(arbo_move(it_at(it_at(in, 0), 0), g, NULL) == ARBO_EINVAL);
+	check(arbo_move(blk2, blk, NULL) == ARBO_EINVAL);
+	/* Into another tree. */
+	check(arbo_move(line, file_at(&other, 0), NULL) == ARBO_EINVAL);
+	check(unchanged(&t, &was) && sound(&other));
+	/* Another block of the same node is the same place for the names. */
+	check(!arbo_move(in, blk, NULL) && in->file == f && sound(&t));
+	check(writes(blk, "a {\n\tif ${A}\n\t\tb 2\n\t\tb 1\n\tendif\n}\n"));
+	arbo_release(&t);
+
+	/* The limit of 64 `if` statements holds after a move too. */
+	check(!bazo_sbuf_addstr(&deep, "x 1\nif 1\nendif\n"));
+	for (i = 0; i < 63; i++)
+		check(!bazo_sbuf_addstr(&deep, "if 1\n"));
+	for (i = 0; i < 63; i++)
+		check(!bazo_sbuf_addstr(&deep, "endif\n"));
+	check(!parse(&t, deep.buf, NULL));
+	f = file_at(&t, 0);
+	for (br = it_at(f, 2); br->nr_items; br = it_at(br, 0))
+		;
+	check(br->kind == ARBO_BRANCH);
+	/* 63 around the branch and one more is 64. */
+	check(!arbo_move(it_at(f, 1), br, NULL) && sound(&t));
+	check(!add_lines(f, NULL, "if 1\nif 1\nendif\nendif\n", NULL));
+	check(arbo_move(it_at(f, 2), br, NULL) == ARBO_EINVAL);
+	check(!arbo_move(it_at(f, 0), it_at(it_at(br, 0), 0), NULL) &&
+	      f->nr_items == 2 && sound(&t));
+	arbo_release(&t);
+	arbo_release(&other);
+	bazo_sbuf_release(&was);
+	bazo_sbuf_release(&deep);
+}
+
+/* Lines of text become items at a place of a tree. */
+static void fragments(void)
+{
+	static const char frag[] =
+		"x 1 # c\r\n"
+		"# note\n"
+		"\n"
+		"if ${A}\n"
+		" y ${B} \"a b\"\n"
+		"else\n"
+		" p {\n"
+		" }\n"
+		"endif\n"
+		"t\n"
+		"| text";
+	struct arbo t = ARBO_INIT(t);
+	struct bazo_sbuf msg = BAZO_SBUF_INIT;
+	struct bazo_sbuf was = BAZO_SBUF_INIT;
+	struct bazo_sbuf deep = BAZO_SBUF_INIT;
+	struct arbo_item *f;
+	struct arbo_item *blk;
+	struct arbo_item *it;
+	int i;
+
+	check(!parse(&t, "a {\n b 1\n b 2\n}\nif 1\nelse\nendif\n", NULL));
+	f = file_at(&t, 0);
+	blk = it_at(f, 0);
+	check(!add_lines(blk, it_at(blk, 1), frag, &msg));
+	check(said(&msg, "") && sound(&t));
+	check(writes(f,
+		     "a {\n"
+		     "\tb 1\n"
+		     "\tx 1 # c\n"
+		     "\t# note\n"
+		     "\n"
+		     "\tif ${A}\n"
+		     "\t\ty ${B} \"a b\"\n"
+		     "\telse\n"
+		     "\t\tp {\n"
+		     "\t\t}\n"
+		     "\tendif\n"
+		     "\tt\n"
+		     "\t\t| text\n"
+		     "\tb 2\n"
+		     "}\n"
+		     "if 1\n"
+		     "else\n"
+		     "endif\n"));
+	/* The names are under the block, and the lines have no number. */
+	it = it_at(blk, 1);
+	check(blk->nr_items == 7 && it->node == arbo_find(t.root, "a.x") &&
+	      !it->lineno && it->block == blk->node && it->file == f);
+	check(arbo_find(t.root, "a.p") && arbo_find(t.root, "a.y") &&
+	      !it_at(blk, 4)->lineno && !it_at(it_at(blk, 4), 0)->lineno &&
+	      it_at(blk, 6)->lineno == 3);
+	/* At the end of a branch, and in a file. */
+	it = it_at(it_at(f, 1), 1);
+	check(!add_lines(it, NULL, "c 1\n", &msg) &&
+	      !add_lines(it, NULL, "c 2", &msg) &&
+	      !add_lines(f, it_at(f, 0), "# top\n", &msg));
+	check(writes(it_at(f, 2), "if 1\nelse\n\tc 1\n\tc 2\nendif\n") &&
+	      it_at(f, 0)->kind == ARBO_COMMENT && sound(&t));
+	/* No text is no line. */
+	show(&t, &was);
+	check(!arbo_parse_items(f, NULL, NULL, 0, &msg) &&
+	      !add_lines(f, it_at(f, 0), "", &msg) &&
+	      unchanged(&t, &was));
+
+	/* An error leaves the tree as it was. */
+	check(add_lines(blk, it_at(blk, 2), "n.m 1\nq {\n r 'x'\n}\n",
+			&msg) == ARBO_EDATA);
+	check(said(&msg, "f:3: \"'\" is not a quote; write '\"' for quotes, or "
+		   "\"\\'\" for the character") && unchanged(&t, &was));
+	bazo_sbuf_setlen(&msg, 0);
+	/* A block and an `if` that start in the text also end in it. */
+	check(add_lines(blk, NULL, "q {\n", &msg) == ARBO_EDATA);
+	check(said(&msg, "f:1: '{' without '}'") && unchanged(&t, &was));
+	bazo_sbuf_setlen(&msg, 0);
+	check(add_lines(blk, NULL, "u 1\nif 1\nu 2\n", &msg) ==
+	      ARBO_EDATA);
+	check(said(&msg, "f:2: 'if' without 'endif'") && unchanged(&t, &was));
+	bazo_sbuf_setlen(&msg, 0);
+	/* The text cannot end the block or the `if` that it is in. */
+	check(add_lines(blk, NULL, "u 1\n}\n", &msg) == ARBO_EDATA);
+	check(said(&msg, "f:2: '}' without a block") && unchanged(&t, &was));
+	bazo_sbuf_setlen(&msg, 0);
+	check(add_lines(it, NULL, "elif 1\n", &msg) == ARBO_EDATA);
+	check(said(&msg, "f:1: 'elif' without 'if'"));
+	bazo_sbuf_setlen(&msg, 0);
+	check(add_lines(it, NULL, "endif\n", &msg) == ARBO_EDATA);
+	check(said(&msg, "f:1: 'endif' without 'if'") && unchanged(&t, &was));
+	bazo_sbuf_setlen(&msg, 0);
+	/* A text line needs its value line in the same text. */
+	check(add_lines(f, NULL, "| x\n", &msg) == ARBO_EDATA);
+	check(said(&msg, "f:1: a text line follows only a value line without "
+		   "words, or another text line") && unchanged(&t, &was));
+	check(add_lines(f, NULL, "x 'y'\n", NULL) == ARBO_EDATA);
+
+	/* The place. */
+	check(add_lines(it_at(f, 2), NULL, "x 1\n", NULL) ==
+	      ARBO_EINVAL);
+	check(add_lines(it_at(blk, 0), NULL, "x 1\n", NULL) ==
+	      ARBO_EINVAL);
+	check(add_lines(f, it_at(blk, 0), "x 1\n", NULL) ==
+	      ARBO_EINVAL);
+	check(add_lines(NULL, NULL, "x 1\n", NULL) == ARBO_EINVAL);
+	check(unchanged(&t, &was));
+	arbo_release(&t);
+
+	/* The limit of 64 `if` statements holds at every place. */
+	for (i = 0; i < 64; i++)
+		check(!bazo_sbuf_addstr(&deep, "if 1\n"));
+	for (i = 0; i < 64; i++)
+		check(!bazo_sbuf_addstr(&deep, "endif\n"));
+	check(!parse(&t, deep.buf, NULL));
+	for (it = file_at(&t, 0); it->nr_items; it = it_at(it, 0))
+		;
+	check(it->kind == ARBO_BRANCH);
+	bazo_sbuf_setlen(&msg, 0);
+	check(add_lines(it, NULL, "x 1\nif 1\nendif\n", &msg) ==
+	      ARBO_EDATA);
+	check(said(&msg, "f:2: more than 64 'if' statements inside each "
+		   "other"));
+	check(arbo_add_if(it, NULL, "1", NULL) == ARBO_EINVAL);
+	check(!add_lines(it, NULL, "x 1\n", NULL) && !pos_of(it));
+	check(!arbo_add_if(it->parent->parent, NULL, "1", NULL) && sound(&t));
+	arbo_release(&t);
+	bazo_sbuf_release(&msg);
+	bazo_sbuf_release(&was);
+	bazo_sbuf_release(&deep);
+}
+
+/*
+ * Does arbo_simplify() of the whole text give `want`? The result means
+ * the same as the text, with the values of vars.
+ */
+static int simplifies(const char *text, const char *want)
+{
+	struct arbo t = ARBO_INIT(t);
+	struct arbo out1 = ARBO_INIT(out1);
+	struct arbo out2 = ARBO_INIT(out2);
+	struct arbo_ctx ctx = ARBO_CTX_INIT(lookup, (void *)vars, NULL);
+	struct bazo_sbuf a = BAZO_SBUF_INIT;
+	struct bazo_sbuf b = BAZO_SBUF_INIT;
+	int ok;
+
+	ok = !parse(&t, text, NULL) && !arbo_eval_tree(&t, &ctx, &out1);
+	if (ok) {
+		arbo_simplify(file_at(&t, 0));
+		ok = writes(file_at(&t, 0), want) && sound(&t) &&
+		     !arbo_eval_tree(&t, &ctx, &out2);
+	}
+	dump(out1.root, &a);
+	dump(out2.root, &b);
+	ok = ok && !strcmp(a.buf, b.buf);
+	/* A second call finds nothing. */
+	if (ok)
+		arbo_simplify(file_at(&t, 0));
+	ok = ok && writes(file_at(&t, 0), want);
+	arbo_release(&t);
+	arbo_release(&out1);
+	arbo_release(&out2);
+	bazo_sbuf_release(&a);
+	bazo_sbuf_release(&b);
+	return ok;
+}
+
+static void simplify(void)
+{
+	struct arbo t = ARBO_INIT(t);
+	struct arbo_item *f;
+
+	/* Two `if` statements in a row with the same expression. */
+	check(simplifies("if ${A}\n a 1\nendif\nif ${A}\n b 1\nendif\n",
+			 "if ${A}\n\ta 1\n\tb 1\nendif\n"));
+	check(simplifies("if ${A}\n a 1\nendif\nif ${A}\n a 2\nendif\n"
+			 "if ${A}\n a 3\nendif\nb 1\nif ${A}\n a 4\nendif\n",
+			 "if ${A}\n\ta 1\n\ta 2\n\ta 3\nendif\nb 1\n"
+			 "if ${A}\n\ta 4\nendif\n"));
+	/* The expressions are the same when their written text is. */
+	check(simplifies("if ${A}==1&&!${B}\n a 1\nendif\n"
+			 "if  ${A} == 1  &&  ! ${B}\n a 2\nendif\n",
+			 "if ${A} == 1 && !${B}\n\ta 1\n\ta 2\nendif\n"));
+	/* An `if` statement in a branch with the same expression. */
+	check(simplifies("if ${A}\n if ${A}\n  a 1\n endif\n b 1\nendif\n",
+			 "if ${A}\n\ta 1\n\tb 1\nendif\n"));
+	check(simplifies("if ${A}\n x 0\n if ${A}\n  if ${A}\n   a 1\n  endif\n"
+			 " endif\n x 2\nendif\n",
+			 "if ${A}\n\tx 0\n\ta 1\n\tx 2\nendif\n"));
+	check(simplifies("if ${A}\n if ${A}\n endif\nendif\n",
+			 "if ${A}\nendif\n"));
+	/* Also in a branch further out, and in an `elif` branch. */
+	check(simplifies("if ${A}\n if ${X} == 16\n  if ${A}\n   x 1\n  endif\n"
+			 " else\n  if ${X} == 16\n   x 2\n  endif\n endif\n"
+			 "endif\n",
+			 "if ${A}\n\tif ${X} == 16\n\t\tx 1\n\telse\n"
+			 "\t\tif ${X} == 16\n\t\t\tx 2\n\t\tendif\n\tendif\n"
+			 "endif\n"));
+	check(simplifies("if ${B}\nelif ${A}\n if ${A}\n  x 1\n endif\nendif\n",
+			 "if ${B}\nelif ${A}\n\tx 1\nendif\n"));
+	/* An `if` statement with more branches stays in its branch. */
+	check(simplifies("if ${A}\n if ${A}\n  x 1\n else\n  x 2\n endif\n"
+			 "endif\n",
+			 "if ${A}\n\tif ${A}\n\t\tx 1\n\telse\n\t\tx 2\n"
+			 "\tendif\nendif\n"));
+	/* A block between the two stops it: a lookup can depend on a block. */
+	check(simplifies("if ${A}\n p {\n  if ${A}\n   x 1\n  endif\n }\n"
+			 "endif\n",
+			 "if ${A}\n\tp {\n\t\tif ${A}\n\t\t\tx 1\n\t\tendif\n"
+			 "\t}\nendif\n"));
+
+	/* Two blocks in a row with the same name. */
+	check(simplifies("a {\n x 1\n}\na {\n y 1\n}\na.b {\n}\n\"a\" {\n}\n",
+			 "a {\n\tx 1\n\ty 1\n}\na.b {\n}\na {\n}\n"));
+	check(simplifies("p {\n a.b {\n }\n a.b {\n  c 1\n }\n}\na.b {\n}\n",
+			 "p {\n\ta.b {\n\t\tc 1\n\t}\n}\na.b {\n}\n"));
+
+	/* Statements with the same branches. The lines of a node move. */
+	check(simplifies("if ${A}\n a 1\nelif ${B}\n a 2\nelse\n a 3\nendif\n"
+			 "if ${A}\n a 4\nelif ${B}\n a 5\nelse\n a 6\nendif\n",
+			 "if ${A}\n\ta 1\n\ta 4\nelif ${B}\n\ta 2\n\ta 5\n"
+			 "else\n\ta 3\n\ta 6\nendif\n"));
+	check(!parse(&t, "if ${B}\n a 1\n b.c 1\nelse\n a 2\nendif\n"
+		     "if ${B}\n b {\n  c 2\n }\nelse\n d 1\n a 3\nendif\na 4\n",
+		     NULL));
+	check(same(&t, "a=[1]\na=[2]\na=[3]\na=[4]\nb.c=[1]\nb.c=[2]\n"
+		   "d=[1]\n"));
+	arbo_simplify(file_at(&t, 0));
+	check(sound(&t));
+	check(same(&t, "a=[1]\na=[2]\na=[3]\na=[4]\nb.c=[1]\nb.c=[2]\n"
+		   "d=[1]\n"));
+	check(writes(file_at(&t, 0),
+		     "if ${B}\n\ta 1\n\tb.c 1\n\tb {\n\t\tc 2\n\t}\nelse\n"
+		     "\ta 2\n\td 1\n\ta 3\nendif\na 4\n"));
+	arbo_release(&t);
+	check(!parse(&t, "if ${A}\n a 1\nelse\n a 2\nendif\n"
+		     "if ${A}\n a 3\nelse\n a 4\nendif\n", NULL));
+	arbo_simplify(file_at(&t, 0));
+	check(sound(&t));
+	check(same(&t, "a=[1]\na=[3]\na=[2]\na=[4]\n"));
+	arbo_release(&t);
+	/* Statements with different numbers of branches stay. */
+	check(simplifies("if ${A}\n a 1\nendif\n"
+			 "if ${A}\n a 2\nelse\n a 3\nendif\n",
+			 "if ${A}\n\ta 1\nendif\n"
+			 "if ${A}\n\ta 2\nelse\n\ta 3\nendif\n"));
+	check(simplifies("if ${A}\n a 1\nelse\n a 2\nendif\n"
+			 "if ${A}\n a 3\nendif\n",
+			 "if ${A}\n\ta 1\nelse\n\ta 2\nendif\n"
+			 "if ${A}\n\ta 3\nendif\n"));
+	/* Other expressions, or other branches: nothing changes. */
+	check(simplifies("if ${A}\n a 1\nendif\nif ${B}\n a 2\nendif\n"
+			 "if ${A}\n a 3\nelse\n a 4\nendif\n",
+			 "if ${A}\n\ta 1\nendif\nif ${B}\n\ta 2\nendif\n"
+			 "if ${A}\n\ta 3\nelse\n\ta 4\nendif\n"));
+	check(simplifies("if ${A}\n a 1\nelif ${B}\n a 2\nendif\n"
+			 "if ${A}\n a 3\nelif ${X}\n a 4\nendif\n",
+			 "if ${A}\n\ta 1\nelif ${B}\n\ta 2\nendif\n"
+			 "if ${A}\n\ta 3\nelif ${X}\n\ta 4\nendif\n"));
+
+	/* A line between the two stops it, also a comment or an empty line. */
+	check(simplifies("if ${A}\n a 1\nendif\n\nif ${A}\n a 2\nendif\n# c\n"
+			 "if ${A}\n a 3\nendif\nx\nif ${A}\n a 4\nendif\n",
+			 "if ${A}\n\ta 1\nendif\n\nif ${A}\n\ta 2\nendif\n# c\n"
+			 "if ${A}\n\ta 3\nendif\nx\nif ${A}\n\ta 4\nendif\n"));
+	check(simplifies("a {\n}\n\na {\n}\n# c\na {\n}\n",
+			 "a {\n}\n\na {\n}\n# c\na {\n}\n"));
+	/* No comment is lost: an item with a comment at a line end stays. */
+	check(simplifies("if ${A}\n a 1\nendif\nif ${A} # why\n a 2\nendif\n"
+			 "if ${A}\n a 3\nendif # end\n",
+			 "if ${A}\n\ta 1\nendif\nif ${A} # why\n\ta 2\nendif\n"
+			 "if ${A}\n\ta 3\nendif # end\n"));
+	check(simplifies("if ${A}\n if ${A} # why\n  a 1\n endif\n"
+			 " if ${A}\n  a 2\n endif # end\nendif\n",
+			 "if ${A}\n\tif ${A} # why\n\t\ta 1\n\tendif\n"
+			 "\tif ${A}\n\t\ta 2\n\tendif # end\nendif\n"));
+	check(simplifies("a {\n}\na { # c\n}\na {\n} # d\n",
+			 "a {\n}\na { # c\n}\na {\n} # d\n"));
+	check(simplifies("if ${A}\nelse\nendif\nif ${A}\nelse # c\nendif\n",
+			 "if ${A}\nelse\nendif\nif ${A}\nelse # c\nendif\n"));
+	/* The item that stays keeps its comments. The other lines stay too. */
+	check(simplifies("if ${A} # why\n # one\n a 1\nendif # end\n"
+			 "if ${A}\n # two\n\n a 2 # c\nendif\n",
+			 "if ${A} # why\n\t# one\n\ta 1\n\t# two\n\n\ta 2 # c\n"
+			 "endif # end\n"));
+	check(simplifies("a { # x\n b 1\n} # y\na {\n # z\n}\n",
+			 "a { # x\n\tb 1\n\t# z\n} # y\n"));
+
+	/* One change makes the next one possible. */
+	check(simplifies("if ${A}\n a {\n  x 1\n }\nendif\n"
+			 "if ${A}\n if ${A}\n  a {\n   y 1\n  }\n endif\n"
+			 "endif\n",
+			 "if ${A}\n\ta {\n\t\tx 1\n\t\ty 1\n\t}\nendif\n"));
+	check(simplifies("a {\n if ${A}\n  x 1\n endif\n}\n"
+			 "a {\n if ${A}\n  x 2\n endif\n}\n",
+			 "a {\n\tif ${A}\n\t\tx 1\n\t\tx 2\n\tendif\n}\n"));
+
+	/* Only the items in the argument change. */
+	check(!parse(&t, "a {\n if ${A}\n  x 1\n endif\n if ${A}\n  x 2\n"
+		     " endif\n}\na {\n}\nif ${A}\n if ${A}\n  y 1\n endif\n"
+		     "endif\n", NULL));
+	f = file_at(&t, 0);
+	arbo_simplify(it_at(f, 0));
+	check(f->nr_items == 3 && sound(&t));
+	check(writes(it_at(f, 0), "a {\n\tif ${A}\n\t\tx 1\n\t\tx 2\n\tendif\n"
+		     "}\n"));
+	arbo_simplify(it_at(it_at(it_at(it_at(f, 0), 0), 0), 0));
+	arbo_simplify(it_at(f, 1));
+	check(f->nr_items == 3);
+	/* The branches around the argument count. */
+	arbo_simplify(it_at(it_at(f, 2), 0));
+	check(sound(&t));
+	check(writes(it_at(f, 2), "if ${A}\n\ty 1\nendif\n"));
+	arbo_simplify(f);
+	check(f->nr_items == 2 && sound(&t));
+	arbo_release(&t);
 }
 
 /* Each allocation of a parse fails once. The tree stays as it was. */
@@ -1578,23 +3629,26 @@ static void nomem_parse(void)
 {
 	static const char before[] = "old.a=[1]\nold.b=?\n";
 	static const char text[] =
-		"a.b {\n"
-		"  src x.c \"y z\" ${A}/${X}\n"
+		"# a comment\n"
+		"\n"
+		"a.b { # open\n"
+		"  src x.c \"y z\" ${A}/${X} # c\n"
 		"  help\n"
 		"  | line one\n"
 		"  | line two\n"
 		"  if ${A} && (${X} == 16 || !${B}) # c\n"
 		"    old.a 2\n"
 		"    c.d.e {\n"
-		"    }\n"
-		"  elif ${T} eq \"esp32\"\n"
+		"    } # close\n"
+		"  elif ${T} eq \"linux\"\n"
 		"    f 3\n"
 		"  else\n"
 		"    g 4\n"
-		"  endif\n"
+		"  endif # end\n"
 		"}\n";
-	struct arbo t = ARBO_INIT;
+	struct arbo t = ARBO_INIT(t);
 	struct bazo_sbuf msg = BAZO_SBUF_INIT;
+	struct bazo_sbuf was = BAZO_SBUF_INIT;
 	int err;
 	int n;
 
@@ -1605,21 +3659,24 @@ static void nomem_parse(void)
 		test_fail_alloc(0);
 		if (!err)
 			break;
-		check(err == ARBO_ENOMEM && !msg.len && same(&t, ""));
+		check(err == ARBO_ENOMEM && !msg.len && same(&t, "") &&
+		      !t.nr_files && t.root == &arbo_empty &&
+		      bazo_list_empty(&t.files));
 	}
 	check(n > 5 && n < 1000 && same(&t, before));
 
 	/* A file for a tree that has nodes. */
+	show(&t, &was);
 	for (n = 1; n < 1000; n++) {
 		test_fail_alloc(n);
 		err = parse(&t, text, &msg);
 		test_fail_alloc(0);
 		if (!err)
 			break;
-		check(err == ARBO_ENOMEM && !msg.len && same(&t, before) &&
-		      t.nr_lines == 2);
+		check(err == ARBO_ENOMEM && !msg.len && unchanged(&t, &was) &&
+		      t.nr_files == 1);
 	}
-	check(n > 20 && n < 1000);
+	check(n > 30 && n < 1000 && sound(&t));
 	check(same(&t,
 		   "old.a=[1]\nold.b=?\n"
 		   "a.b.src=?\na.b.help=[line one\nline two]\n"
@@ -1635,9 +3692,10 @@ static void nomem_parse(void)
 		check(!msg.len && !arbo_find(t.root, "h"));
 	}
 	check(n > 3 && n < 1000 && err == ARBO_EDATA && msg.len &&
-	      !arbo_find(t.root, "h"));
+	      !arbo_find(t.root, "h") && t.nr_files == 2);
 	arbo_release(&t);
 	bazo_sbuf_release(&msg);
+	bazo_sbuf_release(&was);
 }
 
 /* Each allocation of an evaluation fails once. The result does not change. */
@@ -1648,20 +3706,21 @@ static void nomem_eval(void)
 		"if ${A} && ${X} == 16\n"
 		"  a.b {\n"
 		"    src x.c ${C} \"${C} ${T}\" -I${T}\n"
-		"    if ${T} eq \"esp32\"\n"
+		"    if ${T} eq \"linux\"\n"
 		"      src y.c\n"
 		"    endif\n"
 		"  }\n"
 		"  one ${T}\n"
 		"endif\n";
-	struct arbo t = ARBO_INIT;
-	struct arbo out = ARBO_INIT;
+	struct arbo t = ARBO_INIT(t);
+	struct arbo out = ARBO_INIT(out);
 	struct bazo_sbuf msg = BAZO_SBUF_INIT;
 	struct bazo_sbuf path = BAZO_SBUF_INIT;
+	struct bazo_sbuf was = BAZO_SBUF_INIT;
 	struct arbo_ctx ctx = ARBO_CTX_INIT(lookup, (void *)vars, &msg);
 	struct arbo_values vals = ARBO_VALUES_INIT;
 	struct bazo_svec words = BAZO_SVEC_INIT;
-	const struct arbo_line *line = NULL;
+	const struct arbo_item *line = NULL;
 	const struct arbo_node *src;
 	int err;
 	int n;
@@ -1679,7 +3738,7 @@ static void nomem_eval(void)
 		check(err == ARBO_ENOMEM && !msg.len && vals.nr == 1);
 	}
 	check(n > 10 && n < 1000 && vals.nr == 3 && vals.v[1].words.nr == 5 &&
-	      !strcmp(vals.v[1].words.v[3], "x y esp32"));
+	      !strcmp(vals.v[1].words.v[3], "x y linux"));
 	arbo_values_release(&vals);
 
 	check(!bazo_svec_push(&words, "old"));
@@ -1693,7 +3752,7 @@ static void nomem_eval(void)
 		check(err == ARBO_ENOMEM && !msg.len && words.nr == 1 && !line);
 	}
 	check(n > 3 && n < 1000 && words.nr == 2 && line &&
-	      !strcmp(words.v[1], "esp32"));
+	      !strcmp(words.v[1], "linux"));
 
 	/* The message of an error needs memory too. */
 	for (n = 1; n < 1000; n++) {
@@ -1730,21 +3789,22 @@ static void nomem_eval(void)
 
 	/* The whole tree, into a tree that has a node. */
 	check(!parse(&out, "keep 1\n", &msg));
+	show(&out, &was);
 	for (n = 1; n < 1000; n++) {
 		test_fail_alloc(n);
 		err = arbo_eval_tree(&t, &ctx, &out);
 		test_fail_alloc(0);
 		if (!err)
 			break;
-		check(err == ARBO_ENOMEM && !msg.len && out.nr_lines == 1 &&
-		      same(&out, "keep=[1]\n"));
+		check(err == ARBO_ENOMEM && !msg.len && out.nr_files == 1 &&
+		      unchanged(&out, &was));
 	}
-	check(n > 20 && n < 1000);
+	check(n > 20 && n < 1000 && sound(&out));
 	check(same(&out,
 		   "keep=[1]\nold=[1]\n"
-		   "a.b.src=[x.c][x][y][x y esp32][-Iesp32]\na.b.src=[y.c]\n"
-		   "one=[esp32]\n"));
-	/* Into a tree without nodes. */
+		   "a.b.src=[x.c][x][y][x y linux][-Ilinux]\na.b.src=[y.c]\n"
+		   "one=[linux]\n"));
+	/* Into a tree without files. */
 	arbo_release(&out);
 	for (n = 1; n < 1000; n++) {
 		test_fail_alloc(n);
@@ -1752,9 +3812,14 @@ static void nomem_eval(void)
 		test_fail_alloc(0);
 		if (!err)
 			break;
-		check(err == ARBO_ENOMEM && !msg.len && same(&out, ""));
+		check(err == ARBO_ENOMEM && !msg.len && same(&out, "") &&
+		      !out.nr_files && out.root == &arbo_empty &&
+		      bazo_list_empty(&out.files));
 	}
-	check(n > 20 && n < 1000 && out.nr_lines == 5);
+	check(n > 20 && n < 1000 && out.nr_files == 1 &&
+	      writes(file_at(&out, 0),
+		     "old 1\na.b {\n\tsrc x.c x y \"x y linux\" -Ilinux\n"
+		     "\tsrc y.c\n}\none linux\n"));
 
 	/* An error whose message cannot be written. */
 	arbo_release(&t);
@@ -1766,14 +3831,285 @@ static void nomem_eval(void)
 		test_fail_alloc(0);
 		if (err != ARBO_ENOMEM)
 			break;
-		check(!msg.len && same(&out, ""));
+		check(!msg.len && same(&out, "") && !out.nr_files);
 	}
 	check(n > 3 && n < 1000 && err == ARBO_EDATA);
-	check(said(&msg, "f:1: unknown name 'NOPE'") && same(&out, ""));
+	check(said(&msg, "f:1: unknown name 'NOPE'") && same(&out, "") &&
+	      out.root == &arbo_empty);
 
 	arbo_release(&t);
 	arbo_release(&out);
 	bazo_sbuf_release(&msg);
+	bazo_sbuf_release(&path);
+	bazo_sbuf_release(&was);
+}
+
+/* Long rows of items are joined in one pass. */
+static void simplify_rows(void)
+{
+	enum { NR = 300 };
+	struct bazo_sbuf text = BAZO_SBUF_INIT;
+	struct bazo_sbuf want = BAZO_SBUF_INIT;
+	int i;
+
+	/* `if` statements with one branch. */
+	check(!bazo_sbuf_addstr(&want, "if ${A}\n"));
+	for (i = 0; i < NR; i++)
+		check(!bazo_sbuf_addf(&text, "if ${A}\n\tx %d\nendif\n", i) &&
+		      !bazo_sbuf_addf(&want, "\tx %d\n", i));
+	check(!bazo_sbuf_addstr(&text, "sep 1\n") &&
+	      !bazo_sbuf_addstr(&want, "endif\nsep 1\nif ${B}\n"));
+
+	/* With `else`: the lines of the nodes change places. */
+	for (i = 0; i < NR; i++)
+		check(!bazo_sbuf_addf(&text, "if ${B}\n\ty %d\nelse\n\ty -%d\n"
+				      "\tu %d\nendif\n", i, i, i) &&
+		      !bazo_sbuf_addf(&want, "\ty %d\n", i));
+	check(!bazo_sbuf_addstr(&want, "else\n"));
+	for (i = 0; i < NR; i++)
+		check(!bazo_sbuf_addf(&want, "\ty -%d\n\tu %d\n", i, i));
+	check(!bazo_sbuf_addstr(&text, "sep 2\n") &&
+	      !bazo_sbuf_addstr(&want, "endif\nsep 2\nb {\n"));
+
+	/* Blocks of one node. The node has more blocks after them. */
+	for (i = 0; i < NR; i++)
+		check(!bazo_sbuf_addf(&text, "b {\n\tz %d\n}\n", i) &&
+		      !bazo_sbuf_addf(&want, "\tz %d\n", i));
+	check(!bazo_sbuf_addstr(&text, "sep 3\nif ${A}\n") &&
+	      !bazo_sbuf_addstr(&want, "}\nsep 3\nif ${A}\n\tb {\n"));
+
+	/* Each line in an `if` that repeats its branch, and in a block. */
+	for (i = 0; i < NR; i++)
+		check(!bazo_sbuf_addf(&text, "\tif ${A}\n\t\tb {\n\t\t\tw %d\n"
+				      "\t\t}\n\tendif\n", i) &&
+		      !bazo_sbuf_addf(&want, "\t\tw %d\n", i));
+	check(!bazo_sbuf_addstr(&text, "endif\nsep 4\nif ${A}\n") &&
+	      !bazo_sbuf_addstr(&want, "\t}\nendif\nsep 4\nif ${A}\n"));
+
+	/* The same `if` two times around each line. */
+	for (i = 0; i < NR; i++)
+		check(!bazo_sbuf_addf(&text, "\tif ${A}\n\t\tif ${A}\n"
+				      "\t\t\tv %d\n\t\tendif\n\tendif\n", i) &&
+		      !bazo_sbuf_addf(&want, "\tv %d\n", i));
+	/* More lines of the same nodes follow. */
+	check(!bazo_sbuf_addstr(&text, "endif\nb {\n\tlast 1\n}\ny 9\nx 9\n") &&
+	      !bazo_sbuf_addstr(&want, "endif\nb {\n\tlast 1\n}\ny 9\nx 9\n"));
+
+	check(simplifies(text.buf, want.buf));
+	bazo_sbuf_release(&text);
+	bazo_sbuf_release(&want);
+}
+
+/* The text of the tree for nomem_edit(). */
+static const char edited[] =
+	"# top\n"
+	"a {\n"
+	"\tb 1\n"
+	"\tb 2\n"
+	"}\n"
+	"if ${A}\n"
+	"\tc 1\n"
+	"else\n"
+	"\tc 2\n"
+	"endif\n"
+	"if ${A}\n"
+	"\tif ${A}\n"
+	"\t\tc 3\n"
+	"\tendif\n"
+	"elif ${B}\n"
+	"endif\n";
+
+/* The number of edits that change() knows. */
+#define NR_CHANGES 18
+
+/* The edit of change() that moves a line. */
+#define MOVE 15
+
+/* Do the edit number `op` on the tree of `edited`. */
+static int change(struct arbo *t, int op)
+{
+	static const char *const w[] = { "x y", "${z}" };
+	static const char frag[] =
+		"n.m ${A} \"q\" # c\n# d\nb {\n e\n | f\n}\n"
+		"if ${B} || !${A}\n g 1\nelse\nendif # h\n";
+	struct arbo_item *f = file_at(t, 0);
+	struct arbo_item *blk = it_at(f, 1);
+	struct arbo_item *stmt = it_at(f, 3);
+
+	switch (op) {
+	case 0:
+		return arbo_add_file(t, "g", NULL);
+	case 1:
+		return arbo_add_value(blk, it_at(blk, 1), "new.deep.name", w, 2,
+				      NULL);
+	case 2:
+		return arbo_add_text(it_at(it_at(f, 2), 0), NULL, "a.t",
+				     "l1\nl2", NULL);
+	case 3:
+		return arbo_add_block(it_at(it_at(f, 2), 1), NULL, "p.\"q r\"",
+				      NULL);
+	case 4:
+		return arbo_add_if(f, blk, "${A} && (${B} || \"x\" eq ${T})",
+				   NULL);
+	case 5:
+		return arbo_add_elif(stmt, "${X} == 1", NULL);
+	case 6:
+		return arbo_add_else(stmt, NULL);
+	case 7:
+		return arbo_add_comment(f, it_at(f, 0), "first", NULL);
+	case 8:
+		return arbo_add_blank(blk, it_at(blk, 1), NULL);
+	case 9:
+		return arbo_set_words(it_at(blk, 0), w, 2);
+	case 10:
+		return arbo_set_comment(it_at(blk, 0), "why");
+	case 11:
+		return arbo_set_end_comment(blk, "end");
+	case 12:
+		return add_lines(blk, it_at(blk, 1), frag, NULL);
+	case 13:
+		return parse_as(t, "g", frag, NULL);
+	case 14:
+		return arbo_set_comment(it_at(f, 0), "another comment");
+	case MOVE:
+		/* `c 1` goes into the `elif` branch, which has no line. */
+		return arbo_move(it_at(it_at(it_at(f, 2), 0), 0),
+				 it_at(stmt, 1), NULL);
+	case 16:
+		return arbo_set_expr(it_at(stmt, 1), "${B} && ${X} > 1");
+	default:
+		return arbo_add_value(f, it_at(f, 0), "\"if\"", NULL, 0, NULL);
+	}
+}
+
+/* Add `nr` value lines of the node `name` to sb. */
+static void add_values(struct bazo_sbuf *sb, const char *name, int nr)
+{
+	int i;
+
+	for (i = 0; i < nr; i++)
+		check(!bazo_sbuf_addf(sb, "%s %d\n", name, i));
+}
+
+/* Each allocation of an edit fails once. The tree stays as it was. */
+static void nomem_edit(void)
+{
+	struct arbo t = ARBO_INIT(t);
+	struct arbo out = ARBO_INIT(out);
+	struct arbo_ctx ctx = ARBO_CTX_INIT(lookup, (void *)vars, NULL);
+	struct bazo_sbuf was = BAZO_SBUF_INIT;
+	struct bazo_sbuf sb = BAZO_SBUF_INIT;
+	struct bazo_sbuf text = BAZO_SBUF_INIT;
+	int total = 0;
+	void *mem;
+	int err;
+	int op;
+	int n;
+
+	for (op = 0; op < NR_CHANGES; op++) {
+		check(!parse(&t, edited, NULL));
+		bazo_sbuf_setlen(&was, 0);
+		show(&t, &was);
+		for (n = 1; n < 1000; n++) {
+			test_fail_alloc(n);
+			err = change(&t, op);
+			test_fail_alloc(0);
+			if (!err)
+				break;
+			check(err == ARBO_ENOMEM && unchanged(&t, &was));
+		}
+		/* The edit needs memory, but a move does not. */
+		check((op == MOVE ? n == 1 : n > 1) && n < 1000 && sound(&t));
+		bazo_sbuf_setlen(&sb, 0);
+		show(&t, &sb);
+		check(strcmp(sb.buf, was.buf));
+		total += n;
+		arbo_release(&t);
+	}
+	check(total > 100);
+
+	/* A removal needs no memory. */
+	check(!parse(&t, edited, NULL));
+	test_fail_alloc(1);
+	check(!arbo_remove(&t, it_at(file_at(&t, 0), 3)) &&
+	      !arbo_remove(&t, it_at(file_at(&t, 0), 1)) &&
+	      !arbo_remove(&t, file_at(&t, 0)));
+	test_fail_alloc(0);
+	check(t.root == &arbo_empty);
+
+	/* The text of an item: the buffer keeps its bytes. */
+	check(!parse(&t, edited, NULL));
+	bazo_sbuf_release(&sb);
+	check(!bazo_sbuf_addstr(&sb, "old:"));
+	for (n = 1; n < 1000; n++) {
+		test_fail_alloc(n);
+		err = arbo_write(file_at(&t, 0), &sb);
+		test_fail_alloc(0);
+		if (!err)
+			break;
+		check(err == ARBO_ENOMEM && !strcmp(sb.buf, "old:"));
+	}
+	check(n > 1 && n < 1000 && !strcmp(sb.buf + 4, edited));
+	bazo_sbuf_release(&sb);
+	test_fail_alloc(1);
+	check(arbo_quote("a \"b\"", &sb) == ARBO_ENOMEM && !sb.len);
+	test_fail_alloc(0);
+
+	/*
+	 * A simplification can stop in the middle. Then the tree is sound
+	 * and means the same. The lists are long, so that a move needs
+	 * memory.
+	 */
+	arbo_release(&t);
+	check(!bazo_sbuf_addstr(&text, "if ${A}\n"));
+	add_values(&text, "x", 17);
+	check(!bazo_sbuf_addstr(&text, "if ${A}\n"));
+	add_values(&text, "y", 30);
+	check(!bazo_sbuf_addstr(&text, "endif\nendif\nif ${A}\n"));
+	add_values(&text, "x", 30);
+	check(!bazo_sbuf_addstr(&text, "endif\na {\n"));
+	add_values(&text, "p", 17);
+	check(!bazo_sbuf_addstr(&text, "}\na {\n"));
+	add_values(&text, "p", 30);
+	check(!bazo_sbuf_addstr(&text, "}\nif ${B}\n"));
+	add_values(&text, "q", 17);
+	check(!bazo_sbuf_addstr(&text, "else\n"));
+	add_values(&text, "q", 17);
+	check(!bazo_sbuf_addstr(&text, "endif\nif ${B}\n"));
+	add_values(&text, "q", 30);
+	check(!bazo_sbuf_addstr(&text, "else\n"));
+	add_values(&text, "q", 30);
+	check(!bazo_sbuf_addstr(&text, "endif\n"));
+	bazo_sbuf_setlen(&was, 0);
+	check(!parse(&t, text.buf, NULL));
+	check(!arbo_eval_tree(&t, &ctx, &out));
+	dump(out.root, &was);
+	arbo_release(&out);
+	/*
+	 * arbo_simplify() needs no memory. So the allocation that is set to
+	 * fail is still the next one after the call.
+	 */
+	test_fail_alloc(1);
+	arbo_simplify(file_at(&t, 0));
+	mem = bazo_malloc(1);
+	check(!mem);
+	free(mem);
+	test_fail_alloc(0);
+	check(sound(&t) && !arbo_eval_tree(&t, &ctx, &out));
+	bazo_sbuf_setlen(&sb, 0);
+	dump(out.root, &sb);
+	check(!strcmp(sb.buf, was.buf));
+	arbo_release(&out);
+	check(t.nr_files == 1 &&
+	      file_at(&t, 0)->nr_items == 3 &&
+	      it_at(it_at(file_at(&t, 0), 0), 0)->nr_items == 77 &&
+	      it_at(file_at(&t, 0), 1)->nr_items == 47 &&
+	      it_at(it_at(file_at(&t, 0), 2), 0)->nr_items == 47 &&
+	      it_at(it_at(file_at(&t, 0), 2), 1)->nr_items == 47);
+	arbo_release(&t);
+	bazo_sbuf_release(&text);
+	bazo_sbuf_release(&was);
+	bazo_sbuf_release(&sb);
 }
 
 /* Write s to the file test-arbo.tmp in the current directory. */
@@ -1790,26 +4126,64 @@ static void make(const char *s)
 
 static void file(void)
 {
-	struct arbo t = ARBO_INIT;
+	struct arbo t = ARBO_INIT(t);
+	struct arbo t2 = ARBO_INIT(t2);
 	struct bazo_sbuf msg = BAZO_SBUF_INIT;
+	struct bazo_sbuf sb = BAZO_SBUF_INIT;
 
 	make("a {\n\tb 1 2\n}\n");
 	check(!arbo_parse_file(&t, "test-arbo.tmp", &msg));
 	check(same(&t, "a.b=[1][2]\n") && !msg.len);
-	check(t.nr_lines && !strcmp(t.lines[0]->file, "test-arbo.tmp"));
+	check(t.nr_files == 1 &&
+	      !strcmp(file_at(&t, 0)->name, "test-arbo.tmp"));
 
 	/* A file that cannot be read gives the code, without a message. */
 	check(arbo_parse_file(&t, "test-arbo.missing", &msg) == ARBO_ENOENT);
-	check(!msg.len && same(&t, "a.b=[1][2]\n"));
+	check(!msg.len && same(&t, "a.b=[1][2]\n") && t.nr_files == 1);
 
 	make("c 3\nd 'x'\n");
 	check(arbo_parse_file(&t, "test-arbo.tmp", &msg) == ARBO_EDATA);
 	check(said(&msg, "test-arbo.tmp:2: \"'\" is not a quote; write '\"' "
 		   "for quotes, or \"\\'\" for the character"));
-	check(same(&t, "a.b=[1][2]\n"));
+	check(same(&t, "a.b=[1][2]\n") && t.nr_files == 1);
+	arbo_release(&t);
+
+	/* Read a file, change it and write it. */
+	make("# old\r\n\r\n\r\nprogram.edit {\r\n  sources   a.c # c\r\n}");
+	check(!arbo_parse_file(&t, "test-arbo.tmp", &msg));
+	check(!arbo_add_text(it_at(file_at(&t, 0), 2), NULL, "help", "x\ny",
+			     NULL));
+	check(!arbo_write_file(file_at(&t, 0), "test-arbo.tmp"));
+	check(!bazo_read_file("test-arbo.tmp", &sb));
+	check(!strcmp(sb.buf, "# old\n\nprogram.edit {\n\tsources a.c # c\n"
+		      "\thelp\n\t\t| x\n\t\t| y\n}\n"));
+	/* The file that is written gives the same tree. */
+	check(!arbo_parse_file(&t2, "test-arbo.tmp", &msg) &&
+	      writes(file_at(&t2, 0), sb.buf) &&
+	      same(&t2, "program.edit.sources=[a.c]\n"
+		   "program.edit.help=[x\ny]\n"));
+	/* An empty file. */
+	check(!arbo_remove(&t, it_at(file_at(&t, 0), 2)) &&
+	      !arbo_remove(&t, it_at(file_at(&t, 0), 0)));
+	check(!arbo_write_file(file_at(&t, 0), "test-arbo.tmp"));
+	bazo_sbuf_setlen(&sb, 0);
+	check(!bazo_read_file("test-arbo.tmp", &sb) && !sb.len);
+
+	/* Only a file can be written, and the directory must be there. */
+	check(arbo_write_file(it_at(file_at(&t2, 0), 0), "test-arbo.tmp") ==
+	      ARBO_EINVAL);
+	check(arbo_write_file(file_at(&t2, 0), "test-arbo.missing/x") ==
+	      ARBO_ENOENT);
+	test_fail_alloc(1);
+	check(arbo_write_file(file_at(&t2, 0), "test-arbo.tmp") == ARBO_ENOMEM);
+	test_fail_alloc(0);
+	bazo_sbuf_setlen(&sb, 0);
+	check(!bazo_read_file("test-arbo.tmp", &sb) && !sb.len);
 	remove("test-arbo.tmp");
 	arbo_release(&t);
+	arbo_release(&t2);
 	bazo_sbuf_release(&msg);
+	bazo_sbuf_release(&sb);
 }
 
 void test_arbo(void)
@@ -1822,6 +4196,7 @@ void test_arbo(void)
 	test("arbo/text_lines", text_lines);
 	test("arbo/line_ends", line_ends);
 	test("arbo/syntax", syntax);
+	test("arbo/escapes", escapes);
 	test("arbo/undo", undo);
 	test("arbo/conditions", conditions);
 	test("arbo/lazy", lazy);
@@ -1834,7 +4209,21 @@ void test_arbo(void)
 	test("arbo/asks", asks);
 	test("arbo/eval_node", eval_node);
 	test("arbo/eval_tree", eval_tree);
+	test("arbo/items", items);
+	test("arbo/lists", lists);
+	test("arbo/write", write);
+	test("arbo/blanks", blanks);
+	test("arbo/build", build);
+	test("arbo/edit", edit);
+	test("arbo/order", order);
+	test("arbo/search", search);
+	test("arbo/keys", keys);
+	test("arbo/move", move);
+	test("arbo/fragments", fragments);
+	test("arbo/simplify", simplify);
+	test("arbo/simplify_rows", simplify_rows);
 	test("arbo/nomem_parse", nomem_parse);
 	test("arbo/nomem_eval", nomem_eval);
+	test("arbo/nomem_edit", nomem_edit);
 	test("arbo/file", file);
 }

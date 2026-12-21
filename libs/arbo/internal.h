@@ -6,6 +6,7 @@
 
 #include "arbo/arbo.h"
 #include "bazo/compiler/compiler.h"
+#include "bazo/sbuf/sbuf.h"
 
 /* The parts of a tree that only arbo uses. They are not part of the API. */
 
@@ -26,12 +27,19 @@
 #define ARBO_PIECE_LONE 4u
 
 /**
+ * define ARBO_PIECE_QUOTED - Flag of the first piece of a word: the word
+ * has quotes in the file. It is written with quotes again.
+ */
+#define ARBO_PIECE_QUOTED 8u
+
+/**
  * struct arbo_piece - A part of a word: text, or a lookup.
  * @s:     The text, or the name of the lookup, with a 0 byte at the end.
  * @len:   Number of bytes in @s.
- * @flags: ARBO_PIECE_LOOKUP, ARBO_PIECE_WORD and ARBO_PIECE_LONE.
+ * @flags: The ARBO_PIECE flags.
  *
- * A word is one or more pieces: `-I${dir}/include` has three.
+ * A word is one or more pieces: `-I${dir}/include` has three. The levels
+ * of a name are pieces too: each level is one piece with its text.
  */
 struct arbo_piece {
 	const char *s;
@@ -88,125 +96,212 @@ struct arbo_expr {
 };
 
 /**
- * struct arbo_branch - An `if`, `elif` or `else` line with its lines.
- * @expr:   The expression, or NULL for `else`.
- * @mem:    The memory that holds @expr, or NULL.
- * @lineno: Number of the `if`, `elif` or `else` line.
+ * struct arbo_cond - A parsed expression, in one block of memory.
+ * @mem:  The memory. The owner frees it with free().
+ * @root: The top node of the expression.
+ * @text: The expression, as it is written to a file.
  */
-struct arbo_branch {
-	const struct arbo_expr *expr;
+struct arbo_cond {
 	void *mem;
-	size_t lineno;
+	const struct arbo_expr *root;
+	const char *text;
 };
 
 /**
- * struct arbo_if - An `if` statement, up to its `endif`.
- * @up:        The `if` around this one, or NULL.
- * @up_branch: The branch of @up that this `if` is in.
- * @depth:     Number of `if` statements around this one.
- * @block:     The node of the block that the `if` is in, or the root.
- * @file:      Name of the file.
- * @branches:  The `if` branch, the `elif` branches and the `else` branch.
- * @nr:        Number of elements in @branches.
- * @alloc:     Number of slots in @branches.
+ * struct arbo_name - A parsed name.
+ * @levels: The levels: one piece for each level, with its text.
+ * @nr:     Number of elements in @levels.
+ * @buf:    The memory of the text.
  */
-struct arbo_if {
-	struct arbo_if *up;
-	size_t up_branch;
-	size_t depth;
-	struct arbo_node *block;
-	const char *file;
-	struct arbo_branch *branches;
+struct arbo_name {
+	struct arbo_piece *levels;
 	size_t nr;
-	size_t alloc;
+	char *buf;
 };
 
 /**
- * struct arbo_mark - The size of a tree at one moment.
- * @nr_nodes: Number of nodes.
- * @nr_lines: Number of lines.
- * @nr_ifs:   Number of `if` statements.
- * @nr_files: Number of file names.
+ * define ARBO_ITEM_TIGHT - Flag of an item: @comment is written without a
+ * space after `#`.
  */
-struct arbo_mark {
-	size_t nr_nodes;
-	size_t nr_lines;
-	size_t nr_ifs;
-	size_t nr_files;
-};
+#define ARBO_ITEM_TIGHT 1u
 
 /**
- * arbo_start() - Get a tree ready for new lines.
+ * define ARBO_ITEM_END_TIGHT - Flag of an item: @end_comment is written
+ * without a space after `#`.
+ */
+#define ARBO_ITEM_END_TIGHT 2u
+
+/**
+ * arbo_file_add() - Add a file without items to a tree.
  * @t:    The tree. It gets a root of its own, if it has none.
- * @mark: Set to the size of @t, for arbo_undo().
+ * @name: Name of the file.
+ * @out:  Set to the file.
  *
- * Return: 0, or ARBO_ENOMEM.
+ * Return: 0, or ARBO_ENOMEM. Then the files and the nodes of @t do not
+ * change.
  */
-int arbo_start(struct arbo *t, struct arbo_mark *mark)
+int arbo_file_add(struct arbo *t, const char *name, struct arbo_item **out)
 	BAZO_MUST_CHECK;
 
 /**
- * arbo_undo() - Remove everything that was added after a mark.
+ * arbo_file_remove() - Remove a file from a tree and free it.
  * @t:    The tree.
- * @mark: The size to go back to.
+ * @file: The file.
  */
-void arbo_undo(struct arbo *t, const struct arbo_mark *mark);
+void arbo_file_remove(struct arbo *t, struct arbo_item *file);
 
 /**
- * arbo_add_file() - Add a file name to a tree.
- * @t:    The tree.
- * @name: The name.
- * @out:  Set to the copy of @name that the tree owns.
+ * arbo_place_ok() - Check the place for a new item.
+ * @parent: The item that gets the new item.
+ * @before: The item that the new item goes before, or NULL.
  *
- * Return: 0, or ARBO_ENOMEM.
+ * Return: 1 when @parent is a file, a block or a branch, and @before is
+ * NULL or an item of @parent. 0 when not.
  */
-int arbo_add_file(struct arbo *t, const char *name, const char **out)
-	BAZO_MUST_CHECK;
+int arbo_place_ok(const struct arbo_item *parent,
+		  const struct arbo_item *before);
 
 /**
- * arbo_get_child() - Find a node directly under a node, or make it.
- * @t:      The tree.
- * @parent: The node above.
- * @name:   The name of the node.
- * @out:    Set to the node.
+ * arbo_item_add() - Make an item and put it at a place.
+ * @parent: The file, the block or the branch that gets the item. For a
+ *          branch: its `if` statement.
+ * @before: The item of @parent that the new item goes before. NULL for
+ *          the end.
+ * @kind:   What the item is. Not ARBO_FILE.
+ * @levels: The levels of the name of a value or a block. NULL in the
+ *          other items.
+ * @nr:     Number of elements in @levels.
+ * @out:    Set to the item.
  *
- * Return: 0, or ARBO_ENOMEM.
+ * A value and a block get their node, which is made when the tree does
+ * not have it. A new value has no @words: call arbo_item_set_pieces().
+ *
+ * Return: 0, or ARBO_ENOMEM. Then the tree does not change.
  */
-int arbo_get_child(struct arbo *t, struct arbo_node *parent,
-		   const char *name, struct arbo_node **out)
-	BAZO_MUST_CHECK;
+int arbo_item_add(struct arbo_item *parent, struct arbo_item *before,
+		  enum arbo_kind kind, const struct arbo_piece *levels,
+		  size_t nr, struct arbo_item **out) BAZO_MUST_CHECK;
 
 /**
- * arbo_add_line() - Add a line to a tree.
- * @t:      The tree.
- * @tmpl:   Gives @file, @lineno, @node, @block, @is_block, @cond and @branch
- *          of the line.
- * @pieces: The words of the line. The line gets a copy.
+ * arbo_item_remove() - Take an item out of its parent and free it.
+ * @item: The item. Not a file.
+ *
+ * The items in it are freed too, and each node that no item names
+ * anymore.
+ */
+void arbo_item_remove(struct arbo_item *item);
+
+/**
+ * arbo_item_set_pieces() - Set the words of a value.
+ * @item:   The value.
+ * @pieces: The words. The item gets a copy.
  * @nr:     Number of elements in @pieces.
  *
- * The line gets @words when no piece is a lookup.
+ * The item gets @words when no piece is a lookup.
  *
- * Return: 0, or ARBO_ENOMEM.
+ * Return: 0, or ARBO_ENOMEM. Then @item does not change.
  */
-int arbo_add_line(struct arbo *t, const struct arbo_line *tmpl,
-		  const struct arbo_piece *pieces, size_t nr)
+int arbo_item_set_pieces(struct arbo_item *item,
+			 const struct arbo_piece *pieces, size_t nr)
 	BAZO_MUST_CHECK;
 
 /**
- * arbo_add_if() - Add an `if` statement without branches to a tree.
- * @t:   The tree.
- * @out: Set to the statement. All its fields are 0.
+ * arbo_item_set_comment() - Set a comment of an item.
+ * @item:  The item.
+ * @end:   0 for @comment, 1 for @end_comment.
+ * @text:  The text, or NULL for no comment. The item gets a copy.
+ * @len:   Number of bytes in @text.
+ * @tight: 1 when the comment is written without a space after `#`.
  *
- * Return: 0, or ARBO_ENOMEM.
+ * Return: 0, or ARBO_ENOMEM. Then @item does not change.
  */
-int arbo_add_if(struct arbo *t, struct arbo_if **out)
-	BAZO_MUST_CHECK;
+int arbo_item_set_comment(struct arbo_item *item, int end, const char *text,
+			  size_t len, int tight) BAZO_MUST_CHECK;
+
+/**
+ * arbo_item_set_cond() - Give an expression to a branch.
+ * @item: The branch. An expression that it has is freed.
+ * @cond: The expression. The item owns its memory after the call.
+ */
+void arbo_item_set_cond(struct arbo_item *item, const struct arbo_cond *cond);
+
+/**
+ * typedef arbo_pick_fn - Tells whether an `if` statement goes away.
+ * @stmt: An `if` statement with one branch.
+ *
+ * Return: 1 when the lines of @stmt take its place, 0 when @stmt stays.
+ */
+typedef int arbo_pick_fn(const struct arbo_item *stmt);
+
+/**
+ * arbo_items_expand() - Put the lines of `if` statements in their place.
+ * @parent: A file, a block or a branch.
+ * @pick:   Called for each `if` statement with one branch among the items
+ *          of @parent. The answer for a statement does not change during
+ *          the call.
+ *
+ * The items of the branch of a picked statement take the place of the
+ * statement, and the statement is freed. Statements among these items are
+ * picked in the same way. The lines keep their order, so the nodes do not
+ * change. The call makes one pass over the items and needs no memory.
+ */
+void arbo_items_expand(struct arbo_item *parent, arbo_pick_fn *pick);
+
+/**
+ * typedef arbo_same_fn - Tells whether an item joins the item before it.
+ * @prev: An item.
+ * @item: The next item of the same list. The two are blocks of one node,
+ *        or `if` statements with the same number of branches.
+ *
+ * Return: 1 when the lines of @item go to @prev, 0 when @item stays.
+ */
+typedef int arbo_same_fn(const struct arbo_item *prev,
+			 const struct arbo_item *item);
+
+/**
+ * arbo_items_merge() - Join items of a list with the item before them.
+ * @parent: A file, a block or a branch.
+ * @same:   Called for each two items in a row that can be joined.
+ *
+ * The lines of a joined block go to the end of the block before it. The
+ * lines of each branch of a joined `if` statement go to the end of the
+ * same branch of the statement before it: this can change the order of
+ * the lines of a node, and the lines of the nodes are put in the new
+ * order. The joined item is freed. The call makes one pass over the items,
+ * and it joins all items of a row at once. It needs no memory.
+ */
+void arbo_items_merge(struct arbo_item *parent, arbo_same_fn *same);
+
+/**
+ * arbo_item_move() - Move an item, with the items in it, to another place.
+ * @item:   The item. It is not a file and not a branch.
+ * @to:     The item that gets it: a file, a block or a branch of the same
+ *          tree, which is not @item and not in @item. The names in @to
+ *          start from the same node as the names around @item.
+ * @before: The item of @to that @item goes before. NULL for the end.
+ *
+ * The lines keep their nodes. The lines of the nodes are put in the new
+ * order. In another file, the items get the @lineno 0. The call needs no
+ * memory.
+ */
+void arbo_item_move(struct arbo_item *item, struct arbo_item *to,
+		    struct arbo_item *before);
+
+/**
+ * arbo_escape() - Tell how a byte is written in quotes.
+ * @c: The byte.
+ *
+ * Return: the character that is written after `\`, or 0 for a byte that
+ * is written as it is: `"`, `\` and `$` give themselves, a newline gives
+ * `n`, a carriage return `r` and a tab `t`.
+ */
+char arbo_escape(char c);
 
 /**
  * arbo_verror() - Write the message of an error.
  * @msg:    Gets "file:line: message" at its end, or NULL.
  * @file:   Name of the file, or NULL for a message without a place.
- * @lineno: Number of the line.
+ * @lineno: Number of the line, or 0: then the place is only "file".
  * @fmt:    printf() format of the message.
  * @ap:     Arguments for @fmt.
  *
@@ -215,5 +310,30 @@ int arbo_add_if(struct arbo *t, struct arbo_if **out)
  */
 int arbo_verror(struct bazo_sbuf *msg, const char *file, size_t lineno,
 		const char *fmt, va_list ap) BAZO_PRINTF(4, 0);
+
+/**
+ * arbo_scan_name() - Parse a name.
+ * @name: The name, as it is written in a file.
+ * @out:  Set to the levels. Free it with arbo_name_release().
+ *
+ * Return: 0, ARBO_EINVAL when @name is not a valid name, or ARBO_ENOMEM.
+ */
+int arbo_scan_name(const char *name, struct arbo_name *out) BAZO_MUST_CHECK;
+
+/**
+ * arbo_name_release() - Free the memory of a parsed name.
+ * @name: The name.
+ */
+void arbo_name_release(struct arbo_name *name);
+
+/**
+ * arbo_scan_expr() - Parse an expression.
+ * @expr: The expression, as it is written in a file after `if`.
+ * @out:  Set to the expression. The caller owns its memory.
+ *
+ * Return: 0, ARBO_EINVAL when @expr is not a valid expression or has a
+ * newline, or ARBO_ENOMEM.
+ */
+int arbo_scan_expr(const char *expr, struct arbo_cond *out) BAZO_MUST_CHECK;
 
 #endif

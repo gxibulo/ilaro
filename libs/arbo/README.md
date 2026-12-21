@@ -1,29 +1,75 @@
 # arbo
 
-The library for arbo files: the parser and the evaluation. An arbo file
-is text that describes a tree of names and values, with conditions. The
-format is in [arbo.md](arbo.md). The library reads the files into a
-tree and gives the values of the nodes. It does not know what a name or
-a value means: that is up to the program.
+arbo is a text format for data that people write and programs read:
+configuration, build descriptions and the inputs of other tools. A file
+describes a tree of named nodes that hold values. Conditions choose the
+lines that count, and lookups take values from the program that reads
+the file.
+
+```
+# The text editor of the project.
+program.edit {
+	version 1.10
+	summary "A small text editor"
+	sources main.c buffer.c
+	if ${os} eq "windows"
+		sources console_win.c
+		libs user32
+	else
+		sources console_posix.c
+		if ${os} eq "linux"
+			flags -D_GNU_SOURCE
+		endif
+	endif
+	help
+		| Edits text files.
+		| Press F1 for the list of keys.
+}
+```
+
+When the program gives `linux` as the value of `os`, the file gives
+these values:
+
+| Node | Words of the value |
+|---|---|
+| `program.edit.version` | `1.10` |
+| `program.edit.summary` | `A small text editor`, one word |
+| `program.edit.sources` | `main.c` `buffer.c` |
+| `program.edit.sources` | `console_posix.c`, a second value |
+| `program.edit.flags` | `-D_GNU_SOURCE` |
+| `program.edit.help` | one word: the two text lines, joined with a newline |
+
+arbo gives the names no meaning. `program`, `sources` and `os` are names
+of this example. The program that reads the file gives them their
+meaning. So one format and one library serve many programs.
+
+This directory has the library for arbo files, in C. It reads files,
+gives the values of the nodes, changes files and writes them. A program
+can also make a file from nothing. This README describes the format
+first, and then the library.
 
 ## Use
 
+Read a file and get the values of one node:
+
 ```c
+#include <string.h>
+
 #include "arbo/arbo.h"
 
-/* Give the value of a name. Here only IDF_TARGET has a value. */
+/* Give the value of a name. Here only `os` has a value. */
 static int lookup(const struct arbo_ctx *ctx, const char *name,
 		  struct bazo_svec *value, void *data)
 {
 	(void)ctx;
-	if (strcmp(name, "IDF_TARGET"))
+	if (strcmp(name, "os"))
 		return ARBO_ENOENT;
 	return bazo_svec_push(value, data);
 }
 
-struct arbo t = ARBO_INIT;
+struct arbo t = ARBO_INIT(t);
 struct bazo_sbuf msg = BAZO_SBUF_INIT;
-struct arbo_ctx ctx = ARBO_CTX_INIT(lookup, "esp32", &msg);
+struct arbo_ctx ctx = ARBO_CTX_INIT(lookup, "linux", &msg);
 struct arbo_values vals = ARBO_VALUES_INIT;
 const struct arbo_node *src;
 size_t i;
@@ -31,7 +77,7 @@ int err;
 
 err = arbo_parse_file(&t, "project.arbo", &msg);
 if (!err) {
-	src = arbo_find(t.root, "component.spi_flash.src");
+	src = arbo_find(t.root, "program.edit.sources");
 	err = arbo_eval(src, &ctx, &vals);
 }
 if (err == ARBO_EDATA)
@@ -39,25 +85,582 @@ if (err == ARBO_EDATA)
 if (err)
 	bazo_die("project.arbo: %s", arbo_strerror(err));
 
-/* Each kept `src` line is one value. */
+/* Each kept `sources` line is one value. */
 for (i = 0; i < vals.nr; i++)
 	use(vals.v[i].words.v, vals.v[i].words.nr);
+```
+
+Change the file and write it:
+
+```c
+static const char *const words[] = { "undo.c", "redo.c" };
+struct arbo_item *file = arbo_first_file(&t);
+/* The second item of the file is the block `program.edit {`. */
+struct arbo_item *block = arbo_next(arbo_first(file));
+struct arbo_item *branch;
+
+if ((err = arbo_add_if(block, NULL, "${os} ne \"windows\"", &branch)) ||
+    (err = arbo_add_comment(branch, NULL, "Not ported yet.", NULL)) ||
+    (err = arbo_add_value(branch, NULL, "sources", words, 2, NULL)) ||
+    (err = arbo_write_file(file, "project.arbo")))
+	bazo_die("project.arbo: %s", arbo_strerror(err));
 
 arbo_values_release(&vals);
 arbo_release(&t);
 bazo_sbuf_release(&msg);
 ```
 
-The work has two steps:
+The block in `project.arbo` now ends with these lines:
 
-1. `arbo_parse()` or `arbo_parse_file()` adds a file to a tree. It
-   checks the syntax of every line. It does not test conditions and
-   does not look up names.
-2. `arbo_eval()` gives the values of one node. It tests the conditions
-   around the lines of this node and does the lookups in the lines that
-   it keeps.
+```text
+	if ${os} ne "windows"
+		# Not ported yet.
+		sources undo.c redo.c
+	endif
+}
+```
 
-## Build
+## Goals
+
+- Generic. The only keywords are `if`, `elif`, `else` and `endif`. Each
+  program gives the nodes their meaning.
+- Small. There are nine kinds of lines, and the grammar has 36 rules.
+- Easy to read without docs: words as in a shell, conditions as in the
+  C preprocessor, and expressions as in C, with `eq` and `ne` for text.
+- Text only. arbo has no types: `1.10` stays `1.10`, and `no` stays
+  `no`.
+- Strict. A mistake gives an error with `file:line`, not other data.
+  For example, a condition without `${}`, `\q` and `$NAME` are errors.
+- The program gives the values for conditions and lookups. So one file
+  serves every configuration, and a program can evaluate it again
+  after a value changes.
+- Long text, such as a help text, needs no escapes.
+- A program can write what a person can write. It can make and change
+  every file, with its conditions and comments, and the library writes
+  the file in one form.
+- One library in C99 that needs only bazo, the base library of ilaro.
+
+arbo is not a programming language. It has no loops, no functions and
+no types.
+
+## Format
+
+### Lines
+
+A file is a list of lines. The first word or the first character of a
+line tells what the line is:
+
+| Line | Meaning |
+|---|---|
+| `name word ...` | a value line: the words are a value of the node `name` |
+| `name {` | the start of a block: the names in it are under `name` |
+| `}` | the end of a block |
+| `if EXPR` | the start of a condition |
+| `elif EXPR` | the next branch of a condition |
+| `else` | the last branch of a condition |
+| `endif` | the end of a condition |
+| `\| text` | a line of text for the value line before it |
+| `# text` | a comment |
+
+- Spaces and tabs at the start of a line are skipped. Indentation has no
+  meaning.
+- An empty line has no meaning.
+- A line never holds two statements, and there is no `;`. A block is
+  never on one line.
+- Only text lines give a value over several lines.
+- A line ends with LF. A CR before the LF is removed, so files with CR
+  LF line ends work.
+- A file is UTF-8 text. arbo does not check this: a byte over 127 is a
+  normal character in a word, in quotes, in a text line and in a
+  comment.
+- A UTF-8 byte order mark at the start of a file is skipped.
+- A NUL byte is an error.
+
+### Comments
+
+`#` starts a comment when it is at the start of a line, or after a space
+or a tab outside quotes. The comment runs to the end of the line.
+
+```
+# A comment on a line of its own.
+sources main.c    # A comment at the end of a line.
+flags a#b "# c"   # Two words: `a#b` and `# c`.
+```
+
+- Every line can end with a comment, but not a text line: there `#` is
+  normal text.
+- A comment has no meaning. The library keeps it, so a program can read
+  a file, change it and write it with its comments.
+
+### Names
+
+A name is one or more levels with dots between them. Each level is one
+step down in the tree.
+
+```
+version 1.10                  # the node `version`
+program.edit.sources main.c   # `sources` under `edit` under `program`
+file."main.c".flags -O2       # a level with a dot is in quotes
+"my program".version 2        # a level with a space too
+```
+
+- A level without quotes has ASCII letters, digits, `_` and `-`.
+- A level with other characters is in quotes. In the quotes, the rules
+  of [Quotes and escapes](#quotes-and-escapes) apply, but there are no
+  lookups: `$` needs `\` before it.
+- A level is not empty.
+
+```
+a..b 1     # error: a level is empty
+a."".b 1   # error: a level is empty
+a.b=1      # error: a space, a tab or `{` follows a name
+```
+
+`if`, `elif`, `else` and `endif` are keywords when they are the whole
+first word of a line, without quotes. A node with one of these names
+needs quotes:
+
+```
+"if" 1   # the node `if`
+if.x 1   # the node `x` under the node `if`
+ifx 1    # the node `ifx`
+```
+
+- `if(${A})` is a condition.
+- `elseif` and `elsif` are reserved in the same place. A line that
+  starts with one of them is an error, because the keyword is `elif`. A
+  node with one of these names needs quotes: `"elseif" 1`.
+
+### Values
+
+A value line is a name and the words after it. Spaces and tabs separate
+the words.
+
+```
+sources main.c buffer.c   # a value with two words
+sources undo.c            # a second value of the same node
+debug                     # a value without words
+```
+
+A word is always text. arbo has no types, and a word is never the value
+of a name:
+
+```
+version 1.10   # the text `1.10`, not the number 1.1
+answer no      # the text `no`, not false
+mode 010       # the text `010`, not the number 8
+flags FLAGS    # the text `FLAGS`
+```
+
+Only `${name}` refers to a value, see [Lookups](#lookups).
+
+### Quotes and escapes
+
+Quotes keep spaces, tabs, `#`, `'`, `{` and `}` in a word. They do not
+change the word: `linux` and `"linux"` are the same word.
+
+```
+os linux                        # the word `linux`
+os "linux"                      # the same word
+summary "A small text editor"   # one word with spaces
+empty ""                        # one empty word
+flags -DNAME="a b"              # one word: `-DNAME=a b`
+```
+
+`\` takes the next character as it is, in quotes and outside them.
+Before `n`, `r` and `t` it gives a newline, a carriage return and a tab.
+
+```
+run sh -c "echo \"\$HOME\""   # the words `sh`, `-c` and `echo "$HOME"`
+path C:\\Users\\me            # the word `C:\Users\me`
+label a\ b \#1                # the words `a b` and `#1`
+sep "a\tb\n"                  # a tab and a newline in one word
+quote "'" \'                  # two times the word `'`
+```
+
+These lines are errors:
+
+```
+path C:\Users              # error: `\U` is not an escape
+flags -DX='a b'            # error: `'` is not a quote
+files *.{c,h}              # error: `{` in a word needs quotes
+summary "A small editor    # error: the quote does not end
+```
+
+- `\` before another letter or a digit is an error. These are kept for
+  later.
+- A quote ends on the same line. For text over several lines, use
+  [text lines](#text-lines) or `\n`.
+- Quotes can be in the middle of a word, and they are removed.
+- Outside quotes, `{` and `}` are allowed only in `name {`, in `}` and
+  in `${name}`.
+- Outside quotes, `'` is an error, because arbo has only one kind of
+  quotes: `-DX='a b'` would be two words. Write `-DX="a b"`. For the
+  character itself, write `"'"` or `\'`.
+
+### Lookups
+
+`${name}` is the value of `name`. The program that reads the file gives
+this value, see [Evaluation](#evaluation). `${name}` is the only way to
+refer to a value.
+
+When the program gives `-Wall -g` for `flags` and `src` for `dir`:
+
+```
+all ${flags}           # the two words of the value: `-Wall` and `-g`
+one "${flags}"         # one word: `-Wall -g`
+inc -I${dir}/include   # one word: `-Isrc/include`
+cost 5\$               # no lookup: the word `5$`
+```
+
+- A word that is only `${name}`, outside quotes, gives all the words of
+  the value. A value with no words gives no word.
+- In quotes or in a longer word, the words of the value are joined with
+  one space.
+- The value is used as it is. Quotes, `\` and `${` in it are not read
+  again.
+- `$` must be followed by `{`. Write `\$` for a dollar sign.
+- The name in `${}` has only levels without quotes.
+- Lookups work in the words of value lines and in expressions. Names and
+  text lines have no lookups.
+- A name that the program does not know is an error.
+- An empty value is not an error. It is a value with no words or with
+  one empty word, as the value lines `x` and `x ""` give. In quotes, in
+  a longer word and in an expression, both are the empty text.
+
+```
+inc -I$dir        # error: `$` needs `{` after it
+inc -I${my dir}   # error: a space in `${}`
+```
+
+### Text lines
+
+A value line with no words can be followed by text lines. A text line
+starts with `|`. The text lines give the value one word: the lines,
+joined with newlines.
+
+```
+help
+	| Edits text files.
+	| Press F1 for the list of keys.
+	|
+	| A "quote", a \, a # and ${name} are normal text here.
+```
+
+The node `help` gets one word of four lines. The third line is empty.
+
+- The text after `|` is kept as it is written: no escapes, no comments
+  and no lookups. One space right after `|` is removed.
+- A line with only `|` is an empty line of the text.
+- There is no newline after the last line.
+- Text lines follow the value line and each other directly. Any other
+  line ends the text, also an empty line or a comment.
+- The same word can be written in quotes, with `\n` for each newline:
+  `help "Edits text files.\nPress F1 for the list of keys."`.
+
+### Blocks
+
+`name {` starts a block and `}` ends it. Every name in the block gets
+`name.` in front. These two files give the same tree:
+
+```
+program.edit {
+	sources main.c
+}
+```
+
+```
+program.edit.sources main.c
+```
+
+Blocks can be inside each other:
+
+```
+program {
+	edit {
+		sources main.c
+	}
+}
+```
+
+- Only a comment may follow `{` on its line. `}` is alone on its line,
+  apart from a comment.
+- A block makes its node, also when the block is empty.
+
+### Conditions
+
+`if`, `elif`, `else` and `endif` choose the lines that count. They work
+as `#if`, `#elif`, `#else` and `#endif` in C.
+
+```
+if ${os} eq "linux"
+	console posix
+elif ${os} eq "windows"
+	console win
+else
+	console none
+endif
+```
+
+With `linux` for `os`, the node `console` has one value, `posix`.
+
+- Only the first branch whose expression is true counts. If no
+  expression is true, the `else` branch counts, if there is one. The
+  lines of the other branches are dropped.
+- A branch can have any lines: value lines, blocks and conditions.
+- A condition does not add a level to the names in it.
+- An `if` and its `endif` are in the same block of the same file.
+- `else if`, `elseif` and `elsif` are errors. Write `elif`.
+
+### Expressions
+
+Expressions use the syntax of C, with two more operators for text, `eq`
+and `ne`. The operators, from the highest priority to the lowest:
+
+| Operator | Meaning |
+|---|---|
+| `!` | not |
+| `==` `!=` `<` `>` `<=` `>=` `eq` `ne` | compare: numbers, or text with `eq` and `ne` |
+| `&&` | and |
+| `\|\|` | or |
+
+The eight comparison operators have the same priority. Parentheses
+group. Spaces and tabs between the parts are optional.
+
+| Expression | True when |
+|---|---|
+| `${debug}` | `debug` is a number that is not 0 |
+| `!${debug}` | `debug` is 0 |
+| `${jobs} >= 2` | `jobs` is 2 or more |
+| `${size} == 0x10` | `size` is 16, as `16` or as `0x10` |
+| `${os} eq "linux"` | `os` is the text `linux` |
+| `${os} ne "linux" && ${jobs} > 1` | both sides are true |
+| `(${a} \|\| ${b}) && ${c}` | `c` is true, and `a` or `b` too |
+
+The operands are:
+
+- `${name}`: the words of the value, joined with one space.
+- A string in quotes, with the same escapes and lookups as in words:
+  `"linux"`.
+- An integer, decimal (`100`) or hexadecimal (`0x10`), with an optional
+  `-` in front.
+
+Rules:
+
+- Text needs quotes. A word without quotes, such as `linux`, is an
+  error. So a missing `${}` gives an error, as in `if os eq "linux"`,
+  and missing quotes too, as in `if ${os} eq linux`.
+- Every operand is text. A text is a number when it has the form of an
+  integer above. Quotes do not change this: `"16" == 16` is true. A
+  leading `0` does not mean octal, as it does in C: `010` is ten.
+- The operator decides how the two sides are compared. The form of the
+  values does not.
+- `==`, `!=`, `<`, `>`, `<=` and `>=` compare numbers. Both sides must
+  be numbers, and text is an error. `0x10 == 16` is true, and
+  `${os} == "linux"` is an error.
+- `eq` and `ne` compare text byte by byte. `"linux" eq "LINUX"` is
+  false. When `size` is `16`, `${size} == 0x10` is true and
+  `${size} eq 0x10` is false.
+- The result of a comparison cannot be compared again without
+  parentheses: `1 < ${x} < 10` is an error. Write
+  `1 < ${x} && ${x} < 10`.
+- `!` stands before a lookup, a string, a number, `(` or another `!`.
+  `!${a} == 1` is an error, because it can mean `(!${a}) == 1`, as in
+  C, or `!(${a} == 1)`. Write the parentheses.
+- A value that is tested as true or false must be a number. This is the
+  whole expression of `if` and `elif`, the operand of `!`, and both
+  sides of `&&` and `||`. As in C, 0 is false and every other number is
+  true. Text and the empty value are errors: when `os` is `linux`,
+  `if ${os}` is an error. Write `if ${os} ne ""`.
+- A bool is `1` or `0`. arbo does not know words such as `no` or
+  `false`: they are text, so they are errors in a test. A program with
+  such words converts them to `1` or `0` when arbo needs a number, see
+  [The lookup](#the-lookup).
+- `!`, the comparisons, `&&` and `||` give `1` or `0`.
+- As in C, `&&` and `||` do not evaluate their right side when the left
+  side decides the result.
+- Numbers are 64-bit and signed. In a comparison of numbers and in a
+  test, a number out of this range is an error.
+
+## Meaning
+
+### The tree
+
+Parsing builds one tree from one or more files.
+
+```
+program.edit.sources main.c
+program.edit {
+	version 1.10
+}
+program.edit.sources buffer.c
+```
+
+This file gives one node `program.edit` with two children: `sources`,
+which has two values, and `version`, which has one.
+
+- Every name is a path from the root of the tree. A block adds its name
+  in front of the names in it.
+- Lines with the same path are the same node, also in different blocks
+  and files.
+- A node can have values and children: `log 1` and `log.level 3` give
+  the node `log` a value and a child.
+- A node keeps all its values in the order of the lines, each with its
+  file name and line number. What two values of one node mean is up to
+  the program. For example, a build tool can add up all `sources`
+  values, and a config tool can take the last value of an option.
+- The children of a node are in the order of their first line.
+
+### Evaluation
+
+A program reads arbo files in two steps.
+
+1. **Parse.** arbo reads the files and builds the tree. It checks the
+   syntax of every line, also in branches that are false later. It does
+   not test conditions and does not look up names: every line keeps its
+   conditions. The program can find every node in this tree, also a
+   node that only a false branch names.
+2. **Evaluate.** The program asks for the values of one node. For each
+   value line of this node, arbo tests the conditions around the line.
+   It keeps a line of a true branch and does the lookups in its words.
+   It drops the other lines, without doing their lookups. The result is
+   the kept values of the node, without conditions and lookups.
+
+- arbo evaluates one node at a time, when the program asks for it. It
+  tests only the conditions around the lines of this node.
+- A program can ask for every node. Then the result is the whole tree
+  without conditions and lookups. A node is in it when a kept line
+  names it or a node under it.
+- Evaluation does not change the parsed tree. A program can evaluate
+  the same node again with other values.
+- Parse reports only syntax errors. Evaluation reports the other errors,
+  such as text next to `==`, a name the program does not know or a
+  loop, and only in the lines it tests.
+- An error in either step gives `file:line: message`.
+
+### The lookup
+
+For each `${name}`, arbo asks the program for the value. It gives the
+program the name and a context. The context tells:
+
+- Which names are looked up now, in the order of the requests, and
+  where each `${name}` is written: the block and `file:line`.
+- How the value is used: as a number or as text. arbo needs a number
+  when `${name}` is tested as true or false, and when it is one side of
+  `==`, `!=`, `<`, `>`, `<=` or `>=`. In all other places the value is
+  text: in words, in strings in quotes, and on the sides of `eq` and
+  `ne`. So a program can give `1` for a bool in `if ${debug}`, and
+  `yes` in a word.
+
+A program can know the value at once, as a build tool knows `os`. Or
+the value depends on other values of the tree. Then the program asks
+arbo, and it passes the context on:
+
+- It asks for the values of a node. arbo evaluates the node, and asks
+  the program for each `${name}` that it meets.
+- It asks for the value of another name. arbo asks the program for it.
+
+arbo adds a name to the context before it asks the program for it. When
+the context already has the same name, written in the same block, its
+value needs itself. This is a loop. arbo reports it as an error, with
+the names in the context. The block is part of the rule, because a
+program can search a name from the block where `${name}` is written.
+Then `${flags}` in two blocks is two names.
+
+A program that needs the value of a name for itself asks arbo in the
+same way, without a context. Then arbo starts a new context.
+
+### Example: a config tool
+
+A config tool keeps its options in arbo files. arbo does not know the
+names `default` and `force` in the examples below. The tool gives them
+their meaning.
+
+```
+log {
+	default 1
+}
+color {
+	if ${log}
+		default 1
+	endif
+}
+format {
+	if ${color}
+		default ansi
+	else
+		default plain
+	endif
+}
+```
+
+No option has a value from the user, and the tool needs `format`:
+
+1. The tool asks arbo for the value of `format`. arbo starts a context
+   with `format` and asks the tool for `format`.
+2. The tool asks arbo for the values of `format.default`.
+3. arbo tests `if ${color}`. It adds `color` to the context and asks
+   the tool for `color`.
+4. The tool asks arbo for the values of `color.default`.
+5. arbo tests `if ${log}`. It adds `log` to the context and asks the
+   tool for `log`.
+6. The tool asks arbo for the values of `log.default`. No condition is
+   around the line, so the result is `1`, and `log` is `1`.
+7. `if ${log}` is true. `color.default` gives `1`, so `color` is `1`.
+8. `if ${color}` is true. `format.default` gives `ansi`, so `format` is
+   `ansi`.
+
+This file has a loop:
+
+```
+net {
+	if ${tls}
+		default 1
+	endif
+}
+tls {
+	if ${net}
+		default 1
+	endif
+}
+```
+
+The value of `net` needs `tls`, and the value of `tls` needs `net`.
+When the tool needs `net`, arbo tests `if ${tls}`, then `if ${net}`,
+and then `if ${tls}` again. This `${tls}` is already in the context, so
+arbo reports a loop: `loop: tls -> net -> tls`.
+
+### Example: a forced value
+
+An option can force the value of another option. The file writes the
+forced value at the option that gets it:
+
+```
+debug {
+	type bool
+}
+if ${debug}
+	log.force 1
+endif
+```
+
+- Lines with the same path are the same node, so any file can add a
+  value to `log`.
+- For the value of `log`, the tool first asks arbo for the values of
+  `log.force`. arbo tests only the conditions around these lines. If a
+  line is kept, `log` has its value. If not, `log` has the value from
+  the user or its default.
+- The line is outside the block of `debug`. In the block, it would name
+  the node `debug.log.force`.
+- The tool does not search all options for the ones that force `log`.
+  The lines are at the node `log.force` already.
+- The forced value is not the plain value `log 1`. In this tool, the
+  plain value of an option is the value from the user. A forced value
+  wins over it, so it has a name of its own.
+
+## Library
+
+### Build
 
 Add the `libs` directory of ilaro to the include path. Compile every
 `libs/arbo/*.c` file, and the files of bazo as `libs/bazo/README.md`
@@ -68,62 +671,215 @@ cc -std=c99 -Ilibs -o prog prog.c libs/arbo/*.c \
 	$(ls libs/bazo/*/*.c | grep -v '_win\.c$')
 ```
 
-## The tree
+### Items and nodes
 
-`struct arbo` is the tree of one or more files. Its structs are public,
-so a program reads the tree directly.
+`struct arbo` is the tree of one or more files. The items are its data:
+they hold the lines of the files. The nodes are an index of the items:
+a node points to the value lines and to the blocks that name it.
+Nothing is copied or converted. The structs are public, so a program
+reads both directly.
 
 ```
-component.spi_flash {
-	if ${IDF_TARGET} eq "linux"
-		src linux/flash_mmap.c
-	else
-		src esp_flash_api.c
-	endif
+# Build tools.
+cc {
+	flags -O2
 }
+if ${debug}
+	cc.flags -g
+endif
 ```
 
-This file gives the nodes `component`, `component.spi_flash` and
-`component.spi_flash.src`. The node `src` has two value lines.
+The items are the lines, as they are written. A file, a block and a
+branch hold the items that are in them:
+
+```text
+file        tools.arbo
+  comment     Build tools.
+  block       cc
+    value       flags -O2
+  if
+    branch      ${debug}
+      value       cc.flags -g
+```
+
+The nodes are what the lines mean. Lines with the same path are at the
+same node. A node has no data of its own, only pointers to items:
+
+```text
+(root)
+  cc          blocks: the item `cc {`
+    flags     values: the items `flags -O2` and `cc.flags -g`
+```
+
+Here the second item in `values` of `cc.flags` and the first item of
+the branch are the same item, and its `node` is `cc.flags`.
+
+- `arbo_write()` reads only the items.
+- `arbo_find()` reads only the nodes.
+- `arbo_eval()` starts at a node. For each item in `node->values`, it
+  goes up through `item->parent` and tests the branches on the way.
+- Every change is a change of items. arbo updates the nodes in the same
+  call. No function changes a node. To change the lines of a node, take
+  the items from `node->values` and change them, see [Lists](#lists).
+
+An item is a `struct arbo_item`. Its `kind` tells what it is:
+
+| `kind` | The item | Its `items` |
+|---|---|---|
+| `ARBO_FILE` | a file | the lines of the file |
+| `ARBO_VALUE` | a value line, with its text lines | none |
+| `ARBO_BLOCK` | a block, from `name {` to `}` | the lines in the block |
+| `ARBO_IF` | an `if` statement, from `if` to `endif` | its branches |
+| `ARBO_BRANCH` | an `if`, `elif` or `else` line | the lines after it |
+| `ARBO_COMMENT` | a comment line | none |
+| `ARBO_BLANK` | an empty line, or a row of them | none |
 
 | Field | Contents |
 |---|---|
+| `t.files`, `t.nr_files` | The list of the files, in the order they were added |
 | `t.root` | The root node, with an empty name |
-| `t.lines` | All lines, in the order of parsing |
-| `node->name` | The last level of the path, here `src` |
+| `item->parent` | The item that holds this one, or NULL in a file |
+| `item->items`, `item->nr_items` | The list of the items in it, in the order of the lines |
+| `item->file` | The file of the item; `item->file->name` is its name |
+| `item->lineno` | The number of the line, or 0 in an item that a program added |
+| `item->name` | The name of a value or a block, as it is written |
+| `item->node` | The node that a value or a block names |
+| `item->block` | The node of the block around the item, or the root |
+| `item->words`, `item->nr_words` | The words of a value, followed by NULL |
+| `item->is_text` | 1 when the word of a value is written as text lines |
+| `item->expr` | The expression of an `if` or `elif` branch, or NULL in `else` |
+| `item->comment` | The text of a comment line, or the comment at the end of a line |
+| `item->end_comment` | The comment after `}` or `endif` |
+| `node->name` | The last level of the path, here `flags` |
 | `node->parent` | The node above, or NULL in the root |
-| `node->children` | The nodes below, in the order of their first line |
-| `node->values` | The value lines, in the order of parsing |
-| `node->blocks` | The block lines `name {` |
-| `line->file` | The name of the file |
-| `line->lineno` | The number of the line in the file |
-| `line->words` | The words of a value line, followed by NULL |
-| `line->cond` | Not NULL when the line is inside an `if` |
-| `line->block` | The node of the block around the line, or the root |
+| `node->children`, `node->nr_children` | The list of the nodes below, in the order of their first line |
+| `node->values`, `node->nr_values` | The list of the value lines of the node, in the order of the files and lines |
+| `node->blocks`, `node->nr_blocks` | The list of the blocks of the node, in the same order |
 
+- A program reads these fields. It changes them only with the functions
+  of arbo.
 - `arbo_find()` finds a node by its path, as
-  `arbo_find(t.root, "component.spi_flash.src")`. A level in the path
-  has no quotes, so it cannot have a dot. `arbo_child()` takes one
-  level with any characters, as `arbo_child(files, "main.c")`. Both
-  return NULL when there is no such node, and both take NULL as the
-  node to search from.
+  `arbo_find(t.root, "cc.flags")`. The path is written as in a file,
+  so a level with a dot is in quotes: `"file.\"main.c\".flags"`.
+  `arbo_child()` takes one level without quotes, with any characters,
+  as `arbo_child(node, "main.c")`. Both return NULL when there is no
+  such node, and both take NULL as the node to search from.
 - `arbo_path()` writes the path of a node, as it is written in a file:
-  `file."main.c".cflags`.
+  `file."main.c".flags`. `arbo_find()` takes this path.
 - Parsing makes the node of every name, also of a name that only a
   false branch has. So a program can find every node before any
   evaluation.
-- A parsed line is not a value yet. A line with `cond` counts only when
+- A value line is not a value yet. A line in a branch counts only when
   an evaluation keeps it. `words` is NULL when a word of the line has a
   lookup: then only an evaluation gives the words.
-- A node stays at its address while the tree lives. The arrays
-  `children`, `values`, `blocks` and `t.lines` can move when a file is
-  parsed.
-- An empty tree has a root without children and needs no memory. The
-  first parse gives the tree a root of its own, so read `t.root` again
-  after it.
-- No function changes a line or a node after the parse.
+- The nodes always fit the items, also after a change: they are the
+  nodes that a parse of the written files gives. A node appears with
+  the first line that names it, and it goes away with the last one.
+- An item and a node stay at their addresses until they are removed.
+- A tree with files must stay at its address too, because the files
+  point to `t.files`. So do not copy a `struct arbo`: pass a pointer to
+  it.
+- A tree without files has a root without children and holds no
+  memory, also after a failed parse. The first file gives the tree a
+  root of its own, so read `t.root` again after it.
 
-## Evaluation
+### Lists
+
+The files of a tree, the items in an item, and the values, the blocks
+and the children of a node are linked lists. Each is a
+`struct bazo_list` of [bazo list](../bazo/list/README.md). The links
+are in the items and in the nodes, so a list needs no memory of its
+own. Each list has a loop and a count:
+
+| List | Loop | Count |
+|---|---|---|
+| `t.files` | `ARBO_FOR_EACH_FILE(file, &t)` | `t.nr_files` |
+| `parent->items` | `ARBO_FOR_EACH_ITEM(item, parent)` | `parent->nr_items` |
+| `node->values` | `ARBO_FOR_EACH_VALUE(item, node)` | `node->nr_values` |
+| `node->blocks` | `ARBO_FOR_EACH_BLOCK(item, node)` | `node->nr_blocks` |
+| `node->children` | `ARBO_FOR_EACH_CHILD(child, node)` | `node->nr_children` |
+
+This function gives new words to every value line of a node:
+
+```c
+static int set_all(const struct arbo_node *node,
+		   const char *const *words, size_t nr)
+{
+	struct arbo_item *line;
+	int err = 0;
+
+	ARBO_FOR_EACH_VALUE(line, node) {
+		err = arbo_set_words(line, words, nr);
+		if (err)
+			break;
+	}
+	return err;
+}
+```
+
+These functions give one item. Each returns NULL when there is no such
+item:
+
+| Function | Gives |
+|---|---|
+| `arbo_first_file(&t)`, `arbo_last_file(&t)` | The first and the last file of a tree |
+| `arbo_first(parent)`, `arbo_last(parent)` | The first and the last item in a file, a block, a branch or an `if` |
+| `arbo_next(item)`, `arbo_prev(item)` | The item after and the item before an item, in the same parent |
+
+- A new file goes to the end of `t.files`. So after a parse or
+  `arbo_add_file()`, `arbo_last_file(&t)` is the new file.
+- `arbo_next(item)` is the place after an item:
+  `arbo_add_blank(item->parent, arbo_next(item), NULL)` adds an empty
+  line after `item`.
+- The body of a loop must not remove or move the item of its round.
+  The body of `ARBO_FOR_EACH_CHILD()` must not add, remove or move any
+  item, because this can remove or move a node.
+- A loop that removes items reads the next item first. This code
+  removes the comment lines of a block:
+
+  ```c
+  struct arbo_item *item;
+  struct arbo_item *next;
+  int err = 0;
+
+  for (item = arbo_first(block); item && !err; item = next) {
+  	next = arbo_next(item);
+  	if (item->kind == ARBO_COMMENT)
+  		err = arbo_remove(&t, item);
+  }
+  ```
+
+- `arbo_next()` and `arbo_prev()` are not for a file. Use
+  `ARBO_FOR_EACH_FILE()` for the files.
+- Every other step is a macro of bazo list, with the type and the link
+  of the entries. The files and the items in an item are linked by
+  `link`. The values and the blocks of a node are linked by
+  `node_link`. The children of a node are `struct arbo_node`, linked by
+  `link`:
+
+  ```c
+  /* The first block of a node, or NULL. */
+  block = BAZO_LIST_FIRST_ENTRY(&node->blocks, struct arbo_item,
+  				node_link);
+  ```
+
+- A program only reads the lists. A call of `bazo_list_add()` or
+  `bazo_list_del()` on one of them breaks the tree.
+
+### Read
+
+| Function | Reads |
+|---|---|
+| `arbo_parse()` | A file from text in memory |
+| `arbo_parse_file()` | A file from the disk |
+| `arbo_parse_items()` | Lines of text, into a place of a file, see [Change](#change) |
+
+- Each call of `arbo_parse()` and `arbo_parse_file()` adds one file to
+  the tree: a new item at the end of `t.files`, which
+  `arbo_last_file()` gives. The nodes of all files are in one tree.
+- A failed parse leaves the tree as it was.
+
+### Evaluate
 
 | Function | Result |
 |---|---|
@@ -132,8 +888,9 @@ This file gives the nodes `component`, `component.spi_flash` and
 | `arbo_eval_tree()` | A second tree with all kept lines |
 
 - A value is the words of one kept line. A node can have many values,
-  for example one for each `src` line. What they mean together is up
-  to the program. `arbo_eval()` gives them in the order of the lines.
+  for example one for each `sources` line. What they mean together is
+  up to the program. `arbo_eval()` gives them in the order of the
+  lines, each with its item: `vals.v[i].item->lineno` is its line.
 - In `arbo_eval_one()`, two kept lines are an error. It fits a node
   such as the `default` of a config option.
 - arbo tests only what the asked lines need. For a line, it tests the
@@ -142,18 +899,31 @@ This file gives the nodes `component`, `component.spi_flash` and
   branches before the one of the line, and stops at the first true
   one. It does the lookups only in the words of a kept line.
 - In one call, an `if` is tested once, also when many lines are in it.
-- An evaluation does not change the tree. A program can evaluate the
-  same node again with other values.
 - The node argument can be NULL. Then the result has no values. So
   `arbo_eval(arbo_find(...), ...)` needs no check between the calls.
 - `arbo_eval()` and `arbo_eval_one()` add their result at the end of
   `out` and `words`.
-- The second tree of `arbo_eval_tree()` has the same structs as the
-  first one. Every value line in it has its `words` and no `cond`. A
-  node is in it when a kept line names it or a node under it. The
-  second tree does not need the first one: it has its own copies.
+- `arbo_eval_tree()` adds one file to the second tree for each file of
+  the first one, with the kept value lines and blocks. The new files
+  have no conditions, no lookups, no comments and no empty lines, and
+  every value line has its `words`. The second tree does not need the
+  first one: it has its own copies. `arbo_write()` gives its text. For
+  the file at the top of this README and `linux` for `os`, the text is:
 
-## The lookup function
+  ```
+  program.edit {
+  	version 1.10
+  	summary "A small text editor"
+  	sources main.c buffer.c
+  	sources console_posix.c
+  	flags -D_GNU_SOURCE
+  	help
+  		| Edits text files.
+  		| Press F1 for the list of keys.
+  }
+  ```
+
+### The lookup function
 
 For each `${name}`, arbo calls the lookup function of the context. The
 function adds the words of the value at the end of `value`.
@@ -165,7 +935,7 @@ static int option(const struct arbo_ctx *ctx, const char *name,
 {
 	const struct arbo *t = data;
 	const struct arbo_node *opt = arbo_child(t->root, name);
-	const struct arbo_line *line;
+	const struct arbo_item *line;
 	int err;
 
 	if (!opt)
@@ -184,17 +954,16 @@ The context that the function gets tells:
 | `ctx->name` | The name that is looked up |
 | `ctx->use` | `ARBO_NUMBER` or `ARBO_TEXT` |
 | `ctx->block` | The node of the block where `${name}` is written |
-| `ctx->file` | The file where `${name}` is written |
+| `ctx->file` | The name of the file where `${name}` is written |
 | `ctx->lineno` | The line where `${name}` is written |
 | `ctx->up` | The context of the lookup that waits for this value |
 | `ctx->depth` | Number of lookups in the context |
 
 - The function passes its context to every arbo function that it
   calls. Then arbo knows which lookups wait for this one.
-- `ctx->use` is `ARBO_NUMBER` when `${name}` stands alone and is tested
-  as true or false, or is one side of `==`, `!=`, `<`, `>`, `<=` or
-  `>=`. So a config tool can give `1` for a bool there, and `y` in a
-  word. In a string in quotes, the use is always `ARBO_TEXT`.
+- `ctx->use` tells how arbo uses the value, see
+  [The lookup](#the-lookup). In a string in quotes, the use is always
+  `ARBO_TEXT`.
 - `ctx->block` is the root for a `${name}` outside every block. With
   it, a program can search a name from the block where it is written:
   `arbo_find(ctx->block, name)`.
@@ -209,19 +978,17 @@ The context that the function gets tells:
 - arbo keeps no values. It calls the function each time it meets
   `${name}`.
 
-## Loops
+### Loops
 
 A lookup is a loop when its value needs itself. arbo finds it in the
 context: one of the lookups that wait has the same name and the same
 block, and was asked with the same `lookup` and the same `data`. Then
 the result is `ARBO_EDATA`, with the names in the message:
 
-```
-options.arbo:2: loop: B -> A -> B
+```text
+options.arbo:2: loop: tls -> net -> tls
 ```
 
-- The block is part of the rule, because a program can give the same
-  name another value in each block.
 - `data` is part of the rule, because a lookup function can evaluate a
   node again with other values. It passes on a copy of its context with
   another `data`:
@@ -239,7 +1006,282 @@ options.arbo:2: loop: B -> A -> B
   More is an error. So a loop that the rule above does not find ends
   too.
 
-## Errors
+### Change
+
+A program can do with functions what a person does in an editor. This
+code makes a file from nothing:
+
+```c
+static const char *const src[] = { "main.c", "buffer.c" };
+static const char *const win[] = { "console_win.c" };
+static const char *const posix[] = { "console_posix.c" };
+struct arbo t = ARBO_INIT(t);
+struct arbo_item *file;
+struct arbo_item *block;
+struct arbo_item *branch;
+int err;
+
+if ((err = arbo_add_file(&t, "project.arbo", &file)) ||
+    (err = arbo_add_comment(file, NULL, "The text editor.", NULL)) ||
+    (err = arbo_add_block(file, NULL, "program.edit", &block)) ||
+    (err = arbo_add_value(block, NULL, "sources", src, 2, NULL)) ||
+    (err = arbo_add_if(block, NULL, "${os} eq \"windows\"", &branch)) ||
+    (err = arbo_add_value(branch, NULL, "sources", win, 1, NULL)) ||
+    (err = arbo_add_else(branch, &branch)) ||
+    (err = arbo_add_value(branch, NULL, "sources", posix, 1, NULL)) ||
+    (err = arbo_add_text(block, NULL, "help",
+			 "Edits text files.\nPress F1 for the list of keys.",
+			 NULL)) ||
+    (err = arbo_write_file(file, "project.arbo")))
+	bazo_die("project.arbo: %s", arbo_strerror(err));
+```
+
+It writes this file:
+
+```
+# The text editor.
+program.edit {
+	sources main.c buffer.c
+	if ${os} eq "windows"
+		sources console_win.c
+	else
+		sources console_posix.c
+	endif
+	help
+		| Edits text files.
+		| Press F1 for the list of keys.
+}
+```
+
+| Function | What it does |
+|---|---|
+| `arbo_add_file()` | Adds a file without lines to a tree |
+| `arbo_add_value()` | Adds a value line `name word ...` |
+| `arbo_add_text()` | Adds a value line with text lines |
+| `arbo_add_block()` | Adds a block `name {` ... `}` without lines |
+| `arbo_add_if()` | Adds an `if` statement, and gives its `if` branch |
+| `arbo_add_elif()` | Adds an `elif` branch to an `if` statement |
+| `arbo_add_else()` | Adds the `else` branch to an `if` statement |
+| `arbo_add_comment()` | Adds a comment line |
+| `arbo_add_blank()` | Adds an empty line |
+| `arbo_parse_items()` | Adds the lines of arbo text |
+| `arbo_set_words()` | Changes the words of a value line |
+| `arbo_set_expr()` | Changes the expression of an `if` or `elif` branch |
+| `arbo_set_comment()` | Changes a comment line, or the comment at the end of a line |
+| `arbo_set_end_comment()` | Changes the comment after `}` or `endif` |
+| `arbo_move()` | Moves an item to another place |
+| `arbo_remove()` | Removes an item, with the items in it |
+
+The place of a new item is `parent` and `before`:
+
+- `parent` is the file, the block or the branch that gets the item.
+- `before` is an item of `parent`: the new item goes before it. With
+  NULL, the new item goes to the end of `parent`.
+
+The arguments are written as in a file:
+
+- A name is `"sources"`, `"program.edit"` or
+  `"file.\"main.c\".flags"`. In a block, the name of the block comes
+  before it, as in a file.
+- An expression is the text after `if`: `"${os} eq \"linux\""`.
+  `arbo_quote()` writes any text as a string in quotes for it.
+- A word is plain text, with any characters. arbo writes the quotes and
+  the escapes that the word needs. So `"${x}"` is the text `${x}`, not
+  a lookup.
+- `arbo_parse_items()` takes whole lines of arbo text. It adds
+  everything that a file can have, also a word with a lookup:
+
+  ```c
+  static const char line[] = "flags -I${dir}/include\n";
+
+  err = arbo_parse_items(block, NULL, line, strlen(line), &msg);
+  ```
+
+Conditions:
+
+- `arbo_add_if()` gives the `if` branch. A branch takes lines as a
+  block does. `arbo_add_elif()` and `arbo_add_else()` take the `if`
+  statement or one of its branches, and give the new branch.
+- `arbo_move()` moves an item with the items in it. Its lines keep
+  their names and their nodes. So an item can move into a branch, out
+  of a branch, to another place in its block and to another file. It
+  cannot move into the block of another node or out of its block. This
+  code puts a line that is in the tree under a new condition:
+
+  ```c
+  err = arbo_add_if(line->parent, line, "${os} eq \"linux\"", &branch);
+  if (!err)
+  	err = arbo_move(line, branch, NULL);
+  ```
+
+- A program does not need to group the lines of one condition. It can
+  give each line its own `if`, and call
+  [`arbo_simplify()`](#simplify) at the end.
+
+Rules:
+
+- On an error, the tree does not change.
+- `ARBO_EINVAL` tells that an argument is not valid: a name or an
+  expression with a syntax error, a `parent` that cannot hold items, or
+  a `before` that is not in `parent`. There is no message.
+- `arbo_remove()` frees the item and the items in it. A node that no
+  line names anymore is freed too. The first branch of an `if`
+  statement cannot be removed: remove the statement.
+- A line that a program added has the `lineno` 0. Its place in a
+  message is the file name alone: `project.arbo: unknown name 'x'`.
+- No function changes the name of an item. Remove the item and add a
+  new one.
+- To copy lines, or to move them into a block or out of a block, use
+  the text: `arbo_write()` gives the text of an item, and
+  `arbo_parse_items()` adds it at the new place. There the names start
+  from the new block.
+
+### Write
+
+`arbo_write()` adds the text of a file, or of one item, to a buffer.
+`arbo_write_file()` writes a file of the tree to the disk. This code
+reads a file and writes it in the form of arbo:
+
+```c
+err = arbo_parse_file(&t, path, &msg);
+if (!err)
+	err = arbo_write_file(arbo_first_file(&t), path);
+```
+
+Before:
+
+```
+   # settings
+program.edit{
+      sources   "main.c"   buffer.c   #the core
+
+
+   flags -DNAME="a b" \#1 ""
+   if(${os}eq"linux")&&!${cross}
+ libs   m # math
+   endif
+
+}
+```
+
+After:
+
+```
+# settings
+program.edit {
+	sources "main.c" buffer.c #the core
+
+	flags "-DNAME=a b" "#1" ""
+	if (${os} eq "linux") && !${cross}
+		libs m # math
+	endif
+}
+```
+
+The written text has one form:
+
+- One tab for each block and each branch around a line. Text lines are
+  one tab deeper than their value line.
+- One space between the words, and before a comment at the end of a
+  line.
+- A word has quotes when it needs them, or when it had quotes in the
+  file. The quotes are around the whole word, and `\` is only in
+  quotes.
+- A value with one word that has a newline is written as text lines.
+  Text lines stay text lines.
+- In an expression, one space is on each side of a comparison, `&&`
+  and `||`, and no space is after `!`, after `(` and before `)`. The
+  operands are written as they are in the file.
+- At most one empty line in a row, and no empty line at the start or at
+  the end of a file, a block or a branch.
+- LF line ends, also after the last line. No byte order mark.
+
+What a file tells is kept: the names, the words, the lookups, the text
+lines, the conditions, the comments, and the order of the lines. These
+are not kept, because they tell nothing: the spaces and tabs between
+the parts of a line and at its end, a second empty line in a row, CR LF
+line ends, and escapes that a word does not need.
+
+- A comment keeps its text, and whether a space is after its `#`: `#x`
+  stays `#x`.
+- The written form is stable: `arbo_parse()` of the written text gives
+  the same nodes and values, and `arbo_write()` of that tree gives the
+  same text.
+- `arbo_write()` of one item gives its lines without the tabs of the
+  blocks around it. A branch cannot be written alone.
+
+### Simplify
+
+`arbo_simplify()` joins the conditions and the blocks that say the same
+thing. It is for a program that adds each line with its own condition.
+The program calls it for a file, or for one item, before it writes the
+file.
+
+Before:
+
+```
+if ${os} eq "linux"
+	sources a.c
+endif
+if ${os} eq "linux"
+	if ${os} eq "linux"
+		sources b.c
+	endif
+	flags -g
+endif
+program.edit {
+	version 1.10
+}
+program.edit {
+	summary "A small text editor"
+}
+```
+
+After:
+
+```
+if ${os} eq "linux"
+	sources a.c
+	sources b.c
+	flags -g
+endif
+program.edit {
+	version 1.10
+	summary "A small text editor"
+}
+```
+
+It makes three changes, and it repeats them until none is left:
+
+1. Two `if` statements in a row with the same expressions become one.
+   Statements with `elif` and `else` are joined too, when all their
+   branches have the same expressions.
+2. An `if` statement without `elif` and `else` goes away when it is in
+   a branch with the same expression. Its lines stay.
+3. Two blocks in a row with the same name become one.
+
+- An evaluation gives the same values in the same order, before and
+  after, for every value of every name.
+- When statements with `elif` or `else` are joined, lines of different
+  branches change places in the file. `node->values` and
+  `node->children` follow the new order of the lines.
+- Two expressions are the same when their written text is the same:
+  `${a}==1` and `${a} == 1` are, `${a} == 1` and `1 == ${a}` are not.
+- Two items are in a row when no line is between them, also no comment
+  and no empty line.
+- An item that has a comment at the end of one of its lines stays, so
+  no comment is lost: `if ${a} # why` is not joined to the statement
+  before it.
+- A block between the two `if` statements stops change 2, because a
+  program can give a name another value in each block.
+- arbo assumes that an expression has the same value at every line of
+  one block. This holds when the value of a name depends only on the
+  name and on the block where `${name}` is written.
+- An `if` statement or a block that goes away is freed. The other
+  items and all nodes stay at their addresses.
+- The call needs no memory. So it cannot fail, and it returns nothing.
+
+### Errors
 
 - A function returns 0 or a negative `ARBO_E*` code. `arbo_strerror()`
   gives the text of a code.
@@ -249,9 +1291,9 @@ options.arbo:2: loop: B -> A -> B
   argument of a parse, and `msg` of the context in an evaluation. It
   can be NULL: then there is only the code.
 
-  ```
+  ```text
   project.arbo:14: '(' without ')'
-  project.arbo:20: ${IDF_TARGET} is 'esp32', which is not a number
+  project.arbo:20: ${os} is 'linux', which is not a number
   ```
 
 - `ARBO_EDATA` is the only code that bazo does not have. Every other
@@ -264,51 +1306,209 @@ options.arbo:2: loop: B -> A -> B
   errors, and only in the lines that it tests: text where a number is
   needed, a number that does not fit in 64 bits, a name without a
   value, a loop, and a second value in `arbo_eval_one()`.
-- On an error, nothing changes: a failed parse leaves the nodes and the
-  lines of the tree as they were, and a failed evaluation leaves its
-  output as it was.
+- On an error, nothing changes: a failed parse and a failed change
+  leave the tree as it was, and a failed evaluation or `arbo_write()`
+  leaves its output as it was.
 - The lookup function returns `ARBO_ENOENT` for a name that it does not
   know. arbo makes the error `unknown name 'X'` from it. For an error
   of its own, the function calls `arbo_error()` and returns its result.
   Every other code goes to the caller of the evaluation as it is.
-- `arbo_parse_file()` returns the code of the file error when the file
-  cannot be read, for example `ARBO_ENOENT`. It writes no message then.
-- Every function that returns a code can return `ARBO_ENOMEM`.
+- `arbo_parse_file()` and `arbo_write_file()` return the code of the
+  file error when the file cannot be read or written, for example
+  `ARBO_ENOENT`. They write no message then.
+- Every function that returns a code can return `ARBO_ENOMEM`, but not
+  `arbo_move()` and `arbo_remove()`: they need no memory.
 - GCC and Clang warn when a caller ignores the result
   (`BAZO_MUST_CHECK`).
 
-## Limits
+### Limits
 
 - At most `ARBO_MAX_DEPTH` (64) `if` statements can be inside each
   other. The same limit holds for `(` and `!` in one expression.
 - Blocks and the levels of a name have no limit.
+- A file, a block or a branch holds at most 2,000,000,000 items.
 - A lookup function runs on the C stack of the evaluation that calls
   it. `ARBO_MAX_LOOKUPS` limits this depth.
-- Not in this version: a function that changes a tree after the parse,
-  a cache of lookup values, a check for loops in all branches, and the
-  parts that arbo.md has not decided yet (reading another file and
-  line continuation).
+- `arbo_write_file()` writes into the file itself. When the write
+  fails, the file can have only a part of the text.
+- Not in this version: a function that changes the name of an item or
+  moves an item into another block, a message for `ARBO_EINVAL`, a
+  cache of lookup values, a check for loops in all branches, and the
+  parts under [Not decided yet](#not-decided-yet).
 
-## Threads
+### Speed
 
-An evaluation does not change the tree. So threads can evaluate the
-same tree at the same time, each with its own context and output. A
-parse changes the tree.
+The lists of a tree are linked lists, and a node finds a child by its
+name in a hash table. The time of a call grows only with what the call
+works on:
 
-## Files
+| Call | Its time grows with |
+|---|---|
+| `arbo_parse()`, `arbo_write()`, `arbo_simplify()` | the size of the text |
+| `arbo_find()` | the length of the path |
+| `arbo_eval()` | the lines of the node, and the branches around each line |
+| `arbo_set_words()`, `arbo_set_comment()`, `arbo_set_expr()` | the length of the new text |
+| `arbo_add_*()` | the length of the new line |
+| `arbo_move()`, `arbo_remove()` | the number of items in the item |
+
+A line is added, moved or removed in the same time at the start, in
+the middle and at the end of a list. In a file with 1,000,000 lines,
+one such call takes about one microsecond or less.
+
+One case is slower. `node->values` is in the order of the lines, so a
+new value line needs its place among the lines of its node:
+
+- A line that is after all lines of its node, or before all of them,
+  has its place at once. This is the case for a program that writes a
+  file from the start to the end.
+- For another line, arbo searches for the nearest line of the same
+  node. It goes back from the new line, forth from the new line, and
+  back from the last line of the node, one step each in turn. The
+  search ends when one of the three finds the place. Lines of one node
+  are most often near each other, so the search is short.
+- The search is long only when the node has many lines and all of them
+  are far from the new line. For example, a file has 1,000,000 lines,
+  and a node has the first 333,000 and the last 333,000 of them. A new
+  line of this node in the middle of the file needs 166,000 rounds,
+  which take some milliseconds.
+
+The same holds for a new block among the blocks of its node, and for a
+new node among the children of its parent.
+
+Each item has a number that grows along its list. With these numbers,
+arbo knows which of two items is first without a walk over the list. A
+new item gets a number between the numbers of its neighbors. When no
+number is free there, some items around the place get new numbers.
+This costs little: when a program adds 1,000,000 lines at one place in
+the middle of a list, 16 items get a new number for each added line.
+
+### Threads
+
+An evaluation and `arbo_write()` do not change the tree. So threads can
+evaluate and write the same tree at the same time, each with its own
+context and output. A parse, the functions of [Change](#change) and
+`arbo_simplify()` change the tree.
+
+### Files
 
 | File | Contents |
 |---|---|
-| `arbo.md` | The format of arbo files |
-| `tree.c` | Nodes, lines, `arbo_find()`, `arbo_path()` |
-| `parse.c` | `arbo_parse()` |
+| `tree.c` | Items, nodes, `arbo_find()`, `arbo_path()` |
+| `parse.c` | `arbo_parse()`, `arbo_parse_items()` |
 | `eval.c` | The evaluation and the lookups |
-| `file.c` | `arbo_parse_file()`, the only code that needs io |
+| `edit.c` | The functions that add, change, move and remove items |
+| `write.c` | `arbo_write()`, `arbo_quote()` |
+| `simplify.c` | `arbo_simplify()` |
+| `file.c` | `arbo_parse_file()` and `arbo_write_file()`, the only code that needs io |
 | `error.c` | `arbo_strerror()` |
-| `internal.h` | The structs that only arbo uses; not part of the API |
+| `internal.h` | The structs and functions that only arbo uses; not part of the API |
 
 The unit tests are in `t/arbo.c`. The rules for the code are in
 [docs/coding.md](../../docs/coding.md).
+
+## Grammar
+
+The grammar uses the notation of the XML 1.0 specification, section 6.
+`?` is optional, `*` is zero or more, `+` is one or more, `|` is a
+choice, and `A - B` is A but not B. `[...]` is one byte from the set,
+and `[^...]` one byte that is not in the set. `#x9` is the tab byte,
+`#x20` the space and `#x0` the NUL byte.
+
+### Grammar of a line
+
+One line, without its line end:
+
+```text
+line       ::= S* (statement (S+ comment | S*) | comment | text)?
+statement  ::= value | block | end | if | elif | else | endif
+
+value      ::= first (S+ word)*
+block      ::= first S* '{'
+end        ::= '}'
+if         ::= 'if' expr
+elif       ::= 'elif' expr
+else       ::= 'else'
+endif      ::= 'endif'
+first      ::= name - (keyword | reserved)
+keyword    ::= 'if' | 'elif' | 'else' | 'endif'
+reserved   ::= 'elseif' | 'elsif'
+text       ::= '|' [^#x0]*
+comment    ::= '#' [^#x0]*
+
+name       ::= level ('.' level)*
+level      ::= plain | '"' (qchar | escape)+ '"'
+plain      ::= ([A-Za-z0-9] | '_' | '-')+
+
+word       ::= ((wchar - '#') | part) (wchar | part)*
+part       ::= escape | lookup | string
+wchar      ::= [^#x20#x9"'\${}#x0]
+string     ::= '"' (qchar | escape | lookup)* '"'
+qchar      ::= [^"\$#x0]
+escape     ::= '\' ([^A-Za-z0-9#x0] | 'n' | 'r' | 't')
+lookup     ::= '${' plain ('.' plain)* '}'
+
+S          ::= #x20 | #x9
+```
+
+- The first word of a line is the longest match of `name`. It is a
+  keyword only when the whole match is `if`, `elif`, `else` or `endif`,
+  and reserved only when the whole match is `elseif` or `elsif`. No
+  statement starts with a reserved word, so such a line is an error.
+- In `text`, one space right after `|` is not part of the text.
+
+### Grammar of an expression
+
+```text
+expr       ::= S* or
+or         ::= and (S* '||' S* and)*
+and        ::= term (S* '&&' S* term)*
+term       ::= not | compare
+not        ::= '!' S* (not | primary)
+compare    ::= primary (S* cmpop S* primary)?
+cmpop      ::= '==' | '!=' | '<' | '>' | '<=' | '>=' | 'eq' | 'ne'
+primary    ::= lookup | string | number | '(' expr S* ')'
+number     ::= '-'? ('0' [xX] [0-9A-Fa-f]+ | [0-9]+)
+```
+
+The longest match wins: `<=` is one operator, and `0x10` is one number.
+
+### Grammar of a file
+
+A file is a list of items, and an item is made of lines. Here
+`value-line` is a line with a `value`, `text-line` a line with a `text`,
+and so on. `empty-line` is a line without a statement, a comment and a
+text.
+
+```text
+file       ::= item*
+item       ::= value-line text-line*
+             | block-line item* end-line
+             | if-line item* (elif-line item*)* (else-line item*)? endif-line
+             | comment-line
+             | empty-line
+```
+
+Text lines follow only a value line without words.
+
+## Other formats
+
+- JSON has no comments, and every name and every text needs quotes.
+- In YAML, indentation is part of the data: a wrong indent gives
+  another tree, not an error. A value also gets a type from how it
+  looks: PyYAML 6.0.3 reads `no` and `off` as false, `010` as 8, and
+  the version `1.10` as the number 1.1.
+- TOML needs quotes around text, so `os = linux` is an error. A table
+  cannot be declared twice in a file.
+- None of them has conditions or lookups. Tools add their own language
+  in strings and in names. For example, a GitHub Actions workflow in
+  YAML has lines such as `if: github.event_name == 'push'`, and a Cargo
+  manifest in TOML has tables such as
+  `[target.'cfg(unix)'.dependencies]`.
+
+## Not decided yet
+
+- Reading another file from a file.
+- Continuing a long line on the next line.
 
 ## API
 
@@ -316,15 +1516,47 @@ See `arbo.h`:
 
 - `enum arbo_error`
 - `arbo_strerror()`
-- `struct arbo`, `struct arbo_node`, `struct arbo_line`
-- `ARBO_INIT`
+- `struct arbo`, `struct arbo_node`, `struct arbo_item`
+- `enum arbo_kind`
+- `ARBO_INIT()`
 - `arbo_init()`
 - `arbo_release()`
+- `ARBO_FOR_EACH_FILE()`
+- `ARBO_FOR_EACH_ITEM()`
+- `ARBO_FOR_EACH_VALUE()`
+- `ARBO_FOR_EACH_BLOCK()`
+- `ARBO_FOR_EACH_CHILD()`
+- `arbo_first_file()`
+- `arbo_last_file()`
+- `arbo_first()`
+- `arbo_last()`
+- `arbo_next()`
+- `arbo_prev()`
 - `arbo_parse()`
 - `arbo_parse_file()`
+- `arbo_parse_items()`
 - `arbo_child()`
 - `arbo_find()`
 - `arbo_path()`
+- `arbo_add_file()`
+- `arbo_add_value()`
+- `arbo_add_text()`
+- `arbo_add_block()`
+- `arbo_add_if()`
+- `arbo_add_elif()`
+- `arbo_add_else()`
+- `arbo_add_comment()`
+- `arbo_add_blank()`
+- `arbo_set_words()`
+- `arbo_set_expr()`
+- `arbo_set_comment()`
+- `arbo_set_end_comment()`
+- `arbo_move()`
+- `arbo_remove()`
+- `arbo_simplify()`
+- `arbo_write()`
+- `arbo_write_file()`
+- `arbo_quote()`
 - `struct arbo_ctx`, `enum arbo_use`, `arbo_lookup_fn`
 - `ARBO_CTX_INIT()`
 - `arbo_ctx_init()`
@@ -347,6 +1579,7 @@ These modules of bazo:
 - compiler
 - error
 - io
+- list
 - sbuf
 - smap
 - svec
