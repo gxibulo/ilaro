@@ -3,6 +3,7 @@
 
 #include "bazo/error/error.h"
 #include "bazo/io/io.h"
+#include "bazo/path/path.h"
 #include "bazo/sbuf/sbuf.h"
 
 int bazo_read_file(const char *path, struct bazo_sbuf *sb)
@@ -46,5 +47,34 @@ int bazo_write_file(const char *path, const void *buf, size_t len)
 	/* The last bytes are written here, so this can fail too. */
 	if (fclose(fp) && !err)
 		err = bazo_error_from_errno(errno);
+	return err;
+}
+
+int bazo_mkdirs(const char *path)
+{
+	size_t len = bazo_path_dir_len(path);
+	struct bazo_sbuf dir = BAZO_SBUF_INIT;
+	struct bazo_stat st;
+	int err;
+
+	if (!path[0])
+		return 0;
+	err = bazo_mkdir(path);
+	/* A parent is missing. A root has none, and its len is all of path. */
+	if (err == BAZO_ENOENT && path[len]) {
+		err = bazo_sbuf_add(&dir, path, len);
+		if (!err)
+			err = bazo_mkdirs(dir.buf);
+		bazo_sbuf_release(&dir);
+		if (err)
+			return err == BAZO_EEXIST ? BAZO_ENOTDIR : err;
+		err = bazo_mkdir(path);
+	}
+	/*
+	 * The directory can exist already. The code is not always BAZO_EEXIST
+	 * then, because a system can give BAZO_EACCES or BAZO_EROFS first.
+	 */
+	if (err && !bazo_stat(path, &st) && st.type == BAZO_STAT_DIR)
+		return 0;
 	return err;
 }

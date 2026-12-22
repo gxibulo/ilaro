@@ -144,4 +144,40 @@ struct bazo_stat {
  */
 int bazo_stat(const char *path, struct bazo_stat *st) BAZO_MUST_CHECK;
 
+/**
+ * bazo_mkdir() - Make a directory.
+ * @path: Path in UTF-8. Its parent must exist.
+ *
+ * Return: 0, or a BAZO_E* code. BAZO_EEXIST when @path exists, also when it
+ * is a directory.
+ */
+int bazo_mkdir(const char *path) BAZO_MUST_CHECK;
+
+/**
+ * bazo_mkdirs() - Make a directory and its missing parents.
+ * @path: Path in UTF-8. An empty path is the current directory.
+ *
+ * It is not an error when the directory exists. So a caller can make the
+ * directory of a file without a check: give it the directory part of the
+ * path, also when that is empty.
+ *
+ * On an error, some of the parents can be made already.
+ *
+ * Return: 0, or a BAZO_E* code. BAZO_EEXIST when @path exists and is not a
+ * directory, and BAZO_ENOTDIR when a parent is not a directory.
+ */
+int bazo_mkdirs(const char *path) BAZO_MUST_CHECK;
+
+/**
+ * bazo_remove() - Remove a file or an empty directory.
+ * @path: Path in UTF-8.
+ *
+ * For a symbolic link, it removes the link and not the target. It removes
+ * a read-only file too, on every system.
+ *
+ * Return: 0, or a BAZO_E* code. BAZO_ENOTEMPTY for a directory that is not
+ * empty.
+ */
+int bazo_remove(const char *path) BAZO_MUST_CHECK;
+
 #endif

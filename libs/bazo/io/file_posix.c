@@ -49,3 +49,13 @@ int bazo_stat(const char *path, struct bazo_stat *st)
 #endif
 	return 0;
 }
+
+int bazo_mkdir(const char *path)
+{
+	return mkdir(path, 0777) ? bazo_error_from_errno(errno) : 0;
+}
+
+int bazo_remove(const char *path)
+{
+	return remove(path) ? bazo_error_from_errno(errno) : 0;
+}

@@ -101,10 +101,76 @@ static void stat_file(void)
 	remove("test-io.tmp");
 }
 
+static int is_dir(const char *path)
+{
+	struct bazo_stat st;
+
+	return !bazo_stat(path, &st) && st.type == BAZO_STAT_DIR;
+}
+
+static void make_dir(void)
+{
+	check(!bazo_mkdir("test-io.dir"));
+	check(is_dir("test-io.dir"));
+	check(bazo_mkdir("test-io.dir") == BAZO_EEXIST);
+	/* The parent does not exist. */
+	check(bazo_mkdir("test-io.dir/a/b") == BAZO_ENOENT);
+	check(!bazo_remove("test-io.dir"));
+}
+
+static void make_dirs(void)
+{
+	struct bazo_stat st;
+
+	check(!bazo_mkdirs("test-io.dir/a//b/./c/"));
+	check(is_dir("test-io.dir/a/b/c"));
+	/* The directory exists already. */
+	check(!bazo_mkdirs("test-io.dir/a/b/c"));
+	check(!bazo_mkdirs("test-io.dir/a"));
+	check(!bazo_mkdirs("."));
+	check(!bazo_mkdirs("/"));
+	check(!bazo_mkdirs(""));
+	/* A file is in the way. */
+	check(!bazo_write_file("test-io.dir/f", "x", 1));
+	check(bazo_mkdirs("test-io.dir/f") == BAZO_EEXIST);
+	check(bazo_mkdirs("test-io.dir/f/a") == BAZO_ENOTDIR);
+	check(bazo_mkdirs("test-io.dir/f/a/b") == BAZO_ENOTDIR);
+	/* Memory runs out before the first directory is made. */
+	test_fail_alloc(1);
+	check(bazo_mkdirs("test-io.dir/m/n") == BAZO_ENOMEM);
+	check(bazo_stat("test-io.dir/m", &st) == BAZO_ENOENT);
+
+	check(!bazo_remove("test-io.dir/f"));
+	check(!bazo_remove("test-io.dir/a/b/c"));
+	check(!bazo_remove("test-io.dir/a/b"));
+	check(!bazo_remove("test-io.dir/a"));
+	check(!bazo_remove("test-io.dir"));
+}
+
+static void remove_path(void)
+{
+	struct bazo_stat st;
+
+	make("abc");
+	check(!bazo_remove("test-io.tmp"));
+	check(bazo_stat("test-io.tmp", &st) == BAZO_ENOENT);
+	check(bazo_remove("test-io.tmp") == BAZO_ENOENT);
+	/* A directory must be empty. */
+	check(!bazo_mkdir("test-io.dir"));
+	check(!bazo_write_file("test-io.dir/f", "x", 1));
+	check(bazo_remove("test-io.dir") == BAZO_ENOTEMPTY);
+	check(!bazo_remove("test-io.dir/f"));
+	check(!bazo_remove("test-io.dir"));
+	check(bazo_stat("test-io.dir", &st) == BAZO_ENOENT);
+}
+
 void test_io(void)
 {
 	test("io/print", print);
 	test("io/read_file", read_file);
 	test("io/write_file", write_file);
 	test("io/stat_file", stat_file);
+	test("io/mkdir", make_dir);
+	test("io/mkdirs", make_dirs);
+	test("io/remove", remove_path);
 }

@@ -67,6 +67,26 @@ program exits.
   of a file. It follows symbolic links. The time is in seconds and
   nanoseconds, as in `struct timespec`, with 64-bit seconds on every
   system. So every file time fits, also before 1677 and after 2262.
+- `bazo_mkdir()` makes a directory. Its parent must exist.
+- `bazo_mkdirs()` makes a directory and its missing parents. It is not an
+  error when the directory exists, so more than one program can make the
+  same directory at the same time.
+- `bazo_remove()` removes a file or an empty directory. For a symbolic
+  link, it removes the link and not the target.
+
+The directory of a file that a program is going to write:
+
+```c
+struct bazo_sbuf dir = BAZO_SBUF_INIT;
+int err = bazo_sbuf_add(&dir, path, bazo_path_dir_len(path));
+
+if (!err)
+	err = bazo_mkdirs(dir.buf);
+bazo_sbuf_release(&dir);
+```
+
+For `app.o`, the directory part is empty. `bazo_mkdirs()` takes an empty
+path as the current directory, so this needs no check.
 
 ## Errors
 
@@ -81,8 +101,8 @@ example, `ERROR_SHARING_VIOLATION` becomes `BAZO_EACCES`.
 |---|---|
 | `print.c` | `bazo_printf()` and `bazo_fprintf()` |
 | `print_posix.c`, `print_win.c` | `bazo_vfprintf()` and `bazo_fputs()` |
-| `file.c` | `bazo_read_file()` and `bazo_write_file()` |
-| `file_posix.c`, `file_win.c` | `bazo_fopen()` and `bazo_stat()` |
+| `file.c` | `bazo_read_file()`, `bazo_write_file()` and `bazo_mkdirs()` |
+| `file_posix.c`, `file_win.c` | the other file functions |
 
 The build compiles a `*_win.c` file only on Windows and a `*_posix.c`
 file only on other systems.
@@ -100,8 +120,11 @@ other files of io do not need them.
 
 ## Limits
 
-- On Windows, a path can have at most 260 characters (`MAX_PATH`). A
-  longer path needs the `\\?\` prefix, which io does not add yet.
+- On Windows, a path can have at most 260 characters (`MAX_PATH`), and
+  the path of a new directory at most 248. A longer path needs the
+  `\\?\` prefix, which io does not add yet.
+- On Windows, `bazo_remove()` fails for a file that is open, also when
+  `bazo_fopen()` opened it. POSIX removes such a file.
 - On 32-bit Linux, times outside the years 1901 to 2038 need glibc 2.34
   or later, which added `_TIME_BITS`.
 - The macOS branch of `bazo_stat()` is not tested.
@@ -118,11 +141,15 @@ See `io.h`:
 - `bazo_read_file()`
 - `bazo_write_file()`
 - `bazo_stat()`
+- `bazo_mkdir()`
+- `bazo_mkdirs()`
+- `bazo_remove()`
 
 ## Uses
 
 - compiler
 - error
+- path
 - sbuf
 - alloc, on Windows
 - utf16, on Windows

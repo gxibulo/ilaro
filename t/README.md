@@ -62,9 +62,9 @@ when no test matches the arguments.
 The program prints with `printf()` of the C library, not with io, so a
 bug in io cannot hide a result.
 
-The io tests write the file `test-io.tmp` in the current directory and
-remove it at the end of each test. The arbo tests do the same with
-`test-arbo.tmp`.
+The io tests make the file `test-io.tmp` and the directory `test-io.dir`
+in the current directory, and remove them at the end of each test. The
+arbo tests do the same with the file `test-arbo.tmp`.
 
 ## Write a test
 

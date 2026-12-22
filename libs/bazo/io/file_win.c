@@ -101,3 +101,40 @@ int bazo_stat(const char *path, struct bazo_stat *st)
 	st->mtime.nsec = (long)(t % 10000000) * 100;
 	return 0;
 }
+
+int bazo_mkdir(const char *path)
+{
+	uint16_t *w = wide(path);
+	DWORD err = 0;
+
+	if (!w)
+		return BAZO_ENOMEM;
+	if (!CreateDirectoryW(w, NULL))
+		err = GetLastError();
+	free(w);
+	return err ? bazo_error_from_win32(err) : 0;
+}
+
+int bazo_remove(const char *path)
+{
+	uint16_t *w = wide(path);
+	DWORD err = 0;
+	DWORD a;
+
+	if (!w)
+		return BAZO_ENOMEM;
+	a = GetFileAttributesW(w);
+	if (a == INVALID_FILE_ATTRIBUTES) {
+		err = GetLastError();
+	} else {
+		/* Windows does not remove a read-only file, but POSIX does. */
+		if (a & FILE_ATTRIBUTE_READONLY)
+			SetFileAttributesW(w, FILE_ATTRIBUTE_NORMAL);
+		/* A link to a directory has this attribute too. */
+		if (!(a & FILE_ATTRIBUTE_DIRECTORY ? RemoveDirectoryW(w) :
+						     DeleteFileW(w)))
+			err = GetLastError();
+	}
+	free(w);
+	return err ? bazo_error_from_win32(err) : 0;
+}
