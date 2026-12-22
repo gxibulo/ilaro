@@ -124,13 +124,17 @@ The block in `project.arbo` now ends with these lines:
 
 - Generic. The only keywords are `if`, `elif`, `else` and `endif`. Each
   program gives the nodes their meaning.
-- Small. There are nine kinds of lines, and the grammar has 36 rules.
-- Easy to read without docs: words as in a shell, conditions as in the
-  C preprocessor, and expressions as in C, with `eq` and `ne` for text.
+- Small. There are nine kinds of lines, and the grammar has 35 rules.
+- Easy to read without docs: words with spaces between them, conditions
+  as in the C preprocessor, and expressions as in C, with `eq` and `ne`
+  for text.
+- One rule for values. Everything after the name is words. In a word,
+  only `"` and `${` are special.
 - Text only. arbo has no types: `1.10` stays `1.10`, and `no` stays
   `no`.
-- Strict. A mistake gives an error with `file:line`, not other data.
-  For example, a condition without `${}`, `\q` and `$NAME` are errors.
+- Strict. A mistake in a name, a block, a condition or a lookup gives
+  an error with `file:line`. For example, a condition without `${}`, a
+  quote that does not end and an `if` without `endif` are errors.
 - The program gives the values for conditions and lookups. So one file
   serves every configuration, and a program can evaluate it again
   after a value changes.
@@ -178,17 +182,37 @@ line tells what the line is:
 
 ### Comments
 
-`#` starts a comment when it is at the start of a line, or after a space
-or a tab outside quotes. The comment runs to the end of the line.
+A line whose first character is `#` is a comment. Spaces and tabs can
+stand before the `#`. The comment runs to the end of the line.
 
 ```
-# A comment on a line of its own.
-sources main.c    # A comment at the end of a line.
-flags a#b "# c"   # Two words: `a#b` and `# c`.
+# A comment.
+program.edit {
+	# A comment in a block.
+	sources main.c
+}
 ```
 
-- Every line can end with a comment, but not a text line: there `#` is
-  normal text.
+A comment is always a line of its own. After a name, `#` is a normal
+character, so it does not start a comment:
+
+```
+# three words: `30`, `#` and `seconds`
+timeout 30 # seconds
+# one word: `#fff`
+color #fff
+# no block: the four words `{`, `#`, `the` and `editor`
+program.edit { # the editor
+```
+
+After `}`, `else`, `endif` and an expression, nothing can follow on the
+line. So a `#` there is an error:
+
+```
+# error: a comment cannot follow a condition
+if ${debug} # for tests
+```
+
 - A comment has no meaning. The library keeps it, so a program can read
   a file, change it and write it with its comments.
 
@@ -198,22 +222,29 @@ A name is one or more levels with dots between them. Each level is one
 step down in the tree.
 
 ```
-version 1.10                  # the node `version`
-program.edit.sources main.c   # `sources` under `edit` under `program`
-file."main.c".flags -O2       # a level with a dot is in quotes
-"my program".version 2        # a level with a space too
+# the node `version`
+version 1.10
+# `sources` under `edit` under `program`
+program.edit.sources main.c
+# a level with a dot is in quotes
+file."main.c".flags -O2
+# a level with a space too
+"my program".version 2
 ```
 
 - A level without quotes has ASCII letters, digits, `_` and `-`.
 - A level with other characters is in quotes. In the quotes, the rules
   of [Quotes and escapes](#quotes-and-escapes) apply, but there are no
-  lookups: `$` needs `\` before it.
+  lookups: `${` is an error. Write `\${` for these two characters.
 - A level is not empty.
 
 ```
-a..b 1     # error: a level is empty
-a."".b 1   # error: a level is empty
-a.b=1      # error: a space, a tab or `{` follows a name
+# error: a level is empty
+a..b 1
+# error: a level is empty
+a."".b 1
+# error: a space, a tab or `{` follows a name
+a.b=1
 ```
 
 `if`, `elif`, `else` and `endif` are keywords when they are the whole
@@ -221,9 +252,12 @@ first word of a line, without quotes. A node with one of these names
 needs quotes:
 
 ```
-"if" 1   # the node `if`
-if.x 1   # the node `x` under the node `if`
-ifx 1    # the node `ifx`
+# the node `if`
+"if" 1
+# the node `x` under the node `if`
+if.x 1
+# the node `ifx`
+ifx 1
 ```
 
 - `if(${A})` is a condition.
@@ -234,69 +268,112 @@ ifx 1    # the node `ifx`
 ### Values
 
 A value line is a name and the words after it. Spaces and tabs separate
-the words.
+the words. Everything after the name, up to the end of the line, is
+words.
 
 ```
-sources main.c buffer.c   # a value with two words
-sources undo.c            # a second value of the same node
-debug                     # a value without words
+# a value with two words
+sources main.c buffer.c
+# a second value of the same node
+sources undo.c
+# a value without words
+debug
 ```
+
+In a word, only two things are special: `"` starts a string in quotes,
+see [Quotes and escapes](#quotes-and-escapes), and `${` starts a
+lookup, see [Lookups](#lookups). Every other character is text:
+
+```
+# one word: `*.{c,h}`
+files *.{c,h}
+# one word: `C:\Users\me`
+path C:\Users\me
+# one word: `it's`
+note it's
+# two words: `5$` and `#1`
+cost 5$ #1
+```
+
+One line with a name is not a value line: `name {` starts a block, see
+[Blocks](#blocks).
 
 A word is always text. arbo has no types, and a word is never the value
 of a name:
 
 ```
-version 1.10   # the text `1.10`, not the number 1.1
-answer no      # the text `no`, not false
-mode 010       # the text `010`, not the number 8
-flags FLAGS    # the text `FLAGS`
+# the text `1.10`, not the number 1.1
+version 1.10
+# the text `no`, not false
+answer no
+# the text `010`, not the number 8
+mode 010
+# the text `FLAGS`
+flags FLAGS
 ```
 
-Only `${name}` refers to a value, see [Lookups](#lookups).
+Only `${name}` refers to a value.
 
 ### Quotes and escapes
 
-Quotes keep spaces, tabs, `#`, `'`, `{` and `}` in a word. They do not
-change the word: `linux` and `"linux"` are the same word.
+Quotes keep spaces and tabs in a word. They do not change the word:
+`linux` and `"linux"` are the same word.
 
 ```
-os linux                        # the word `linux`
-os "linux"                      # the same word
-summary "A small text editor"   # one word with spaces
-empty ""                        # one empty word
-flags -DNAME="a b"              # one word: `-DNAME=a b`
+# the word `linux`
+os linux
+# the same word
+os "linux"
+# one word with spaces
+summary "A small text editor"
+# one empty word
+empty ""
+# one word: `-DNAME=a b`
+flags -DNAME="a b"
 ```
 
-`\` takes the next character as it is, in quotes and outside them.
-Before `n`, `r` and `t` it gives a newline, a carriage return and a tab.
+In quotes, `\` takes the next character as it is. Before `n`, `r` and
+`t` it gives a newline, a carriage return and a tab.
 
 ```
-run sh -c "echo \"\$HOME\""   # the words `sh`, `-c` and `echo "$HOME"`
-path C:\\Users\\me            # the word `C:\Users\me`
-label a\ b \#1                # the words `a b` and `#1`
-sep "a\tb\n"                  # a tab and a newline in one word
-quote "'" \'                  # two times the word `'`
+# the words `sh`, `-c` and `echo "hello"`
+run sh -c "echo \"hello\""
+# the word `C:\Program Files`
+path "C:\\Program Files"
+# a tab and a newline in one word
+sep "a\tb\n"
+# no lookup: the word `${dir}`
+text "\${dir}"
+```
+
+Outside quotes, `\` is a normal character:
+
+```
+# two words: `a\` and `b`
+label a\ b
+# one word of two characters: `\` and `n`
+sep \n
 ```
 
 These lines are errors:
 
 ```
-path C:\Users              # error: `\U` is not an escape
-flags -DX='a b'            # error: `'` is not a quote
-files *.{c,h}              # error: `{` in a word needs quotes
-summary "A small editor    # error: the quote does not end
+# error: the quote does not end
+summary "A small editor
+# error: `\U` is not an escape
+path "C:\Users"
+# error: `\` is no escape outside quotes, so the quote does not end
+say \"hello
 ```
 
-- `\` before another letter or a digit is an error. These are kept for
-  later.
+- In quotes, `\` before another letter or a digit is an error. These
+  are kept for later.
 - A quote ends on the same line. For text over several lines, use
   [text lines](#text-lines) or `\n`.
 - Quotes can be in the middle of a word, and they are removed.
-- Outside quotes, `{` and `}` are allowed only in `name {`, in `}` and
-  in `${name}`.
-- Outside quotes, `'` is an error, because arbo has only one kind of
-  quotes: `-DX='a b'` would be two words. Write `-DX="a b"`. For the
-  character itself, write `"'"` or `\'`.
+- arbo has only one kind of quotes. `'` is a normal character, so
+  `-DX='a b'` is two words: `-DX='a` and `b'`. Write `-DX="a b"`.
+- A word with `"` needs quotes: `"\""` is the word `"`.
 
 ### Lookups
 
@@ -307,10 +384,14 @@ refer to a value.
 When the program gives `-Wall -g` for `flags` and `src` for `dir`:
 
 ```
-all ${flags}           # the two words of the value: `-Wall` and `-g`
-one "${flags}"         # one word: `-Wall -g`
-inc -I${dir}/include   # one word: `-Isrc/include`
-cost 5\$               # no lookup: the word `5$`
+# the two words of the value: `-Wall` and `-g`
+all ${flags}
+# one word: `-Wall -g`
+one "${flags}"
+# one word: `-Isrc/include`
+inc -I${dir}/include
+# no lookup: the words `5$` and `$dir`
+cost 5$ $dir
 ```
 
 - A word that is only `${name}`, outside quotes, gives all the words of
@@ -319,7 +400,8 @@ cost 5\$               # no lookup: the word `5$`
   one space.
 - The value is used as it is. Quotes, `\` and `${` in it are not read
   again.
-- `$` must be followed by `{`. Write `\$` for a dollar sign.
+- Only `${` starts a lookup. A `$` before another character is a normal
+  character. For the text `${`, write `"\${"`.
 - The name in `${}` has only levels without quotes.
 - Lookups work in the words of value lines and in expressions. Names and
   text lines have no lookups.
@@ -329,8 +411,10 @@ cost 5\$               # no lookup: the word `5$`
   a longer word and in an expression, both are the empty text.
 
 ```
-inc -I$dir        # error: `$` needs `{` after it
-inc -I${my dir}   # error: a space in `${}`
+# error: `${` without `}`
+inc -I${dir
+# error: a space in `${}`
+inc -I${my dir}
 ```
 
 ### Text lines
@@ -349,8 +433,8 @@ help
 
 The node `help` gets one word of four lines. The third line is empty.
 
-- The text after `|` is kept as it is written: no escapes, no comments
-  and no lookups. One space right after `|` is removed.
+- The text after `|` is kept as it is written: no escapes and no
+  lookups. One space right after `|` is removed.
 - A line with only `|` is an empty line of the text.
 - There is no newline after the last line.
 - Text lines follow the value line and each other directly. Any other
@@ -383,8 +467,20 @@ program {
 }
 ```
 
-- Only a comment may follow `{` on its line. `}` is alone on its line,
-  apart from a comment.
+A line starts a block only when `{` is the last thing on it. When more
+text follows, `{` is a word of a value line:
+
+```
+# a block
+cc {
+}
+# no block: a value with the four words `{`, `flags`, `-g` and `}`
+cc { flags -g }
+# a value with the one word `{`
+open "{"
+```
+
+- `}` is alone on its line.
 - A block makes its node, also when the block is empty.
 
 ### Conditions
@@ -410,6 +506,8 @@ With `linux` for `os`, the node `console` has one value, `posix`.
 - A branch can have any lines: value lines, blocks and conditions.
 - A condition does not add a level to the names in it.
 - An `if` and its `endif` are in the same block of the same file.
+- The expression of `if` and `elif` runs to the end of its line.
+  Nothing follows `else` and `endif` on their lines.
 - `else if`, `elseif` and `elsif` are errors. Write `elif`.
 
 ### Expressions
@@ -748,8 +846,7 @@ An item is a `struct arbo_item`. Its `kind` tells what it is:
 | `item->words`, `item->nr_words` | The words of a value, followed by NULL |
 | `item->is_text` | 1 when the word of a value is written as text lines |
 | `item->expr` | The expression of an `if` or `elif` branch, or NULL in `else` |
-| `item->comment` | The text of a comment line, or the comment at the end of a line |
-| `item->end_comment` | The comment after `}` or `endif` |
+| `item->comment` | The text of a comment line |
 | `node->name` | The last level of the path, here `flags` |
 | `node->parent` | The node above, or NULL in the root |
 | `node->children`, `node->nr_children` | The list of the nodes below, in the order of their first line |
@@ -1067,8 +1164,7 @@ program.edit {
 | `arbo_parse_items()` | Adds the lines of arbo text |
 | `arbo_set_words()` | Changes the words of a value line |
 | `arbo_set_expr()` | Changes the expression of an `if` or `elif` branch |
-| `arbo_set_comment()` | Changes a comment line, or the comment at the end of a line |
-| `arbo_set_end_comment()` | Changes the comment after `}` or `endif` |
+| `arbo_set_comment()` | Changes the text of a comment line |
 | `arbo_move()` | Moves an item to another place |
 | `arbo_remove()` | Removes an item, with the items in it |
 
@@ -1153,12 +1249,14 @@ Before:
 ```
    # settings
 program.edit{
-      sources   "main.c"   buffer.c   #the core
+      #the core
+      sources   "main.c"   buffer.c
 
 
-   flags -DNAME="a b" \#1 ""
+   flags -DNAME="a b" "\#1" ""
    if(${os}eq"linux")&&!${cross}
- libs   m # math
+ # math
+ libs   m
    endif
 
 }
@@ -1169,11 +1267,13 @@ After:
 ```
 # settings
 program.edit {
-	sources "main.c" buffer.c #the core
+	#the core
+	sources "main.c" buffer.c
 
 	flags "-DNAME=a b" "#1" ""
 	if (${os} eq "linux") && !${cross}
-		libs m # math
+		# math
+		libs m
 	endif
 }
 ```
@@ -1182,11 +1282,11 @@ The written text has one form:
 
 - One tab for each block and each branch around a line. Text lines are
   one tab deeper than their value line.
-- One space between the words, and before a comment at the end of a
-  line.
+- One space between the words.
 - A word has quotes when it needs them, or when it had quotes in the
-  file. The quotes are around the whole word, and `\` is only in
-  quotes.
+  file. The quotes are around the whole word. A word needs quotes when
+  it is empty, or when it has a space, a tab, a line end, `"` or the
+  text `${`. A value with the one word `{` needs them too.
 - A value with one word that has a newline is written as text lines.
   Text lines stay text lines.
 - In an expression, one space is on each side of a comparison, `&&`
@@ -1269,9 +1369,6 @@ It makes three changes, and it repeats them until none is left:
   `${a}==1` and `${a} == 1` are, `${a} == 1` and `1 == ${a}` are not.
 - Two items are in a row when no line is between them, also no comment
   and no empty line.
-- An item that has a comment at the end of one of its lines stays, so
-  no comment is lost: `if ${a} # why` is not joined to the statement
-  before it.
 - A block between the two `if` statements stops change 2, because a
   program can give a name another value in each block.
 - arbo assumes that an expression has the same value at every line of
@@ -1419,7 +1516,7 @@ and `[^...]` one byte that is not in the set. `#x9` is the tab byte,
 One line, without its line end:
 
 ```text
-line       ::= S* (statement (S+ comment | S*) | comment | text)?
+line       ::= S* (statement S* | comment | text)?
 statement  ::= value | block | end | if | elif | else | endif
 
 value      ::= first (S+ word)*
@@ -1439,11 +1536,10 @@ name       ::= level ('.' level)*
 level      ::= plain | '"' (qchar | escape)+ '"'
 plain      ::= ([A-Za-z0-9] | '_' | '-')+
 
-word       ::= ((wchar - '#') | part) (wchar | part)*
-part       ::= escape | lookup | string
-wchar      ::= [^#x20#x9"'\${}#x0]
+word       ::= (wchar | lookup | string)+
+wchar      ::= [^#x20#x9"#x0]
 string     ::= '"' (qchar | escape | lookup)* '"'
-qchar      ::= [^"\$#x0]
+qchar      ::= [^"\#x0]
 escape     ::= '\' ([^A-Za-z0-9#x0] | 'n' | 'r' | 't')
 lookup     ::= '${' plain ('.' plain)* '}'
 
@@ -1454,6 +1550,11 @@ S          ::= #x20 | #x9
   keyword only when the whole match is `if`, `elif`, `else` or `endif`,
   and reserved only when the whole match is `elseif` or `elsif`. No
   statement starts with a reserved word, so such a line is an error.
+- A line that matches `block` is a block, also when it matches `value`.
+  So `name {` is never a value with the word `{`.
+- In a `word` and in a `string`, `${` always starts a `lookup`. A `$`
+  is a `wchar` or a `qchar` only when no `{` follows it. In a `level`,
+  `${` is an error.
 - In `text`, one space right after `|` is not part of the text.
 
 ### Grammar of an expression
@@ -1550,7 +1651,6 @@ See `arbo.h`:
 - `arbo_set_words()`
 - `arbo_set_expr()`
 - `arbo_set_comment()`
-- `arbo_set_end_comment()`
 - `arbo_move()`
 - `arbo_remove()`
 - `arbo_simplify()`

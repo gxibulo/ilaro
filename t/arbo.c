@@ -121,6 +121,9 @@ static int nlookups;	/* calls of lookup() */
 	" is not an escape; '\\' stands before 'n', 'r' or 't', or before a " \
 	"character that is not a letter or a digit"
 
+/* The end of the message for a comment that is not a line of its own. */
+#define OWN_LINE "; write it on a line of its own"
+
 /* Give the value of a name from the array of struct var in data. */
 static int lookup(const struct arbo_ctx *ctx, const char *name,
 		  struct bazo_svec *value, void *data)
@@ -663,11 +666,11 @@ static void empty(void)
 static void values(void)
 {
 	struct arbo t = ARBO_INIT(t);
+	struct bazo_sbuf msg = BAZO_SBUF_INIT;
 	const struct arbo_item *line;
 	const struct arbo_node *n;
 
-	check(!parse(&t, "src a.c\tb.c  \n  name\nsrc c.c # a comment\n",
-		     NULL));
+	check(!parse(&t, "src a.c\tb.c  \n  name\nsrc c.c\n", NULL));
 	check(same(&t, "src=[a.c][b.c]\nsrc=[c.c]\nname=\n"));
 	n = arbo_find(t.root, "src");
 	check(n && !strcmp(n->name, "src") && n->parent == t.root);
@@ -677,7 +680,7 @@ static void values(void)
 	check(line && line->node == n && line->block == t.root);
 	check(line && line->kind == ARBO_VALUE && !strcmp(line->name, "src"));
 	check(line && line->nr_words == 1 && !line->words[1]);
-	check(line && !strcmp(line->comment, "a comment") && !line->is_text);
+	check(line && !line->comment && !line->is_text);
 	/* The lines of the file, in their order. */
 	check(t.nr_files == 1 && file_at(&t, 0)->nr_items == 3 &&
 	      it_at(file_at(&t, 0), 0)->lineno == 1 &&
@@ -689,19 +692,47 @@ static void values(void)
 	check(line->words && !line->nr_words && !line->words[0]);
 	arbo_release(&t);
 
-	/* Quotes, escapes and comments. */
+	/* Quotes keep spaces, and they can be in the middle of a word. */
 	check(parses("x linux \"linux\" \"\" \"a b\" -DNAME=\"a b\" a\"\"b\n",
 		     "x=[linux][linux][][a b][-DNAME=a b][ab]\n"));
-	check(parses("x \"a#b '{}\" a#b \\# #c\n", "x=[a#b '{}][a#b][#]\n"));
+	/* In quotes, `\` takes the character after it. */
 	check(parses("run sh -c \"echo \\\"\\$HOME\\\"\"\n",
 		     "run=[sh][-c][echo \"$HOME\"]\n"));
-	check(parses("x \\\\ \\' \"'\" \\{ \\} a\\ b \\\"\n",
-		     "x=[\\]['][']" "[{][}][a b][\"]\n"));
+	check(parses("x \"\\\\\" \"\\'\" \"'\" \"\\{\" \"a\\ b\" \"\\\"\"\n",
+		     "x=[\\]['][']" "[{][a b][\"]\n"));
+	/*
+	 * Outside quotes, every other character is text. `#` starts no
+	 * comment, `'` is no quote and `\` is no escape.
+	 */
+	check(parses("x 1 # c\ny #fff  #\nz #\n",
+		     "x=[1][#][c]\ny=[#fff][#]\nz=[#]\n"));
+	check(parses("x \"a#b '{}\" a#b \\# #c\n",
+		     "x=[a#b '{}][a#b][\\#][#c]\n"));
+	check(parses("x it's 'a b' *.{c,h} } a{b {}\n",
+		     "x=[it's]['a][b'][*.{c,h}][}][a{b][{}]\n"));
+	check(parses("x C:\\Users\\me \\ a\\ b \\\\ \\n \\\n",
+		     "x=[C:\\Users\\me][\\][a\\][b][\\\\][\\n][\\]\n"));
+	/* `$` is text when no `{` follows it. */
+	check(parses("x 5$ $HOME $ $$ $(b) a$ \"$\" \"a$b\" $}\n",
+		     "x=[5$][$HOME][$][$$][$(b)][a$][$][a$b][$}]\n"));
+	/* The text ends where its length says, also between `$` and `{`. */
+	check(!arbo_parse(&t, "f", "a b${x}", 4, NULL) &&
+	      same(&t, "a=[b$]\n"));
+	check(arbo_parse(&t, "g", "c \"${x}\"", 4, &msg) == ARBO_EDATA &&
+	      said(&msg, "g:1: '\"' without the closing '\"'"));
+	bazo_sbuf_setlen(&msg, 0);
+	check(arbo_parse(&t, "g", "\"n${x}\" 1", 3, &msg) == ARBO_EDATA &&
+	      said(&msg, "g:1: '\"' without the closing '\"'"));
+	arbo_release(&t);
+	bazo_sbuf_release(&msg);
+	/* `{` is a word, but `name {` alone is the start of a block. */
+	check(parses("x { y\ny {a}\nz a {\nw \"{\"\nb {\n}\nc{\n}\nd { \t\n}\n",
+		     "x=[{][y]\ny=[{a}]\nz=[a][{]\nw=[{]\nb\nc\nd\n"));
 	/* A word is text: no types, and no value of a name. */
 	check(parses("v 1.10 no 010 FLAGS |x a|b\n",
 		     "v=[1.10][no][010][FLAGS][|x][a|b]\n"));
-	check(parses("x \xc5\xa1 \"\xc5\xa1\" \\\xc5\xa1\n",
-		     "x=[\xc5\xa1][\xc5\xa1][\xc5\xa1]\n"));
+	check(parses("x \xc5\xa1 \"\xc5\xa1\" \"\\\xc5\xa1\" \\\xc5\xa1\n",
+		     "x=[\xc5\xa1][\xc5\xa1][\xc5\xa1][\\\xc5\xa1]\n"));
 	/* A line with a lookup has no words before an evaluation. */
 	check(parses("x a ${A}\ny b\n", "x=?\ny=[b]\n"));
 }
@@ -717,13 +748,16 @@ static void names(void)
 		     "program.edit.sources a.c\n"
 		     "file.\"main.c\".flags -O2\n"
 		     "\"a\\\"b\\\\c\\$d e\" 1\n"
-		     "n-1_ 2\n",
+		     "n-1_ 2\n"
+		     "\"x$y\".\"\\${z}\" 3\n",
 		     NULL));
+	/* In a name, `$` needs `\` only before `{`. */
 	check(same(&t,
 		   "program.edit.sources=[a.c]\n"
 		   "file.\"main.c\".flags=[-O2]\n"
-		   "\"a\\\"b\\\\c\\$d e\"=[1]\n"
-		   "n-1_=[2]\n"));
+		   "\"a\\\"b\\\\c$d e\"=[1]\n"
+		   "n-1_=[2]\n"
+		   "\"x$y\".\"\\${z}\"=[3]\n"));
 	n = arbo_find(t.root, "program.edit.sources");
 	check(n && !strcmp(n->name, "sources") &&
 	      !strcmp(n->parent->name, "edit") &&
@@ -741,8 +775,12 @@ static void names(void)
 	/* The path of a node is the path that finds it. */
 	n = arbo_child(t.root, "a\"b\\c$d e");
 	check(n && !arbo_path(n, &sb) &&
-	      !strcmp(sb.buf, "\"a\\\"b\\\\c\\$d e\"") &&
+	      !strcmp(sb.buf, "\"a\\\"b\\\\c$d e\"") &&
 	      arbo_find(t.root, sb.buf) == n);
+	check(arbo_find(t.root, "\"a\\\"b\\\\c\\$d e\"") == n);
+	n = arbo_child(arbo_child(t.root, "x$y"), "${z}");
+	check(n && arbo_find(t.root, "\"x$y\".\"\\${z}\"") == n &&
+	      !arbo_find(t.root, "\"x$y\".\"${z}\""));
 	bazo_sbuf_setlen(&sb, 0);
 	check(!arbo_find(t.root, "program.edit.nope"));
 	check(!arbo_find(t.root, "program..sources"));
@@ -811,12 +849,12 @@ static void blocks(void)
 	check(parses("program.edit.sources a.c\n",
 		     "program.edit.sources=[a.c]\n"));
 	/* Lines with the same path are the same node. */
-	check(parses("a.b 1\na {\n c 2\n}\na{ #c\n}\n", "a.b=[1]\na.c=[2]\n"));
+	check(parses("a.b 1\na {\n c 2\n}\na{\n}\n", "a.b=[1]\na.c=[2]\n"));
 	/* The children are in the order of their first line. */
 	check(parses("b.x 1\na 1\nb.y 2\nb {\n z 3\n x 4\n}\n",
 		     "b.x=[1]\nb.x=[4]\nb.y=[2]\nb.z=[3]\na=[1]\n"));
 	/* A block makes its node, also when the block is empty. */
-	check(parses("a {\n}\nb.c {\n\t}  # end\n", "a\nb.c\n"));
+	check(parses("a {\n}\nb.c {  \n\t}  \n", "a\nb.c\n"));
 
 	check(!parse(&t,
 		     "a {\n"
@@ -861,7 +899,6 @@ static void text_lines(void)
 		     "t=[ two \\n \"q\" ${A} # no\n\nx]\n"));
 	/* One empty text line is one empty word. No text line is no word. */
 	check(parses("t\n|\nu\n", "t=[]\nu=\n"));
-	check(parses("t # c\n| a\n", "t=[a]\n"));
 	check(parses("a {\n  t\n  | x\n}\n", "a.t=[x]\n"));
 	/* The last line of a file can be a text line without a line end. */
 	check(parses("t\n| a\n| b", "t=[a\nb]\n"));
@@ -920,7 +957,8 @@ static void syntax(void)
 	check(bad("a. 1\n", "f:1: '.' without a name level after it"));
 	check(bad("a..b 1\n", "f:1: '.' without a name level after it"));
 	check(bad("a.", "f:1: '.' without a name level after it"));
-	check(bad("\"a$b\" 1\n", "f:1: '$' in a name needs '\\' before it"));
+	check(bad("\"a${b}\" 1\n",
+		  "f:1: '${' in a name needs '\\' before it"));
 	check(bad("\"a\\x\" 1\n", "f:1: '\\x'" NO_ESCAPE));
 	check(bad("\"a\\", "f:1: '\\' at the end of the line"));
 	check(bad("a=1\n", "f:1: unexpected '=' after the name; a space, a "
@@ -934,23 +972,15 @@ static void syntax(void)
 	check(bad("if 1\nelsif 1\nendif\n",
 		  "f:2: 'elsif' is not a keyword; write 'elif'"));
 
-	/* Words. */
-	check(bad("a 'b c'\n", "f:1: \"'\" is not a quote; write '\"' for "
-		  "quotes, or \"\\'\" for the character"));
-	check(bad("a b {\n", "f:1: '{' in a word needs quotes"));
-	check(bad("a }\n", "f:1: '}' in a word needs quotes"));
+	/* Words: only quotes and a lookup can be wrong. */
 	check(bad("a \"b\n", "f:1: '\"' without the closing '\"'"));
-	check(bad("a b\\a\n", "f:1: '\\a'" NO_ESCAPE));
-	check(bad("a C:\\Users\n", "f:1: '\\U'" NO_ESCAPE));
+	check(bad("a b\\\"\n", "f:1: '\"' without the closing '\"'"));
+	check(bad("a \"b\\a\"\n", "f:1: '\\a'" NO_ESCAPE));
+	check(bad("a \"C:\\Users\"\n", "f:1: '\\U'" NO_ESCAPE));
 	check(bad("a \"\\0\"\n", "f:1: '\\0'" NO_ESCAPE));
-	check(bad("a b\\\n", "f:1: '\\' at the end of the line"));
-	check(bad("a $b\n", "f:1: '$' needs '{' after it; write '\\$' for a "
-		  "dollar sign"));
-	check(bad("a b$", "f:1: '$' needs '{' after it; write '\\$' for a "
-		  "dollar sign"));
-	check(bad("a $(b)\n", "f:1: '$' needs '{' after it; write '\\$' for a "
-		  "dollar sign"));
+	check(bad("a \"b\\\n", "f:1: '\\' at the end of the line"));
 	check(bad("a ${b\n", "f:1: '${' without '}'"));
+	check(bad("a b${", "f:1: '${' without '}'"));
 	check(bad("a \"${b\"\n", "f:1: unexpected '\"' in '${}'; the name has "
 		  "only letters, digits, '_', '-' and '.'"));
 	check(bad("a ${}\n", "f:1: empty name level in '${}'"));
@@ -962,13 +992,18 @@ static void syntax(void)
 	check(bad("a ${\"b\"}\n", "f:1: unexpected '\"' in '${}'; the name has "
 		  "only letters, digits, '_', '-' and '.'"));
 
-	/* Blocks. */
-	check(bad("a {x\n", "f:1: only a comment can follow '{'"));
-	check(bad("a { }\n", "f:1: only a comment can follow '{'"));
-	check(bad("a {# c\n}\n", "f:1: only a comment can follow '{'"));
-	check(bad("a {\n} x\n", "f:2: only a comment can follow '}'"));
-	check(bad("a {\n}}\n", "f:2: only a comment can follow '}'"));
-	check(bad("a {\n}# c\n", "f:2: only a comment can follow '}'"));
+	/* Blocks. Right after a name, `{` is not a word. */
+	check(bad("a{x\n", "f:1: nothing can follow '{'"));
+	check(bad("a{ }\n", "f:1: nothing can follow '{'"));
+	check(bad("a {\n} x\n", "f:2: nothing can follow '}'"));
+	check(bad("a {\n}}\n", "f:2: nothing can follow '}'"));
+	/* After a space, `{` with more text is words: no block starts. */
+	check(bad("a {x\n}\n", "f:2: '}' without a block"));
+	check(bad("a { # c\n}\n", "f:2: '}' without a block"));
+	/* A comment is a line of its own. */
+	check(bad("a{# c\n}\n", "f:1: a comment cannot follow '{'" OWN_LINE));
+	check(bad("a {\n}# c\n", "f:2: a comment cannot follow '}'" OWN_LINE));
+	check(bad("a {\n}\t#\n", "f:2: a comment cannot follow '}'" OWN_LINE));
 	check(bad("a 1\n}\n", "f:2: '}' without a block"));
 	check(bad("if 1\n}\nendif\n", "f:2: '}' without a block"));
 	check(bad("a {\nif 1\n}\nendif\n",
@@ -986,6 +1021,9 @@ static void syntax(void)
 	check(bad("a\n\n| x\n", "f:3: a text line follows only a value line "
 		  "without words, or another text line"));
 	check(bad("a\n# c\n| x\n", "f:3: a text line follows only a value "
+		  "line without words, or another text line"));
+	/* `#` after the name is a word. */
+	check(bad("a #\n| x\n", "f:2: a text line follows only a value "
 		  "line without words, or another text line"));
 	check(bad("a {\n| x\n}\n", "f:2: a text line follows only a value "
 		  "line without words, or another text line"));
@@ -1005,11 +1043,14 @@ static void syntax(void)
 		  "f:3: 'else' before the '}' of the block of line 2"));
 	check(bad("if 1\nelse if 1\nendif\n",
 		  "f:2: 'else if' is not a keyword; write 'elif'"));
-	check(bad("if 1\nelse x\nendif\n",
-		  "f:2: only a comment can follow 'else'"));
+	check(bad("if 1\nelse x\nendif\n", "f:2: nothing can follow 'else'"));
+	check(bad("if 1\nendif x\n", "f:2: nothing can follow 'endif'"));
 	check(bad("if 1\nelse# c\nendif\n",
-		  "f:2: only a comment can follow 'else'"));
-	check(bad("if 1\nendif x\n", "f:2: only a comment can follow 'endif'"));
+		  "f:2: a comment cannot follow 'else'" OWN_LINE));
+	check(bad("if 1\nelse # c\nendif\n",
+		  "f:2: a comment cannot follow 'else'" OWN_LINE));
+	check(bad("if 1\nendif # c\n",
+		  "f:2: a comment cannot follow 'endif'" OWN_LINE));
 
 	/* Expressions. */
 	check(bad("if\n", "f:1: the condition ends before a value"));
@@ -1032,7 +1073,11 @@ static void syntax(void)
 		  "f:1: a comparison cannot be compared again without "
 		  "parentheses"));
 	check(bad("if ${A}# c\nendif\n",
-		  "f:1: a comment needs a space before '#'"));
+		  "f:1: a comment cannot follow a condition" OWN_LINE));
+	check(bad("if ${A} == 1 # c\nendif\n",
+		  "f:1: a comment cannot follow a condition" OWN_LINE));
+	check(bad("if 1\nelif (${A}) #\nendif\n",
+		  "f:2: a comment cannot follow a condition" OWN_LINE));
 	check(bad("if ${A} & ${B}\nendif\n",
 		  "f:1: unexpected '&' in the condition"));
 	check(bad("if ${A} ${B}\nendif\n",
@@ -1049,6 +1094,11 @@ static void syntax(void)
 		  "is '${name}', a string in quotes, a number or '('"));
 	check(bad("if 1 && # c\nendif\n", "f:1: unexpected '#'; a value is "
 		  "'${name}', a string in quotes, a number or '('"));
+	/* In a condition, `$` without `{` is not a value. */
+	check(bad("if $os eq \"x\"\nendif\n", "f:1: unexpected '$'; a value "
+		  "is '${name}', a string in quotes, a number or '('"));
+	check(bad("if 1 == $\nendif\n", "f:1: unexpected '$'; a value is "
+		  "'${name}', a string in quotes, a number or '('"));
 	check(bad("if \"a\\q\" eq \"a\"\nendif\n", "f:1: '\\q'" NO_ESCAPE));
 	check(bad("if ${a b}\nendif\n", "f:1: unexpected space in '${}'; "
 		  "the name has only letters, digits, '_', '-' and '.'"));
@@ -1057,8 +1107,8 @@ static void syntax(void)
 		  "value, or quotes around text"));
 
 	/* An error in a branch that is false later is still an error. */
-	check(bad("if 0\n  x 'a'\nendif\n", "f:2: \"'\" is not a quote; write "
-		  "'\"' for quotes, or \"\\'\" for the character"));
+	check(bad("if 0\n  x \"a\nendif\n",
+		  "f:2: '\"' without the closing '\"'"));
 
 	/* The limits: 64 `if` statements, and 64 `(` or `!`. */
 	for (i = 0; i < 65; i++)
@@ -1073,20 +1123,26 @@ static void syntax(void)
 	bazo_sbuf_release(&sb);
 }
 
-/* `\n`, `\r` and `\t` are the escapes with a letter. */
+/*
+ * `\` is an escape only in quotes. `\n`, `\r` and `\t` are the escapes with
+ * a letter.
+ */
 static void escapes(void)
 {
 	struct arbo t = ARBO_INIT(t);
 	const struct arbo_node *n;
 
-	check(parses("x a\\nb \"c\\td\" \\r \"\\n\"\n",
-		     "x=[a\nb][c\td][\r][\n]\n"));
+	check(parses("x \"a\\nb\" \"c\\td\" \"\\r\" x\"\\n\"y\n",
+		     "x=[a\nb][c\td][\r][x\ny]\n"));
+	/* Outside quotes, `\` is a normal character. */
+	check(parses("x a\\nb \\r \\t\\\n", "x=[a\\nb][\\r][\\t\\]\n"));
 	/* In a name, and in an expression. */
 	check(parses("\"a\\nb\".\"\\t\" 1\n", "\"a\\nb\".\"\\t\"=[1]\n"));
 	check(cond("\"a\\tb\" eq \"a\tb\"") == 1);
 	check(cond("\"a\\nb\" ne \"anb\"") == 1);
 	/* Every other escape gives the character after `\`. */
-	check(parses("x \\  \\| \\. \\\\n\n", "x=[ ][|][.][\\n]\n"));
+	check(parses("x \"\\ \" \"\\|\" \"\\.\" \"\\\\n\" \"\\$\" \"\\${A}\"\n",
+		     "x=[ ][|][.][\\n][$][${A}]\n"));
 	/* A text line has no escapes. */
 	check(parses("x\n| a\\nb\n", "x=[a\\nb]\n"));
 
@@ -1113,7 +1169,7 @@ static void undo(void)
 		"    g {\n"
 		"    }\n"
 		"  elif ${A} == 1\n"
-		"    h 'x'\n"
+		"    h \"x\n"
 		"  endif\n"
 		"}\n";
 	struct arbo t = ARBO_INIT(t);
@@ -1127,8 +1183,7 @@ static void undo(void)
 	show(&t, &was);
 	check(parse_as(&t, "g", text, &msg) ==
 	      ARBO_EDATA);
-	check(said(&msg, "g:9: \"'\" is not a quote; write '\"' for quotes, or "
-		   "\"\\'\" for the character"));
+	check(said(&msg, "g:9: '\"' without the closing '\"'"));
 	check(same(&t, before) && unchanged(&t, &was) && t.nr_files == 1);
 	check(arbo_find(t.root, "a") == a && a && a->nr_children == 2);
 	check(!arbo_find(t.root, "a.new") && !arbo_find(t.root, "d.e"));
@@ -1161,7 +1216,7 @@ static void conditions(void)
 	check(evals("if ${B}\na 1\nelif ${B}\na 2\nelse\na 4\nendif\n",
 		    "a=[4]\n"));
 	check(evals("if ${B}\na 1\nendif\nb 2\n", "b=[2]\n"));
-	check(evals("if(${A}) #c\na 1\nendif # c\n", "a=[1]\n"));
+	check(evals("if(${A}) \na 1\nendif\t\n", "a=[1]\n"));
 	/* A condition does not add a level. A block in a branch does. */
 	check(evals("p {\n if ${A}\n  x 1\n  q {\n   y 2\n  }\n else\n  x 3\n"
 		    " endif\n}\n", "p.x=[1]\np.q.y=[2]\n"));
@@ -1378,9 +1433,12 @@ static void lookups(void)
 	/* The value is used as it is: it is not read again. */
 	check(evals("v ${Q} \"${Q}\"\n",
 		    "v=[\"q\"][${A}][\\][\"q\" ${A} \\]\n"));
-	/* Names and text lines have no lookups, and `\\$` is a dollar sign. */
-	check(evals("v \\$\\{A\\} \"\\${A}\"\nt\n| ${A}\n\"\\${A}\" 1\n",
-		    "v=[${A}][${A}]\nt=[${A}]\n\"\\${A}\"=[1]\n"));
+	/* Only `${` starts a lookup. In quotes, `\${` is the two characters. */
+	check(evals("v $ $A a$ $$ \"\\${A}\" \"${A}$\" $${A} ${A}{ \\${A}\n",
+		    "v=[$][$A][a$][$$][${A}][1$][$1][1{][\\1]\n"));
+	/* Names and text lines have no lookups. */
+	check(evals("t\n| ${A}\n\"\\${A}\" 1\n",
+		    "t=[${A}]\n\"\\${A}\"=[1]\n"));
 	check(fails("a 1\nb x${NOPE}\n", "f:2: unknown name 'NOPE'"));
 	check(fails("a {\n b ${nope.x}\n}\n", "f:2: unknown name 'nope.x'"));
 }
@@ -1936,7 +1994,7 @@ static void eval_node(void)
 	ctx.msg = NULL;
 	check(arbo_eval(arbo_find(t.root, "bad"), &ctx, &vals) ==
 	      ARBO_EDATA && vals.nr == 4);
-	check(parse(&t, "a 'b'\n", NULL) == ARBO_EDATA);
+	check(parse(&t, "a \"b\n", NULL) == ARBO_EDATA);
 	/* A message is added at the end of the buffer. */
 	check(!bazo_sbuf_addstr(&msg, " | "));
 	check(parse(&t, "}\n", &msg) == ARBO_EDATA);
@@ -2059,16 +2117,16 @@ static void items(void)
 		"\n"
 		"\n"
 		"a 1 # one\n"
-		"b { #open\n"
+		"b {\n"
 		"  c\n"
 		"  | t\n"
-		"} # close\n"
-		"if ${A}==1 # yes\n"
+		"}\n"
+		"if ${A}==1\n"
 		"  d 2\n"
 		"elif !${B}\n"
-		"else # no\n"
+		"else\n"
 		"  #!x\n"
-		"endif # done\n";
+		"endif\n";
 	struct arbo t = ARBO_INIT(t);
 	struct bazo_sbuf sb = BAZO_SBUF_INIT;
 	const struct arbo_item *f;
@@ -2090,17 +2148,17 @@ static void items(void)
 	it = it_at(f, 1);
 	check(it->kind == ARBO_BLANK && it->lineno == 2 && !it->comment);
 
+	/* Only a comment line has a comment: `#` after a name is a word. */
 	it = it_at(f, 2);
 	check(it->kind == ARBO_VALUE && !strcmp(it->name, "a") &&
-	      it->nr_words == 1 && !strcmp(it->words[0], "1") &&
-	      !strcmp(it->comment, "one") && it->lineno == 4 &&
-	      it->node == arbo_find(t.root, "a") && !it->end_comment &&
-	      !it->expr);
+	      it->nr_words == 3 && !strcmp(it->words[0], "1") &&
+	      !strcmp(it->words[1], "#") && !strcmp(it->words[2], "one") &&
+	      !it->comment && it->lineno == 4 &&
+	      it->node == arbo_find(t.root, "a") && !it->expr);
 
 	it = it_at(f, 3);
 	check(it->kind == ARBO_BLOCK && !strcmp(it->name, "b") &&
-	      !strcmp(it->comment, "open") &&
-	      !strcmp(it->end_comment, "close") && it->lineno == 5 &&
+	      !it->comment && it->lineno == 5 &&
 	      it->nr_items == 1 && it->node == arbo_find(t.root, "b"));
 	in = it_at(it, 0);
 	check(in->kind == ARBO_VALUE && !strcmp(in->name, "c") &&
@@ -2111,11 +2169,11 @@ static void items(void)
 	/* An `if` statement holds its branches, and a branch its lines. */
 	it = it_at(f, 4);
 	check(it->kind == ARBO_IF && it->lineno == 9 && it->nr_items == 3 &&
-	      !strcmp(it->end_comment, "done") && !it->expr && !it->comment &&
+	      !it->expr && !it->comment &&
 	      !it->node && !it->name && it->block == t.root);
 	in = it_at(it, 0);
 	check(in->kind == ARBO_BRANCH && !strcmp(in->expr, "${A} == 1") &&
-	      !strcmp(in->comment, "yes") && in->lineno == 9 &&
+	      !in->comment && in->lineno == 9 &&
 	      in->parent == it && in->block == t.root && in->nr_items == 1 &&
 	      it_at(in, 0)->kind == ARBO_VALUE &&
 	      it_at(in, 0)->parent == in && it_at(in, 0)->lineno == 10);
@@ -2124,7 +2182,7 @@ static void items(void)
 	      in->lineno == 11 && !in->nr_items && !in->comment);
 	in = it_at(it, 2);
 	check(in->kind == ARBO_BRANCH && !in->expr &&
-	      !strcmp(in->comment, "no") && in->lineno == 12 &&
+	      !in->comment && in->lineno == 12 &&
 	      in->nr_items == 1 && it_at(in, 0)->kind == ARBO_COMMENT &&
 	      !strcmp(it_at(in, 0)->comment, "!x") &&
 	      it_at(in, 0)->lineno == 13);
@@ -2133,19 +2191,19 @@ static void items(void)
 		     "# head\n"
 		     "\n"
 		     "a 1 # one\n"
-		     "b { #open\n"
+		     "b {\n"
 		     "\tc\n"
 		     "\t\t| t\n"
-		     "} # close\n"
-		     "if ${A} == 1 # yes\n"
+		     "}\n"
+		     "if ${A} == 1\n"
 		     "\td 2\n"
 		     "elif !${B}\n"
-		     "else # no\n"
+		     "else\n"
 		     "\t#!x\n"
-		     "endif # done\n"));
+		     "endif\n"));
 	/* The text of one item: its lines, without the tabs around it. */
 	check(writes(it_at(it_at(f, 3), 0), "c\n\t| t\n"));
-	check(writes(it_at(f, 3), "b { #open\n\tc\n\t\t| t\n} # close\n"));
+	check(writes(it_at(f, 3), "b {\n\tc\n\t\t| t\n}\n"));
 	check(writes(it_at(it_at(it_at(f, 4), 0), 0), "d 2\n"));
 	check(writes(it_at(f, 0), "# head\n") && writes(it_at(f, 1), "\n"));
 	check(writes(it_at(f, 2), "a 1 # one\n"));
@@ -2394,28 +2452,43 @@ static void write(void)
 
 	/* Quotes stay where the file has them. A word gets them when needed. */
 	check(formats("a \"b\" c \"\" \"d e\"\n", "a \"b\" c \"\" \"d e\"\n"));
-	check(formats("a b\\ c \\#d \\$e \\{ x\\\"y \\\\\n",
-		      "a \"b c\" \"#d\" \"\\$e\" \"{\" \"x\\\"y\" \"\\\\\"\n"));
+	check(formats("a \"b c\" \"#d\" \"$e\" \"\\${e}\"\n",
+		      "a \"b c\" \"#d\" \"$e\" \"\\${e}\"\n"));
+	check(formats("a \"x\\\"y\" \"\\\\\" \"\\$\" \"\\#\"\n",
+		      "a \"x\\\"y\" \"\\\\\" \"$\" \"#\"\n"));
 	check(formats("a -DNAME=\"x y\" a\"\"b\n",
 		      "a \"-DNAME=x y\" \"ab\"\n"));
-	check(formats("a \"'\" \\' x#y \"#z\" | }x{\n", "") == 0);
-	check(formats("a \"'\" \\' x#y \"#z\" |\n",
-		      "a \"'\" \"'\" x#y \"#z\" |\n"));
+	/* Outside quotes, only a space, a tab, `"` and `${` are special. */
+	check(formats("a \"'\" \\' x#y \"#z\" | }x{ it's $ C:\\x\\ \\\\\n",
+		      "a \"'\" \\' x#y \"#z\" | }x{ it's $ C:\\x\\ \\\\\n"));
+	/* The one word `{` keeps its quotes: `a {` starts a block. */
+	check(formats("a \"{\"\nb { x\nc x {\nd {}\n",
+		      "a \"{\"\nb { x\nc x {\nd {}\n"));
+	/* After a name, `#` is in a word, and it needs no quotes. */
+	check(formats("a 1 #c\na 2     # d  \nc #\n",
+		      "a 1 #c\na 2 # d\nc #\n"));
 	/* Lookups are written as they are. */
 	check(formats("a ${X} \"${X}\" a${X}b \"${X} ${Y}\" ${X}${Y} "
 		      "\"\"${X}\n",
 		      "a ${X} \"${X}\" a${X}b \"${X} ${Y}\" ${X}${Y} "
 		      "\"${X}\"\n"));
 	check(formats("a \"x\"${X} ${a.b}/\\$\n",
-		      "a \"x${X}\" \"${a.b}/\\$\"\n"));
+		      "a \"x${X}\" ${a.b}/\\$\n"));
+	/* `$` before a lookup, and `{` after one, are text. */
+	check(formats("a $${X} ${X}{ \"$${X}{\" \"\\${X}\"${X}\n",
+		      "a $${X} ${X}{ \"$${X}{\" \"\\${X}${X}\"\n"));
 
 	/* Comments keep their text. The spaces at the end go away. */
 	check(formats("#x\n# x\n#\n#   \n#  two\n#\ty\n",
 		      "#x\n# x\n#\n#\n#  two\n#\ty\n"));
-	check(formats("a 1 #c\na 2     # d  \nb { # e\n} #f\nc #\n",
-		      "a 1 #c\na 2 # d\nb { # e\n} #f\nc #\n"));
-	check(formats("if 1 #a\nelif 0 # b\nelse #c \nendif\t#  d\n",
-		      "if 1 #a\nelif 0 # b\nelse #c\nendif #  d\n"));
+	check(formats("b {\n  # e\n}\nif 1\n#a\nelse\n\t#  d \nendif\n",
+		      "b {\n\t# e\n}\nif 1\n\t#a\nelse\n\t#  d\nendif\n"));
+	/* A new text of a comment is written after one space. */
+	check(!parse(&t, "#x\n#\t\n", NULL));
+	check(!arbo_set_comment(it_at(file_at(&t, 0), 0), "y") &&
+	      !arbo_set_comment(it_at(file_at(&t, 0), 1), "z"));
+	check(writes(file_at(&t, 0), "# y\n# z\n"));
+	arbo_release(&t);
 
 	/* At most one empty line, and none at a start or at an end. */
 	check(formats("\n\na 1\n\n\n\nb {\n\n c 1\n\n\n d 2\n\n}\n\n",
@@ -2427,7 +2500,7 @@ static void write(void)
 
 	/* Text lines are one tab deeper than their value line. */
 	check(formats("t\n|x\n|  y \n|\n", "t\n\t| x\n\t|  y \n\t|\n"));
-	check(formats("a {\nt # c\n| x\n}\n", "a {\n\tt # c\n\t\t| x\n}\n"));
+	check(formats("a {\nt\n| x\n}\n", "a {\n\tt\n\t\t| x\n}\n"));
 	check(formats("t\n|\n", "t\n\t|\n"));
 
 	/* An expression has one space around `&&`, `||` and a comparison. */
@@ -2444,8 +2517,9 @@ static void write(void)
 	check(formats("\"a\".b.\"c d\" 1\n\"x\" {\n}\n\"if\" 2\n"
 		      "\"if\".\"y\" 3\n",
 		      "a.b.\"c d\" 1\nx {\n}\n\"if\" 2\nif.y 3\n"));
-	check(formats("\"a\\.b\".\"c\\\"\\\\\\$\" 1\n",
-		      "\"a.b\".\"c\\\"\\\\\\$\" 1\n"));
+	/* In a name, `$` gets `\` only before `{`. */
+	check(formats("\"a\\.b\".\"c\\\"\\\\\\$\" 1\n\"\\${x}\".\"$y\" 2\n",
+		      "\"a.b\".\"c\\\"\\\\$\" 1\n\"\\${x}\".\"$y\" 2\n"));
 
 	/* The line ends are LF, and the last line has one. */
 	check(formats("a 1\r\nb {\r\n}\r\n", "a 1\nb {\n}\n"));
@@ -2453,8 +2527,10 @@ static void write(void)
 
 	/* A word with a line end or a tab is written with an escape. */
 	check(formats("a 1\r", "a \"1\\r\"\n"));
-	check(formats("a \"x\\ty\" b\\nc \"x\ty\"\n",
+	check(formats("a \"x\\ty\" b\"\\n\"c \"x\ty\"\n",
 		      "a \"x\\ty\" \"b\\nc\" \"x\\ty\"\n"));
+	/* Outside quotes, `\n` is the two characters. */
+	check(formats("a b\\nc \\t\n", "a b\\nc \\t\n"));
 	/* One word with a newline is written as text lines. */
 	check(formats("a \"b\\nc\"\n", "a\n\t| b\n\t| c\n"));
 	check(formats("a \"\\n\"\n", "a\n\t|\n\t|\n"));
@@ -2471,8 +2547,9 @@ static void write(void)
 	/* A string in quotes, for an expression. */
 	bazo_sbuf_setlen(&sb, 0);
 	check(!arbo_quote("", &sb) && !strcmp(sb.buf, "\"\""));
-	check(!arbo_quote("a \"b\" $c \\ \n\t\r'#{}", &sb));
-	check(!strcmp(sb.buf, "\"\"\"a \\\"b\\\" \\$c \\\\ \\n\\t\\r'#{}\""));
+	check(!arbo_quote("a \"b\" $c ${d} \\ \n\t\r'#{}$", &sb));
+	check(!strcmp(sb.buf,
+		      "\"\"\"a \\\"b\\\" $c \\${d} \\\\ \\n\\t\\r'#{}$\""));
 	bazo_sbuf_release(&sb);
 }
 
@@ -2513,8 +2590,10 @@ static void build(void)
 	static const char *const posix[] = { "console_posix.c" };
 	static const char *const gnu[] = { "-D_GNU_SOURCE" };
 	static const char *const odd[] = {
-		"${x}", "a b", "", "#c", "it's", "a#b", "{", "x\ty", "$", "\\"
+		"${x}", "a b", "", "#c", "it's", "a#b", "{", "x\ty", "$", "\\",
+		"}", "a\"b", "C:\\x", "$}"
 	};
+	static const char *const brace[] = { "{" };
 	struct arbo t = ARBO_INIT(t);
 	struct bazo_sbuf msg = BAZO_SBUF_INIT;
 	struct arbo_ctx ctx = ARBO_CTX_INIT(lookup, (void *)os_linux, &msg);
@@ -2573,13 +2652,19 @@ static void build(void)
 	arbo_release(&out);
 
 	/* A word is plain text: arbo writes its quotes and escapes. */
-	check(!arbo_add_value(file, NULL, "odd", odd, 10, &it));
-	for (i = 0; it && i < 10; i++)
+	check(!arbo_add_value(file, NULL, "odd", odd, 14, &it));
+	for (i = 0; it && i < 14; i++)
 		check(!strcmp(it->words[i], odd[i]));
-	check(writes(it, "odd \"\\${x}\" \"a b\" \"\" \"#c\" \"it's\" a#b "
-		     "\"{\" \"x\\ty\" \"\\$\" \"\\\\\"\n"));
+	/* Quotes are for a space, a tab, `"`, `${` and an empty word. */
+	check(writes(it, "odd \"\\${x}\" \"a b\" \"\" #c it's a#b { "
+		     "\"x\\ty\" $ \\ } \"a\\\"b\" C:\\x $}\n"));
 	check(gives(&t, NULL, "odd",
-		    "[${x}][a b][][#c][it's][a#b][{][x\ty][$][\\]\n"));
+		    "[${x}][a b][][#c][it's][a#b][{][x\ty][$][\\][}][a\"b]"
+		    "[C:\\x][$}]\n"));
+	/* The one word `{` gets quotes: `name {` is the start of a block. */
+	check(!arbo_add_value(file, NULL, "brace", brace, 1, &it));
+	check(writes(it, "brace \"{\"\n"));
+	check(gives(&t, NULL, "brace", "[{]\n"));
 	/* A value without words, and text of one line. */
 	check(!arbo_add_value(file, NULL, "none", NULL, 0, &it));
 	check(it && it->words && !it->nr_words && writes(it, "none\n"));
@@ -2752,51 +2837,44 @@ static void edit(void)
 	check(same(&t, "name=[new]\nlist.item=[a]\nlist.item=[b]\n"
 		   "list.item=[c]\nflag=[1]\nnote=[b]\n"));
 
-	/* The comments. */
-	check(!arbo_set_comment(it, "added") &&
-	      writes(it, "item b # added\n"));
-	check(!arbo_set_comment(it, "  again  ") &&
-	      writes(it, "item b #   again\n"));
-	/* A file cannot keep spaces or a CR at the end of a line. */
-	check(!strcmp(it->comment, "  again") &&
-	      !arbo_set_comment(it, "cr \t\r") && !strcmp(it->comment, "cr"));
-	check(!arbo_set_comment(it, "") && writes(it, "item b #\n"));
-	check(!arbo_set_comment(it, NULL) && writes(it, "item b\n") &&
-	      !it->comment);
+	/* The text of a comment line. */
 	check(!arbo_set_comment(it_at(file, 0), "new settings"));
-	check(!strcmp(it_at(file, 0)->comment, "new settings"));
-	check(!arbo_set_comment(list, "open") &&
-	      !arbo_set_end_comment(list, "close"));
-	check(!arbo_set_comment(it_at(stmt, 0), "why") &&
-	      !arbo_set_end_comment(stmt, "end"));
-	check(!arbo_set_comment(note, "a note") && sound(&t));
+	check(!strcmp(it_at(file, 0)->comment, "new settings") &&
+	      it_at(file, 0)->lineno == 1);
+	check(!arbo_set_comment(it_at(file, 0), "  again  ") &&
+	      writes(it_at(file, 0), "#   again\n"));
+	/* A file cannot keep spaces or a CR at the end of a line. */
+	check(!strcmp(it_at(file, 0)->comment, "  again") &&
+	      !arbo_set_comment(it_at(file, 0), "cr \t\r") &&
+	      !strcmp(it_at(file, 0)->comment, "cr"));
+	check(!arbo_set_comment(it_at(file, 0), "") &&
+	      writes(it_at(file, 0), "#\n"));
+	check(!arbo_set_comment(it_at(file, 0), "new settings") && sound(&t));
 	check(writes(file,
 		     "# new settings\n"
 		     "name new\n"
-		     "list { # open\n"
+		     "list {\n"
 		     "\titem a\n"
 		     "\titem b\n"
 		     "\titem c\n"
-		     "} # close\n"
-		     "if ${A} # why\n"
+		     "}\n"
+		     "if ${A}\n"
 		     "\tflag 1\n"
-		     "endif # end\n"
-		     "note b # a note\n"));
-	check(!arbo_set_end_comment(list, NULL) && !list->end_comment);
-	check(!arbo_set_end_comment(stmt, NULL) && !stmt->end_comment);
-	/* An item has only the comments that its lines can have. */
+		     "endif\n"
+		     "note b\n"));
+	/* Only a comment line has a comment, and it always has its text. */
 	check(arbo_set_comment(it_at(file, 0), NULL) == ARBO_EINVAL);
-	check(arbo_set_comment(file, "x") == ARBO_EINVAL);
+	check(arbo_set_comment(it_at(file, 0), "a\nb") == ARBO_EINVAL);
+	check(arbo_set_comment(it, "x") == ARBO_EINVAL);
+	check(arbo_set_comment(list, "x") == ARBO_EINVAL);
 	check(arbo_set_comment(stmt, "x") == ARBO_EINVAL);
+	check(arbo_set_comment(it_at(stmt, 0), "x") == ARBO_EINVAL);
+	check(arbo_set_comment(file, "x") == ARBO_EINVAL);
 	check(arbo_set_comment(NULL, "x") == ARBO_EINVAL);
-	check(arbo_set_comment(it, "a\nb") == ARBO_EINVAL);
-	check(arbo_set_end_comment(it, "x") == ARBO_EINVAL);
-	check(arbo_set_end_comment(it_at(stmt, 0), "x") == ARBO_EINVAL);
-	check(arbo_set_end_comment(file, "x") == ARBO_EINVAL);
-	check(arbo_set_end_comment(list, "a\nb") == ARBO_EINVAL);
+	check(!strcmp(it_at(file, 0)->comment, "new settings") &&
+	      !it->comment && !list->comment && !stmt->comment);
 	check(!arbo_add_blank(file, list, &it) && it && pos_of(it) == 2);
 	check(arbo_set_comment(it, "x") == ARBO_EINVAL);
-	check(arbo_set_end_comment(it, "x") == ARBO_EINVAL);
 
 	/* More branches for an `if` of the file. */
 	check(!arbo_add_elif(stmt, "${B}", &br));
@@ -2805,7 +2883,7 @@ static void edit(void)
 	check(!arbo_add_block(br, NULL, "list", &it));
 	check(!arbo_add_comment(it, NULL, "empty", NULL) && sound(&t));
 	check(writes(stmt,
-		     "if ${A} # why\n"
+		     "if ${A}\n"
 		     "\tflag 1\n"
 		     "elif ${B}\n"
 		     "\tflag b\n"
@@ -2830,10 +2908,10 @@ static void edit(void)
 	check(!arbo_remove(&t, stmt) && !arbo_find(t.root, "flag"));
 	check(!arbo_remove(&t, list) && !arbo_find(t.root, "list") &&
 	      !arbo_find(t.root, "list.item") && sound(&t));
-	check(writes(file, "# new settings\n\nnote b # a note\n"));
+	check(writes(file, "# new settings\n\nnote b\n"));
 	check(!arbo_remove(&t, it_at(file, 0)) &&
 	      !arbo_remove(&t, it_at(file, 0)));
-	check(writes(file, "note b # a note\n") && t.root->nr_children == 1);
+	check(writes(file, "note b\n") && t.root->nr_children == 1);
 	check(!arbo_remove(&t, file) && !t.nr_files && t.root == &arbo_empty &&
 	      bazo_list_empty(&t.files));
 	check(sound(&t) && sound(&other));
@@ -3375,10 +3453,10 @@ static void fragments(void)
 	      unchanged(&t, &was));
 
 	/* An error leaves the tree as it was. */
-	check(add_lines(blk, it_at(blk, 2), "n.m 1\nq {\n r 'x'\n}\n",
+	check(add_lines(blk, it_at(blk, 2), "n.m 1\nq {\n r \"x\n}\n",
 			&msg) == ARBO_EDATA);
-	check(said(&msg, "f:3: \"'\" is not a quote; write '\"' for quotes, or "
-		   "\"\\'\" for the character") && unchanged(&t, &was));
+	check(said(&msg, "f:3: '\"' without the closing '\"'") &&
+	      unchanged(&t, &was));
 	bazo_sbuf_setlen(&msg, 0);
 	/* A block and an `if` that start in the text also end in it. */
 	check(add_lines(blk, NULL, "q {\n", &msg) == ARBO_EDATA);
@@ -3402,7 +3480,7 @@ static void fragments(void)
 	check(add_lines(f, NULL, "| x\n", &msg) == ARBO_EDATA);
 	check(said(&msg, "f:1: a text line follows only a value line without "
 		   "words, or another text line") && unchanged(&t, &was));
-	check(add_lines(f, NULL, "x 'y'\n", NULL) == ARBO_EDATA);
+	check(add_lines(f, NULL, "x \"y\n", NULL) == ARBO_EDATA);
 
 	/* The place. */
 	check(add_lines(it_at(f, 2), NULL, "x 1\n", NULL) ==
@@ -3573,26 +3651,14 @@ static void simplify(void)
 			 "if ${A}\n\ta 3\nendif\nx\nif ${A}\n\ta 4\nendif\n"));
 	check(simplifies("a {\n}\n\na {\n}\n# c\na {\n}\n",
 			 "a {\n}\n\na {\n}\n# c\na {\n}\n"));
-	/* No comment is lost: an item with a comment at a line end stays. */
-	check(simplifies("if ${A}\n a 1\nendif\nif ${A} # why\n a 2\nendif\n"
-			 "if ${A}\n a 3\nendif # end\n",
-			 "if ${A}\n\ta 1\nendif\nif ${A} # why\n\ta 2\nendif\n"
-			 "if ${A}\n\ta 3\nendif # end\n"));
-	check(simplifies("if ${A}\n if ${A} # why\n  a 1\n endif\n"
-			 " if ${A}\n  a 2\n endif # end\nendif\n",
-			 "if ${A}\n\tif ${A} # why\n\t\ta 1\n\tendif\n"
-			 "\tif ${A}\n\t\ta 2\n\tendif # end\nendif\n"));
-	check(simplifies("a {\n}\na { # c\n}\na {\n} # d\n",
-			 "a {\n}\na { # c\n}\na {\n} # d\n"));
-	check(simplifies("if ${A}\nelse\nendif\nif ${A}\nelse # c\nendif\n",
-			 "if ${A}\nelse\nendif\nif ${A}\nelse # c\nendif\n"));
-	/* The item that stays keeps its comments. The other lines stay too. */
-	check(simplifies("if ${A} # why\n # one\n a 1\nendif # end\n"
-			 "if ${A}\n # two\n\n a 2 # c\nendif\n",
-			 "if ${A} # why\n\t# one\n\ta 1\n\t# two\n\n\ta 2 # c\n"
-			 "endif # end\n"));
-	check(simplifies("a { # x\n b 1\n} # y\na {\n # z\n}\n",
-			 "a { # x\n\tb 1\n\t# z\n} # y\n"));
+	/* The comment lines in the items stay, in their order. */
+	check(simplifies("if ${A}\n # one\n a 1\nendif\n"
+			 "if ${A}\n # two\n\n a 2\nendif\n",
+			 "if ${A}\n\t# one\n\ta 1\n\t# two\n\n\ta 2\nendif\n"));
+	check(simplifies("a {\n b 1\n}\na {\n # z\n}\n",
+			 "a {\n\tb 1\n\t# z\n}\n"));
+	check(simplifies("if ${A}\n if ${A}\n  # why\n  a 1\n endif\nendif\n",
+			 "if ${A}\n\t# why\n\ta 1\nendif\n"));
 
 	/* One change makes the next one possible. */
 	check(simplifies("if ${A}\n a {\n  x 1\n }\nendif\n"
@@ -3631,20 +3697,22 @@ static void nomem_parse(void)
 	static const char text[] =
 		"# a comment\n"
 		"\n"
-		"a.b { # open\n"
+		"a.b {\n"
+		"  # open\n"
 		"  src x.c \"y z\" ${A}/${X} # c\n"
 		"  help\n"
 		"  | line one\n"
 		"  | line two\n"
-		"  if ${A} && (${X} == 16 || !${B}) # c\n"
+		"  if ${A} && (${X} == 16 || !${B})\n"
+		"    #c\n"
 		"    old.a 2\n"
 		"    c.d.e {\n"
-		"    } # close\n"
+		"    }\n"
 		"  elif ${T} eq \"linux\"\n"
 		"    f 3\n"
 		"  else\n"
 		"    g 4\n"
-		"  endif # end\n"
+		"  endif\n"
 		"}\n";
 	struct arbo t = ARBO_INIT(t);
 	struct bazo_sbuf msg = BAZO_SBUF_INIT;
@@ -3685,7 +3753,7 @@ static void nomem_parse(void)
 	/* The message of a syntax error needs memory too. */
 	for (n = 1; n < 1000; n++) {
 		test_fail_alloc(n);
-		err = parse(&t, "h {\n i 1\n j 'x'\n}\n", &msg);
+		err = parse(&t, "h {\n i 1\n j \"x\n}\n", &msg);
 		test_fail_alloc(0);
 		if (err != ARBO_ENOMEM)
 			break;
@@ -3920,10 +3988,10 @@ static const char edited[] =
 	"endif\n";
 
 /* The number of edits that change() knows. */
-#define NR_CHANGES 18
+#define NR_CHANGES 16
 
 /* The edit of change() that moves a line. */
-#define MOVE 15
+#define MOVE 13
 
 /* Do the edit number `op` on the tree of `edited`. */
 static int change(struct arbo *t, int op)
@@ -3931,7 +3999,7 @@ static int change(struct arbo *t, int op)
 	static const char *const w[] = { "x y", "${z}" };
 	static const char frag[] =
 		"n.m ${A} \"q\" # c\n# d\nb {\n e\n | f\n}\n"
-		"if ${B} || !${A}\n g 1\nelse\nendif # h\n";
+		"if ${B} || !${A}\n g 1\nelse\n # h\nendif\n";
 	struct arbo_item *f = file_at(t, 0);
 	struct arbo_item *blk = it_at(f, 1);
 	struct arbo_item *stmt = it_at(f, 3);
@@ -3962,20 +4030,16 @@ static int change(struct arbo *t, int op)
 	case 9:
 		return arbo_set_words(it_at(blk, 0), w, 2);
 	case 10:
-		return arbo_set_comment(it_at(blk, 0), "why");
-	case 11:
-		return arbo_set_end_comment(blk, "end");
-	case 12:
 		return add_lines(blk, it_at(blk, 1), frag, NULL);
-	case 13:
+	case 11:
 		return parse_as(t, "g", frag, NULL);
-	case 14:
+	case 12:
 		return arbo_set_comment(it_at(f, 0), "another comment");
 	case MOVE:
 		/* `c 1` goes into the `elif` branch, which has no line. */
 		return arbo_move(it_at(it_at(it_at(f, 2), 0), 0),
 				 it_at(stmt, 1), NULL);
-	case 16:
+	case 14:
 		return arbo_set_expr(it_at(stmt, 1), "${B} && ${X} > 1");
 	default:
 		return arbo_add_value(f, it_at(f, 0), "\"if\"", NULL, 0, NULL);
@@ -4055,11 +4119,7 @@ static void nomem_edit(void)
 	check(arbo_quote("a \"b\"", &sb) == ARBO_ENOMEM && !sb.len);
 	test_fail_alloc(0);
 
-	/*
-	 * A simplification can stop in the middle. Then the tree is sound
-	 * and means the same. The lists are long, so that a move needs
-	 * memory.
-	 */
+	/* A text with long lists, where arbo_simplify() makes every change. */
 	arbo_release(&t);
 	check(!bazo_sbuf_addstr(&text, "if ${A}\n"));
 	add_values(&text, "x", 17);
@@ -4141,21 +4201,21 @@ static void file(void)
 	check(arbo_parse_file(&t, "test-arbo.missing", &msg) == ARBO_ENOENT);
 	check(!msg.len && same(&t, "a.b=[1][2]\n") && t.nr_files == 1);
 
-	make("c 3\nd 'x'\n");
+	make("c 3\nd \"x\n");
 	check(arbo_parse_file(&t, "test-arbo.tmp", &msg) == ARBO_EDATA);
-	check(said(&msg, "test-arbo.tmp:2: \"'\" is not a quote; write '\"' "
-		   "for quotes, or \"\\'\" for the character"));
+	check(said(&msg, "test-arbo.tmp:2: '\"' without the closing '\"'"));
 	check(same(&t, "a.b=[1][2]\n") && t.nr_files == 1);
 	arbo_release(&t);
 
 	/* Read a file, change it and write it. */
-	make("# old\r\n\r\n\r\nprogram.edit {\r\n  sources   a.c # c\r\n}");
+	make("# old\r\n\r\n\r\nprogram.edit {\r\n  #c \r\n"
+	     "  sources   a.c\r\n}");
 	check(!arbo_parse_file(&t, "test-arbo.tmp", &msg));
 	check(!arbo_add_text(it_at(file_at(&t, 0), 2), NULL, "help", "x\ny",
 			     NULL));
 	check(!arbo_write_file(file_at(&t, 0), "test-arbo.tmp"));
 	check(!bazo_read_file("test-arbo.tmp", &sb));
-	check(!strcmp(sb.buf, "# old\n\nprogram.edit {\n\tsources a.c # c\n"
+	check(!strcmp(sb.buf, "# old\n\nprogram.edit {\n\t#c\n\tsources a.c\n"
 		      "\thelp\n\t\t| x\n\t\t| y\n}\n"));
 	/* The file that is written gives the same tree. */
 	check(!arbo_parse_file(&t2, "test-arbo.tmp", &msg) &&

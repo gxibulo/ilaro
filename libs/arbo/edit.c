@@ -218,7 +218,7 @@ int arbo_add_comment(struct arbo_item *parent, struct arbo_item *before,
 	err = arbo_item_add(parent, before, ARBO_COMMENT, NULL, 0, &it);
 	if (err)
 		return err;
-	err = arbo_item_set_comment(it, 0, text, strlen(text), 0);
+	err = arbo_item_set_comment(it, text, strlen(text), 0);
 	if (err) {
 		arbo_item_remove(it);
 		return err;
@@ -277,30 +277,9 @@ int arbo_set_expr(struct arbo_item *branch, const char *expr)
 
 int arbo_set_comment(struct arbo_item *item, const char *text)
 {
-	if (!item || (text && strchr(text, '\n')))
+	if (!item || item->kind != ARBO_COMMENT || !text || strchr(text, '\n'))
 		return ARBO_EINVAL;
-	switch (item->kind) {
-	case ARBO_COMMENT:
-		/* A comment line always has its text. */
-		if (!text)
-			return ARBO_EINVAL;
-		break;
-	case ARBO_VALUE:
-	case ARBO_BLOCK:
-	case ARBO_BRANCH:
-		break;
-	default:
-		return ARBO_EINVAL;
-	}
-	return arbo_item_set_comment(item, 0, text, text ? strlen(text) : 0, 0);
-}
-
-int arbo_set_end_comment(struct arbo_item *item, const char *text)
-{
-	if (!item || (item->kind != ARBO_BLOCK && item->kind != ARBO_IF) ||
-	    (text && strchr(text, '\n')))
-		return ARBO_EINVAL;
-	return arbo_item_set_comment(item, 1, text, text ? strlen(text) : 0, 0);
+	return arbo_item_set_comment(item, text, strlen(text), 0);
 }
 
 /* The largest number of `if` statements inside each other in an item. */

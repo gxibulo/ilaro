@@ -95,21 +95,10 @@ static const char *skip(const char *s, const char *end)
 	return s;
 }
 
-/*
- * Is the rest of the line empty, or a comment? A comment needs a space or
- * a tab before its '#'. *comment gets the '#', or NULL.
- */
-static int tail(const char *s, const char *end, const char **comment)
+/* Does a lookup start at s? Only `${` starts one: another `$` is text. */
+static int is_lookup(const char *s, const char *end)
 {
-	const char *q = skip(s, end);
-
-	*comment = NULL;
-	if (q == end)
-		return 1;
-	if (*q != '#' || q == s)
-		return 0;
-	*comment = q;
-	return 1;
+	return end - s >= 2 && s[0] == '$' && s[1] == '{';
 }
 
 /* The text for a byte in a message. buf has 12 bytes. */
@@ -150,6 +139,22 @@ static int error(struct parser *p, const char *fmt, ...)
 	err = arbo_verror(p->msg, p->file, p->lineno, fmt, ap);
 	va_end(ap);
 	return err;
+}
+
+/*
+ * Check that the line ends after `what`: s points after it. Only spaces
+ * and tabs can follow, also no comment.
+ */
+static int line_ends(struct parser *p, const char *s, const char *end,
+		     const char *what)
+{
+	s = skip(s, end);
+	if (s == end)
+		return 0;
+	if (*s == '#')
+		return error(p, "a comment cannot follow %s; write it on a "
+			     "line of its own", what);
+	return error(p, "nothing can follow %s", what);
 }
 
 /* Make room for the parts of a line of n bytes, and drop the old parts. */
@@ -226,8 +231,9 @@ static void add_expr(struct parser *p, const char *s, size_t n)
 }
 
 /*
- * Parse `\` and the character after it. *sp points to the `\` and moves
- * after the character, and *c gets the byte that the two stand for.
+ * Parse `\` and the character after it, in quotes. *sp points to the `\`
+ * and moves after the character, and *c gets the byte that the two stand
+ * for.
  */
 static int escape(struct parser *p, const char **sp, const char *end, char *c)
 {
@@ -253,20 +259,16 @@ static int escape(struct parser *p, const char **sp, const char *end, char *c)
 
 /*
  * Parse `${name}` and add it to the word whose first piece has the number
- * `first`. *sp points to the `$` and moves after the `}`.
+ * `first`. *sp points to the `${` and moves after the `}`.
  */
 static int lookup(struct parser *p, size_t first, const char **sp,
 		  const char *end)
 {
-	const char *s = *sp + 1;
-	const char *name;
+	const char *s = *sp + 2;
+	const char *name = s;
 	const char *level;
 	char tmp[12];
 
-	if (s == end || *s != '{')
-		return error(p, "'$' needs '{' after it; write '\\$' for a "
-			     "dollar sign");
-	name = ++s;
 	for (;;) {
 		level = s;
 		while (s < end && is_plain(*s))
@@ -305,7 +307,7 @@ static int quoted(struct parser *p, size_t first, const char **sp,
 
 	for (;;) {
 		q = s;
-		while (q < end && *q != '"' && *q != '\\' && *q != '$')
+		while (q < end && *q != '"' && *q != '\\' && !is_lookup(q, end))
 			q++;
 		if (q > s)
 			add_text(p, first, s, (size_t)(q - s));
@@ -330,41 +332,30 @@ static int quoted(struct parser *p, size_t first, const char **sp,
 
 /*
  * Parse a word of a value line. *sp points to its first character and
- * moves to the space or the tab after it, or to the end of the line.
+ * moves to the space or the tab after it, or to the end of the line. Only
+ * `"` and `${` are special in a word: every other character is text.
  */
 static int word(struct parser *p, const char **sp, const char *end)
 {
 	size_t first = p->nr_pieces;
 	const char *s = *sp;
+	const char *q;
 	int quotes = 0;
 	int err = 0;
-	char c;
 
 	while (!err && s < end && !is_space(*s)) {
-		switch (*s) {
-		case '"':
+		if (*s == '"') {
 			quotes = 1;
 			err = quoted(p, first, &s, end);
-			break;
-		case '\\':
-			err = escape(p, &s, end, &c);
-			if (!err)
-				add_text(p, first, &c, 1);
-			break;
-		case '$':
+		} else if (is_lookup(s, end)) {
 			err = lookup(p, first, &s, end);
-			break;
-		case '\'':
-			err = error(p, "\"'\" is not a quote; write '\"' for "
-				    "quotes, or \"\\'\" for the character");
-			break;
-		case '{':
-		case '}':
-			err = error(p, "'%c' in a word needs quotes", *s);
-			break;
-		default:
-			add_text(p, first, s, 1);
-			s++;
+		} else {
+			/* Text, up to the next special character. */
+			for (q = s + 1; q < end && !is_space(*q) && *q != '"' &&
+					!is_lookup(q, end); q++)
+				;
+			add_text(p, first, s, (size_t)(q - s));
+			s = q;
 		}
 	}
 	if (err)
@@ -401,8 +392,8 @@ static int parse_name(struct parser *p, const char **sp, const char *end,
 			*plain = 0;
 			s++;
 			while (s < end && *s != '"') {
-				if (*s == '$')
-					return error(p, "'$' in a name needs "
+				if (is_lookup(s, end))
+					return error(p, "'${' in a name needs "
 						     "'\\' before it");
 				c = *s;
 				if (c != '\\')
@@ -467,28 +458,6 @@ static int add_item(struct parser *p, enum arbo_kind kind,
 	return 0;
 }
 
-/*
- * Keep the comment that starts at `s` as a comment of the item. s points
- * to the `#`, or it is NULL when the line has no comment. One space after
- * the `#` and the spaces at the end are not part of the text.
- */
-static int keep_comment(struct arbo_item *it, int at_end, const char *s,
-			const char *end)
-{
-	int tight;
-
-	if (!s)
-		return 0;
-	s++;
-	tight = s < end && *s != ' ';
-	if (!tight && s < end)
-		s++;
-	while (end > s && is_space(end[-1]))
-		end--;
-	return arbo_item_set_comment(it, at_end, s, (size_t)(end - s),
-				     tight && end > s);
-}
-
 /* Give the value line without words its text lines, or no words. */
 static int flush(struct parser *p)
 {
@@ -535,16 +504,24 @@ static int blank_line(struct parser *p)
 	return add_item(p, ARBO_BLANK, NULL, 0, &it);
 }
 
-/* A comment line: s points to the `#`. */
+/*
+ * A comment line: s points to the `#`. One space after the `#` is not a
+ * part of the text.
+ */
 static int comment_line(struct parser *p, const char *s, const char *end)
 {
 	struct arbo_item *it;
+	int tight;
 	int err;
 
 	err = add_item(p, ARBO_COMMENT, NULL, 0, &it);
 	if (err)
 		return err;
-	return keep_comment(it, 0, s, end);
+	s++;
+	tight = s < end && *s != ' ';
+	if (!tight && s < end)
+		s++;
+	return arbo_item_set_comment(it, s, (size_t)(end - s), tight);
 }
 
 /* Remember the line that opens a block or an `if`. */
@@ -559,18 +536,14 @@ static int push(struct parser *p)
 	return 0;
 }
 
-/*
- * A block line `name {`: the levels of the name are the pieces, and
- * `comment` is the comment after the `{`, or NULL.
- */
-static int open_block(struct parser *p, const char *comment, const char *end)
+/* A block line `name {`: the levels of the name are the pieces. */
+static int open_block(struct parser *p)
 {
 	struct arbo_item *it;
 	int err;
 
 	if ((err = push(p)) ||
-	    (err = add_item(p, ARBO_BLOCK, p->pieces, p->nr_pieces, &it)) ||
-	    (err = keep_comment(it, 0, comment, end)))
+	    (err = add_item(p, ARBO_BLOCK, p->pieces, p->nr_pieces, &it)))
 		return err;
 	p->cur = it;
 	return 0;
@@ -579,12 +552,12 @@ static int open_block(struct parser *p, const char *comment, const char *end)
 /* A `}` line: s points after the `}`. */
 static int close_block(struct parser *p, const char *s, const char *end)
 {
-	const char *comment;
 	struct arbo_item *it;
 	int err;
 
-	if (!tail(s, end, &comment))
-		return error(p, "only a comment can follow '}'");
+	err = line_ends(p, s, end, "'}'");
+	if (err)
+		return err;
 	for (it = p->cur; it != p->base && it->kind != ARBO_BLOCK;
 	     it = it->parent)
 		;
@@ -593,9 +566,6 @@ static int close_block(struct parser *p, const char *s, const char *end)
 	if (it != p->cur)
 		return error(p, "'}' before the 'endif' of the 'if' of line %"
 			     PRIuMAX, (uintmax_t)p->opened[p->nr_opened - 1]);
-	err = keep_comment(it, 1, comment, end);
-	if (err)
-		return err;
 	p->cur = it->parent;
 	p->nr_opened--;
 	return 0;
@@ -706,7 +676,7 @@ static int primary(struct parser *p, const char **sp, const char *end,
 		return 0;
 	}
 
-	if (s < end && *s == '$') {
+	if (is_lookup(s, end)) {
 		lone = 1;
 		err = lookup(p, first, &s, end);
 	} else if (s < end && *s == '"') {
@@ -877,26 +847,28 @@ static int expression(struct parser *p, const char **sp, const char *end,
 
 /*
  * Parse the expression of an `if` or `elif` line: s points after the
- * keyword. *root gets the number of its top node, and *comment the
- * comment after the expression, or NULL.
+ * keyword. The expression runs to the end of the line. *root gets the
+ * number of its top node.
  */
 static int condition(struct parser *p, const char *s, const char *end,
-		     size_t *root, const char **comment)
+		     size_t *root)
 {
 	char tmp[12];
 	int err;
 
 	err = expression(p, &s, end, root);
-	if (err || tail(s, end, comment))
+	if (err)
 		return err;
 	s = skip(s, end);
+	if (s == end)
+		return 0;
 	if (*s == '=')
 		return error(p, "'=' is not an operator; write '==' for "
 			     "numbers, or 'eq' for text");
 	if (*s == ')')
 		return error(p, "')' without '('");
 	if (*s == '#')
-		return error(p, "a comment needs a space before '#'");
+		return line_ends(p, s, end, "a condition");
 	return error(p, "unexpected %s in the condition", show(*s, tmp));
 }
 
@@ -949,11 +921,9 @@ static int make_cond(struct parser *p, size_t root, struct arbo_cond *out)
 
 /*
  * Add a branch to an `if`, with the expression that was parsed last. root
- * is the number of its top node, or NONE for `else`. `comment` is the
- * comment at the end of the line, or NULL.
+ * is the number of its top node, or NONE for `else`.
  */
-static int add_branch(struct parser *p, struct arbo_item *stmt, size_t root,
-		      const char *comment, const char *end)
+static int add_branch(struct parser *p, struct arbo_item *stmt, size_t root)
 {
 	struct arbo_cond cond = { NULL, NULL, NULL };
 	struct arbo_item *it;
@@ -970,13 +940,12 @@ static int add_branch(struct parser *p, struct arbo_item *stmt, size_t root,
 	if (p->numbered)
 		it->lineno = p->lineno;
 	p->cur = it;
-	return keep_comment(it, 0, comment, end);
+	return 0;
 }
 
 /* An `if` line: s points after the keyword. */
 static int open_if(struct parser *p, const char *s, const char *end)
 {
-	const char *comment;
 	struct arbo_item *stmt;
 	size_t root;
 	int err;
@@ -984,12 +953,12 @@ static int open_if(struct parser *p, const char *s, const char *end)
 	if (p->depth >= ARBO_MAX_DEPTH)
 		return error(p, "more than %d 'if' statements inside each "
 			     "other", ARBO_MAX_DEPTH);
-	if ((err = condition(p, s, end, &root, &comment)) ||
+	if ((err = condition(p, s, end, &root)) ||
 	    (err = push(p)) ||
 	    (err = add_item(p, ARBO_IF, NULL, 0, &stmt)))
 		return err;
 	p->depth++;
-	return add_branch(p, stmt, root, comment, end);
+	return add_branch(p, stmt, root);
 }
 
 /*
@@ -1019,7 +988,6 @@ static int next_branch(struct parser *p, const char *s, const char *end,
 		       int is_elif)
 {
 	const char *keyword = is_elif ? "elif" : "else";
-	const char *comment = NULL;
 	struct arbo_item *stmt = NULL;
 	size_t root = NONE;
 	const char *q;
@@ -1031,31 +999,28 @@ static int next_branch(struct parser *p, const char *s, const char *end,
 	if (!arbo_last(stmt)->expr)
 		return error(p, "'%s' after 'else'", keyword);
 	if (is_elif) {
-		err = condition(p, s, end, &root, &comment);
-		if (err)
-			return err;
-	} else if (!tail(s, end, &comment)) {
+		err = condition(p, s, end, &root);
+	} else {
 		q = skip(s, end);
 		if (end - q >= 2 && q[0] == 'i' && q[1] == 'f' &&
 		    (end - q == 2 || !is_plain(q[2])))
 			return error(p, "'else if' is not a keyword; write "
 				     "'elif'");
-		return error(p, "only a comment can follow 'else'");
+		err = line_ends(p, s, end, "'else'");
 	}
-	return add_branch(p, stmt, root, comment, end);
+	if (err)
+		return err;
+	return add_branch(p, stmt, root);
 }
 
 /* An `endif` line: s points after the keyword. */
 static int close_if(struct parser *p, const char *s, const char *end)
 {
-	const char *comment;
 	struct arbo_item *stmt = NULL;
 	int err;
 
-	if (!tail(s, end, &comment))
-		return error(p, "only a comment can follow 'endif'");
-	if ((err = find_if(p, "endif", &stmt)) ||
-	    (err = keep_comment(stmt, 1, comment, end)))
+	if ((err = line_ends(p, s, end, "'endif'")) ||
+	    (err = find_if(p, "endif", &stmt)))
 		return err;
 	p->cur = stmt->parent;
 	p->nr_opened--;
@@ -1065,11 +1030,10 @@ static int close_if(struct parser *p, const char *s, const char *end)
 
 /*
  * A value line: the levels of its name are the pieces, and s points after
- * the name.
+ * the name. The rest of the line is the words.
  */
 static int value_line(struct parser *p, const char *s, const char *end)
 {
-	const char *comment;
 	struct arbo_item *it;
 	const char *q;
 	char tmp[12];
@@ -1082,9 +1046,9 @@ static int value_line(struct parser *p, const char *s, const char *end)
 	p->len = 0;
 	p->nr_pieces = 0;
 	for (;;) {
-		if (tail(s, end, &comment))
-			break;
 		q = skip(s, end);
+		if (q == end)
+			break;
 		if (q == s)
 			return error(p, "unexpected %s after the name; a "
 				     "space, a tab or '{' follows a name",
@@ -1094,9 +1058,6 @@ static int value_line(struct parser *p, const char *s, const char *end)
 		if (err)
 			return err;
 	}
-	err = keep_comment(it, 0, comment, end);
-	if (err)
-		return err;
 	if (p->nr_pieces)
 		return arbo_item_set_pieces(it, p->pieces, p->nr_pieces);
 	/* No words: text lines can follow. */
@@ -1110,7 +1071,6 @@ static int value_line(struct parser *p, const char *s, const char *end)
 static int parse_line(struct parser *p, const char *s, size_t len)
 {
 	const char *end = s + len;
-	const char *comment;
 	const char *keyword;
 	const char *q;
 	int plain;
@@ -1151,9 +1111,12 @@ static int parse_line(struct parser *p, const char *s, size_t len)
 	}
 	q = skip(s, end);
 	if (q < end && *q == '{') {
-		if (!tail(q + 1, end, &comment))
-			return error(p, "only a comment can follow '{'");
-		return open_block(p, comment, end);
+		/* `name {` alone is a block. */
+		if (skip(q + 1, end) == end)
+			return open_block(p);
+		/* Right after a name, `{` cannot start a word. */
+		if (q == s)
+			return line_ends(p, q + 1, end, "'{'");
 	}
 	return value_line(p, s, end);
 }
@@ -1317,7 +1280,7 @@ int arbo_scan_expr(const char *expr, struct arbo_cond *out)
 	err = reserve(&p, (size_t)(end - s));
 	if (!err)
 		err = expression(&p, &s, end, &root);
-	/* Nothing follows the expression, also no comment. */
+	/* Nothing follows the expression. */
 	if (!err && skip(s, end) != end)
 		err = ARBO_EDATA;
 	if (!err)

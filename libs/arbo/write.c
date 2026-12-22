@@ -15,34 +15,24 @@ static int put_indent(struct bazo_sbuf *sb, size_t depth)
 	return err;
 }
 
-/* Write a comment: `#`, and the text after one space. */
-static int put_comment(struct bazo_sbuf *sb, const char *text, int tight)
+/* Write a comment line: `#`, and the text after one space. */
+static int put_comment(struct bazo_sbuf *sb, const struct arbo_item *it)
 {
 	int err = bazo_sbuf_addch(sb, '#');
 
-	if (!err && *text && !tight)
+	if (!err && *it->comment && !(it->flags & ARBO_ITEM_TIGHT))
 		err = bazo_sbuf_addch(sb, ' ');
 	if (!err)
-		err = bazo_sbuf_addstr(sb, text);
-	return err;
-}
-
-/* Write the end of a line: its comment, if it has one, and the newline. */
-static int put_end(struct bazo_sbuf *sb, const char *comment, int tight)
-{
-	int err = 0;
-
-	if (comment) {
-		err = bazo_sbuf_addch(sb, ' ');
-		if (!err)
-			err = put_comment(sb, comment, tight);
-	}
+		err = bazo_sbuf_addstr(sb, it->comment);
 	if (!err)
 		err = bazo_sbuf_addch(sb, '\n');
 	return err;
 }
 
-/* Write text as it is written between quotes. */
+/*
+ * Write text as it is written between quotes. The text has a 0 byte after
+ * its len bytes.
+ */
 static int put_quoted(struct bazo_sbuf *sb, const char *s, size_t len)
 {
 	size_t start = 0;
@@ -51,7 +41,7 @@ static int put_quoted(struct bazo_sbuf *sb, const char *s, size_t len)
 	int err = 0;
 
 	for (i = 0; !err && i < len; i++) {
-		c = arbo_escape(s[i]);
+		c = arbo_escape(s[i], s[i + 1]);
 		if (!c)
 			continue;
 		if ((err = bazo_sbuf_add(sb, s + start, i - start)) ||
@@ -78,15 +68,14 @@ int arbo_quote(const char *text, struct bazo_sbuf *sb)
 }
 
 /*
- * Can the text be a part of a word without quotes? `first` tells that it
- * is the start of the word, where `#` starts a comment.
+ * Can the text be a part of a word without quotes? Quotes are needed for
+ * a space, a tab, a line end, `"` and `${`. The text has a 0 byte after
+ * its len bytes.
  */
-static int is_bare(const char *s, size_t len, int first)
+static int is_bare(const char *s, size_t len)
 {
 	size_t i;
 
-	if (first && len && s[0] == '#')
-		return 0;
 	for (i = 0; i < len; i++) {
 		switch (s[i]) {
 		case ' ':
@@ -94,12 +83,11 @@ static int is_bare(const char *s, size_t len, int first)
 		case '\n':
 		case '\r':
 		case '"':
-		case '\\':
-		case '$':
-		case '\'':
-		case '{':
-		case '}':
 			return 0;
+		case '$':
+			if (s[i + 1] == '{')
+				return 0;
+			break;
 		default:
 			break;
 		}
@@ -107,20 +95,21 @@ static int is_bare(const char *s, size_t len, int first)
 	return 1;
 }
 
-/* Write a word, which has n pieces. */
+/* Write a word, which has n pieces. With `quotes`, it is in quotes. */
 static int put_word(struct bazo_sbuf *sb, const struct arbo_piece *pc,
-		    size_t n)
+		    size_t n, int quotes)
 {
-	int quotes = (pc[0].flags & ARBO_PIECE_QUOTED) != 0;
 	size_t len = 0;
 	size_t i;
 	int err = 0;
 
+	if (pc[0].flags & ARBO_PIECE_QUOTED)
+		quotes = 1;
 	for (i = 0; i < n; i++) {
 		if (pc[i].flags & ARBO_PIECE_LOOKUP)
 			continue;
 		len += pc[i].len;
-		if (!is_bare(pc[i].s, pc[i].len, i == 0))
+		if (!is_bare(pc[i].s, pc[i].len))
 			quotes = 1;
 	}
 	/*
@@ -194,12 +183,24 @@ static int put_text(struct bazo_sbuf *sb, const struct arbo_piece *pc,
 	}
 }
 
+/*
+ * Is the value the one word `{`? Then the word needs quotes: `name {` is
+ * the start of a block.
+ */
+static int is_brace(const struct arbo_item *it)
+{
+	const struct arbo_piece *pc = it->pieces;
+
+	/* The name of a lookup has no `{`, so the piece is text. */
+	return it->nr_pieces == 1 && pc->len == 1 && pc->s[0] == '{';
+}
+
 /* Write a value line, with its text lines. */
 static int put_value(struct bazo_sbuf *sb, const struct arbo_item *it,
 		     size_t depth)
 {
 	const struct arbo_piece *pc = it->pieces;
-	int tight = (it->flags & ARBO_ITEM_TIGHT) != 0;
+	int quotes = is_brace(it);
 	size_t i;
 	size_t n;
 	int err;
@@ -208,7 +209,7 @@ static int put_value(struct bazo_sbuf *sb, const struct arbo_item *it,
 	if (err)
 		return err;
 	if (has_text_lines(it)) {
-		err = put_end(sb, it->comment, tight);
+		err = bazo_sbuf_addch(sb, '\n');
 		if (!err)
 			err = put_text(sb, pc, depth + 1);
 		return err;
@@ -219,10 +220,10 @@ static int put_value(struct bazo_sbuf *sb, const struct arbo_item *it,
 			    !(pc[i + n].flags & ARBO_PIECE_WORD); n++)
 			;
 		if ((err = bazo_sbuf_addch(sb, ' ')) ||
-		    (err = put_word(sb, pc + i, n)))
+		    (err = put_word(sb, pc + i, n, quotes)))
 			return err;
 	}
-	return put_end(sb, it->comment, tight);
+	return bazo_sbuf_addch(sb, '\n');
 }
 
 /*
@@ -245,7 +246,6 @@ static int is_shown(const struct arbo_item *it)
 static int put_open(struct bazo_sbuf *sb, const struct arbo_item *it,
 		    const struct arbo_item *top, size_t depth)
 {
-	int tight = (it->flags & ARBO_ITEM_TIGHT) != 0;
 	int err;
 
 	switch (it->kind) {
@@ -265,12 +265,15 @@ static int put_open(struct bazo_sbuf *sb, const struct arbo_item *it,
 	switch (it->kind) {
 	case ARBO_VALUE:
 		return put_value(sb, it, depth);
+	case ARBO_COMMENT:
+		return put_comment(sb, it);
 	case ARBO_BLOCK:
 		if ((err = bazo_sbuf_addstr(sb, it->name)) ||
 		    (err = bazo_sbuf_addstr(sb, " {")))
 			return err;
 		break;
-	case ARBO_BRANCH:
+	default:
+		/* A branch. */
 		err = bazo_sbuf_addstr(sb, !it->expr ? "else" :
 				       arbo_prev(it) ? "elif " : "if ");
 		if (!err && it->expr)
@@ -278,14 +281,8 @@ static int put_open(struct bazo_sbuf *sb, const struct arbo_item *it,
 		if (err)
 			return err;
 		break;
-	default:
-		/* A comment line. */
-		err = put_comment(sb, it->comment ? it->comment : "", tight);
-		if (!err)
-			err = bazo_sbuf_addch(sb, '\n');
-		return err;
 	}
-	return put_end(sb, it->comment, tight);
+	return bazo_sbuf_addch(sb, '\n');
 }
 
 /* Write the last line of a block or of an `if` statement. */
@@ -297,11 +294,10 @@ static int put_close(struct bazo_sbuf *sb, const struct arbo_item *it,
 	if (it->kind != ARBO_BLOCK && it->kind != ARBO_IF)
 		return 0;
 	if ((err = put_indent(sb, depth)) ||
-	    (err = bazo_sbuf_addstr(sb, it->kind == ARBO_BLOCK ? "}" :
-							       "endif")))
+	    (err = bazo_sbuf_addstr(sb, it->kind == ARBO_BLOCK ? "}\n" :
+							       "endif\n")))
 		return err;
-	return put_end(sb, it->end_comment,
-		       (it->flags & ARBO_ITEM_END_TIGHT) != 0);
+	return 0;
 }
 
 /* Are the lines in the item one tab deeper than its own lines? */

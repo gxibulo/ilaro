@@ -138,12 +138,9 @@ enum arbo_kind {
  *               also when the word has only one line.
  * @expr:        In a branch: the expression of `if` or `elif`, as it is
  *               written to a file. NULL in `else` and in the other items.
- * @comment:     In a comment: its text. In a value, a block and a branch:
- *               the comment at the end of its first line, or NULL. The text
- *               is without `#`, without the space after it and without
- *               spaces at its end.
- * @end_comment: In a block: the comment after `}`. In an `if`: the comment
- *               after `endif`. NULL when there is none.
+ * @comment:     In a comment: its text, without `#`, without the space
+ *               after it and without spaces at its end. NULL in the other
+ *               items.
  * @lineno:      Number of the line in the text that was parsed. The first
  *               line is 1. 0 in an item that a program added.
  * @pieces:      For arbo: the words as they are written.
@@ -152,7 +149,7 @@ enum arbo_kind {
  * @mem:         For arbo: the memory of @words, or of @expr.
  * @key:         For arbo: the place of the item in its list. An item has a
  *               smaller key than the items after it.
- * @flags:       For arbo: how the comments are written.
+ * @flags:       For arbo: how a comment is written.
  *
  * A file, a block and a branch hold items. A value with a condition around
  * it counts only when an evaluation says so, also when it has @words.
@@ -177,7 +174,6 @@ struct arbo_item {
 	int is_text;
 	const char *expr;
 	const char *comment;
-	const char *end_comment;
 	size_t lineno;
 	struct arbo_piece *pieces;
 	size_t nr_pieces;
@@ -678,31 +674,14 @@ int arbo_set_expr(struct arbo_item *branch, const char *expr)
 	BAZO_MUST_CHECK;
 
 /**
- * arbo_set_comment() - Set the comment of an item.
- * @item: A comment, a value line, a block or a branch. On an error, it
- *        does not change.
- * @text: The text, as in arbo_add_comment(). NULL removes the comment of
- *        a value line, a block or a branch.
+ * arbo_set_comment() - Change the text of a comment line.
+ * @item: The comment line. On an error, it does not change.
+ * @text: The new text, as in arbo_add_comment().
  *
- * In a comment line, it changes the text. In the other items, it sets the
- * comment at the end of the first line: after the words of a value line,
- * after `{`, or after `if EXPR`, `elif EXPR` or `else`.
- *
- * Return: 0, ARBO_EINVAL when @item cannot have this comment or @text has a
+ * Return: 0, ARBO_EINVAL when @item is not a comment line or @text has a
  * newline, or ARBO_ENOMEM.
  */
 int arbo_set_comment(struct arbo_item *item, const char *text)
-	BAZO_MUST_CHECK;
-
-/**
- * arbo_set_end_comment() - Set the comment after `}` or `endif`.
- * @item: A block or an `if` statement. On an error, it does not change.
- * @text: The text, as in arbo_add_comment(). NULL removes the comment.
- *
- * Return: 0, ARBO_EINVAL when @item is not a block or an `if` statement or
- * @text has a newline, or ARBO_ENOMEM.
- */
-int arbo_set_end_comment(struct arbo_item *item, const char *text)
 	BAZO_MUST_CHECK;
 
 /**
@@ -761,9 +740,8 @@ int arbo_remove(struct arbo *t, struct arbo_item *item) BAZO_MUST_CHECK;
  *   two stops this, because a lookup can depend on its block.
  * - Two blocks in a row with the same name become one.
  *
- * An item that has a comment at the end of one of its lines stays as it
- * is, so no comment is lost. Two items are in a row when no line is
- * between them, also no comment and no empty line.
+ * Two items are in a row when no line is between them, also no comment
+ * and no empty line.
  *
  * It assumes that an expression has the same value at every line of one
  * block. This holds when the value of a name depends only on the name and
@@ -813,9 +791,10 @@ int arbo_write_file(const struct arbo_item *file, const char *path)
  * @text: The text.
  * @sb:   The buffer. On an error, it does not change.
  *
- * Writes `"`, @text with `\` before `"`, `\` and `$`, and `"`. A newline,
- * a carriage return and a tab are written as `\n`, `\r` and `\t`. Use it
- * for text in an expression, or in a line for arbo_parse_items().
+ * Writes `"`, @text and `"`. In @text, `"`, `\` and the `$` of `${` get
+ * `\` before them. A newline, a carriage return and a tab are written as
+ * `\n`, `\r` and `\t`. Use it for text in an expression, or in a line for
+ * arbo_parse_items().
  *
  * Return: 0, or ARBO_ENOMEM.
  */

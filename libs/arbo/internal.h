@@ -120,16 +120,10 @@ struct arbo_name {
 };
 
 /**
- * define ARBO_ITEM_TIGHT - Flag of an item: @comment is written without a
- * space after `#`.
- */
-#define ARBO_ITEM_TIGHT 1u
-
-/**
- * define ARBO_ITEM_END_TIGHT - Flag of an item: @end_comment is written
+ * define ARBO_ITEM_TIGHT - Flag of a comment line: its text is written
  * without a space after `#`.
  */
-#define ARBO_ITEM_END_TIGHT 2u
+#define ARBO_ITEM_TIGHT 1u
 
 /**
  * arbo_file_add() - Add a file without items to a tree.
@@ -206,16 +200,15 @@ int arbo_item_set_pieces(struct arbo_item *item,
 	BAZO_MUST_CHECK;
 
 /**
- * arbo_item_set_comment() - Set a comment of an item.
- * @item:  The item.
- * @end:   0 for @comment, 1 for @end_comment.
- * @text:  The text, or NULL for no comment. The item gets a copy.
+ * arbo_item_set_comment() - Set the text of a comment line.
+ * @item:  The comment line.
+ * @text:  The text. The item gets a copy, without the spaces at the end.
  * @len:   Number of bytes in @text.
- * @tight: 1 when the comment is written without a space after `#`.
+ * @tight: 1 when the text is written without a space after `#`.
  *
  * Return: 0, or ARBO_ENOMEM. Then @item does not change.
  */
-int arbo_item_set_comment(struct arbo_item *item, int end, const char *text,
+int arbo_item_set_comment(struct arbo_item *item, const char *text,
 			  size_t len, int tight) BAZO_MUST_CHECK;
 
 /**
@@ -289,13 +282,14 @@ void arbo_item_move(struct arbo_item *item, struct arbo_item *to,
 
 /**
  * arbo_escape() - Tell how a byte is written in quotes.
- * @c: The byte.
+ * @c:    The byte.
+ * @next: The byte after it, or 0 at the end of the text.
  *
  * Return: the character that is written after `\`, or 0 for a byte that
- * is written as it is: `"`, `\` and `$` give themselves, a newline gives
- * `n`, a carriage return `r` and a tab `t`.
+ * is written as it is. `"` and `\` give themselves, and so does `$` when
+ * @next is `{`. A newline gives `n`, a carriage return `r` and a tab `t`.
  */
-char arbo_escape(char c);
+char arbo_escape(char c, char next);
 
 /**
  * arbo_verror() - Write the message of an error.

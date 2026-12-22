@@ -103,7 +103,6 @@ static void free_nodes(struct arbo_node *top)
 static void free_item(struct arbo_item *it)
 {
 	free((char *)it->comment);
-	free((char *)it->end_comment);
 	free(it->mem);
 	free(it);
 }
@@ -599,13 +598,15 @@ static int is_plain(char c)
 	       (c >= '0' && c <= '9') || c == '_' || c == '-';
 }
 
-char arbo_escape(char c)
+char arbo_escape(char c, char next)
 {
 	switch (c) {
 	case '"':
 	case '\\':
-	case '$':
 		return c;
+	case '$':
+		/* Only `${` starts a lookup. */
+		return next == '{' ? c : 0;
 	case '\n':
 		return 'n';
 	case '\r':
@@ -649,7 +650,7 @@ static size_t level_len(const char *name, int quoted)
 	if (!quoted)
 		return strlen(name);
 	for (s = name; *s; s++)
-		len += arbo_escape(*s) ? 2 : 1;
+		len += arbo_escape(s[0], s[1]) ? 2 : 1;
 	return len;
 }
 
@@ -665,7 +666,7 @@ static void level_put(char *dst, const char *name, int quoted)
 	}
 	*dst++ = '"';
 	for (s = name; *s; s++) {
-		c = arbo_escape(*s);
+		c = arbo_escape(s[0], s[1]);
 		if (c)
 			*dst++ = '\\';
 		*dst++ = c ? c : *s;
@@ -1110,30 +1111,26 @@ int arbo_item_set_pieces(struct arbo_item *it,
 	return 0;
 }
 
-int arbo_item_set_comment(struct arbo_item *it, int end, const char *text,
-			  size_t len, int tight)
+int arbo_item_set_comment(struct arbo_item *it, const char *text, size_t len,
+			  int tight)
 {
-	const char **field = end ? &it->end_comment : &it->comment;
-	unsigned flag = end ? ARBO_ITEM_END_TIGHT : ARBO_ITEM_TIGHT;
-	char *copy = NULL;
+	char *copy;
 
-	if (text) {
-		/* A file cannot keep spaces at the end of a line. */
-		while (len && (text[len - 1] == ' ' || text[len - 1] == '\t' ||
-			       text[len - 1] == '\r'))
-			len--;
-		copy = bazo_malloc(len + 1);
-		if (!copy)
-			return ARBO_ENOMEM;
-		memcpy(copy, text, len);
-		copy[len] = '\0';
-	}
-	free((char *)*field);
-	*field = copy;
-	if (copy && len && tight)
-		it->flags |= flag;
+	/* A file cannot keep spaces at the end of a line. */
+	while (len && (text[len - 1] == ' ' || text[len - 1] == '\t' ||
+		       text[len - 1] == '\r'))
+		len--;
+	copy = bazo_malloc(len + 1);
+	if (!copy)
+		return ARBO_ENOMEM;
+	memcpy(copy, text, len);
+	copy[len] = '\0';
+	free((char *)it->comment);
+	it->comment = copy;
+	if (tight)
+		it->flags |= ARBO_ITEM_TIGHT;
 	else
-		it->flags &= ~flag;
+		it->flags &= ~ARBO_ITEM_TIGHT;
 	return 0;
 }
 
@@ -1193,7 +1190,8 @@ static int level_byte(const char **sp, int quoted, char *c)
 		*sp = s + 1;
 		return 0;
 	}
-	if (!*s || *s == '$')
+	/* As in a file, `${` needs `\` before it. */
+	if (!*s || (s[0] == '$' && s[1] == '{'))
 		return -1;
 	if (*s != '\\') {
 		*c = *s;

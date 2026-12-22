@@ -5,24 +5,6 @@
 #include "arbo/internal.h"
 
 /*
- * Has the item no comment at the end of one of its lines? Only such an
- * item can go away: its comments have no other place.
- */
-static int no_comment(const struct arbo_item *it)
-{
-	const struct arbo_item *branch;
-
-	if (it->comment || it->end_comment)
-		return 0;
-	if (it->kind != ARBO_IF)
-		return 1;
-	ARBO_FOR_EACH_ITEM(branch, it)
-		if (branch->comment)
-			return 0;
-	return 1;
-}
-
-/*
  * Have the branches of two `if` statements the same expressions? The two
  * have the same number of branches.
  */
@@ -43,9 +25,9 @@ static int same_branches(const struct arbo_item *a, const struct arbo_item *b)
 
 /*
  * Is the `if` statement, which has one branch, in a branch with its own
- * expression? Then its lines count whenever they are reached. Only the
- * branches in the same block are checked: a lookup can depend on its
- * block.
+ * expression? Then its lines count whenever they are reached, so the
+ * statement goes away and its lines stay. Only the branches in the same
+ * block are checked: a lookup can depend on its block.
  */
 static int is_repeated(const struct arbo_item *stmt)
 {
@@ -65,15 +47,7 @@ static int is_repeated(const struct arbo_item *stmt)
  */
 static int is_joined(const struct arbo_item *prev, const struct arbo_item *it)
 {
-	if (!no_comment(it))
-		return 0;
 	return it->kind == ARBO_BLOCK || same_branches(prev, it);
-}
-
-/* Does the `if` statement go away, and do its lines stay? */
-static int is_dropped(const struct arbo_item *stmt)
-{
-	return no_comment(stmt) && is_repeated(stmt);
 }
 
 void arbo_simplify(struct arbo_item *item)
@@ -89,7 +63,7 @@ void arbo_simplify(struct arbo_item *item)
 		if (it->kind == ARBO_FILE || it->kind == ARBO_BLOCK ||
 		    it->kind == ARBO_BRANCH) {
 			/* The lines that leave an `if` can make a row. */
-			arbo_items_expand(it, is_dropped);
+			arbo_items_expand(it, is_repeated);
 			arbo_items_merge(it, is_joined);
 		}
 		x = arbo_first(it);
