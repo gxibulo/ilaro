@@ -1679,7 +1679,7 @@ static int ask(const char *text, const struct var *user, const char *name,
 	return ok;
 }
 
-/* The examples of the README: a config tool, a loop and a forced value. */
+/* A config tool: default values, a loop and a forced value. */
 static void config(void)
 {
 	static const char defaults[] =
@@ -1928,7 +1928,7 @@ static void default_lookup(void)
 	struct bazo_svec words = BAZO_SVEC_INIT;
 	int i;
 
-	/* The examples of the README. */
+	/* A value in a word, and `.` and `^` before a name. */
 	check(finds("flags -Wall -g\n"
 		    "dir src\n"
 		    "all ${flags}\n"
@@ -2594,7 +2594,10 @@ static void eval_node(void)
 	bazo_sbuf_release(&msg);
 }
 
-/* The example of the README. arbo_write() gives the same text. */
+/*
+ * A file with a block, conditions, lookups and text lines. arbo_write()
+ * gives the same text.
+ */
 static const char example[] =
 	"# The text editor of the project.\n"
 	"program.edit {\n"
@@ -2617,8 +2620,8 @@ static const char example[] =
 	"}\n";
 
 /*
- * The lookup function of the README: it gives the value of `os`, and
- * arbo searches the tree for the other names.
+ * A program with one value of its own: the function gives the value of
+ * `os`, and arbo searches the tree for the other names.
  */
 static int os_lookup(const struct arbo_ctx *ctx, const char *name,
 		     struct bazo_svec *value, void *data)
@@ -3186,7 +3189,7 @@ static int gives(const struct arbo *t, const struct var *user,
 	return ok;
 }
 
-/* A program makes a file: the example of the README. */
+/* A program makes a file from nothing. */
 static void build(void)
 {
 	static const char *const version[] = { "1.10" };
