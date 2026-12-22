@@ -23,6 +23,17 @@ x86_64-w64-mingw32-gcc -std=c99 -municode -Ilibs -o t/test.exe \
 	$(ls libs/bazo/*/*.c | grep -v -e '_posix\.c$' -e '/alloc/heap\.c$')
 ```
 
+`libs/bazo/path/path_win.c` calls no Windows function. So the path tests
+can run with the Windows rules on every system. These commands build the
+program with `path_win.c` instead of `path_posix.c`, and run the tests:
+
+```sh
+cc -std=c99 -Ilibs -o t/test-win t/*.c libs/arbo/*.c \
+	$(ls libs/bazo/*/*.c | grep -v -e '_win\.c$' -e '/path_posix\.c$' \
+		-e '/alloc/heap\.c$') libs/bazo/path/path_win.c
+t/test-win path
+```
+
 Without arguments, the program runs all tests. An argument selects a
 test, or all tests of a module of bazo or of arbo: `t/test sbuf/add`
 runs one test, `t/test sbuf` runs all `sbuf/` tests, and `t/test arbo`

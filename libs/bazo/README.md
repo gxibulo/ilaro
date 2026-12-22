@@ -11,6 +11,7 @@ its `.c` files and a README.
 | `io` | Text output and files, with UTF-8 paths on every system |
 | `list` | A doubly linked list, with the links inside its entries |
 | `os` | The start of the program: `bazo_main()` |
+| `path` | Functions for paths, which on Windows take `/` and `\` |
 | `sbuf` | A string buffer that grows |
 | `smap` | A hash map from a string to a pointer |
 | `svec` | An array of strings that grows |

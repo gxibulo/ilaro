@@ -42,6 +42,7 @@ void test_arbo(void);
 void test_error(void);
 void test_io(void);
 void test_list(void);
+void test_path(void);
 void test_sbuf(void);
 void test_smap(void);
 void test_svec(void);

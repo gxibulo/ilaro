@@ -61,6 +61,8 @@ the same name in capital letters, for example `BAZO_SBUF_INIT`.
   calls io. There are two exceptions. The error module of bazo writes
   its messages to stderr itself. The tests print their results with
   `printf()` and remove their files with `remove()`.
+- Only the path module of bazo looks for the separators in a path,
+  because Windows has two: `/` and `\`. Other code calls path.
 - The code works with bytes. It does not use `<ctype.h>`, because the
   results of `isalpha()` and the other functions depend on the locale.
 
