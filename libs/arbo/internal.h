@@ -148,6 +148,64 @@ int arbo_file_add(struct arbo *t, const char *name, struct arbo_item **out)
 void arbo_file_remove(struct arbo *t, struct arbo_item *file);
 
 /**
+ * arbo_include_add() - Add an `include` line, with a file without items.
+ * @parent: The file, the block or the branch that gets the line.
+ * @before: The item of @parent that the line goes before. NULL for the
+ *          end.
+ * @path:   The path in the line. NULL for an include of an evaluated tree:
+ *          the lines of its file are written in its place.
+ * @name:   Name of the file.
+ * @out:    Set to the file. Its @parent is the include.
+ *
+ * Return: 0, or ARBO_ENOMEM. Then the tree does not change.
+ */
+int arbo_include_add(struct arbo_item *parent, struct arbo_item *before,
+		     const struct arbo_piece *path, const char *name,
+		     struct arbo_item **out) BAZO_MUST_CHECK;
+
+/**
+ * arbo_include_name() - Get the name of the file next to another file.
+ * @file: The file with the `include` line.
+ * @path: The path in the line.
+ * @name: Gets the path from the directory of @file, in its normal form, or
+ *        @path when it is absolute. The old content is lost, also on an
+ *        error.
+ *
+ * Return: 0, or ARBO_ENOMEM.
+ */
+int arbo_include_name(const struct arbo_item *file, const char *path,
+		      struct bazo_sbuf *name) BAZO_MUST_CHECK;
+
+/**
+ * arbo_include_read() - Find and read the file of an `include` line.
+ * @file: The file with the line.
+ * @path: The path in the line.
+ * @dirs: Directories to search after the one of @file, and NULL at the end.
+ *        It may be NULL.
+ * @name: Gets the path of the file that was read, in its normal form. The
+ *        old content is lost, also on an error.
+ * @text: Gets the text of the file at its end.
+ *
+ * Return: 0, or the code of the error of the last file that was tried, for
+ * example ARBO_ENOENT.
+ */
+int arbo_include_read(const struct arbo_item *file, const char *path,
+		      const char *const *dirs, struct bazo_sbuf *name,
+		      struct bazo_sbuf *text) BAZO_MUST_CHECK;
+
+/**
+ * arbo_first_own() - Get the first item in an item, in the same file.
+ * @it: The item.
+ *
+ * Return: arbo_first(), but NULL for an include: its lines are in another
+ * file.
+ */
+static inline struct arbo_item *arbo_first_own(const struct arbo_item *it)
+{
+	return it->kind == ARBO_INCLUDE ? NULL : arbo_first(it);
+}
+
+/**
  * arbo_place_ok() - Check the place for a new item.
  * @parent: The item that gets the new item.
  * @before: The item that the new item goes before, or NULL.
@@ -164,7 +222,8 @@ int arbo_place_ok(const struct arbo_item *parent,
  *          branch: its `if` statement.
  * @before: The item of @parent that the new item goes before. NULL for
  *          the end.
- * @kind:   What the item is. Not ARBO_FILE.
+ * @kind:   What the item is. Not ARBO_FILE and not ARBO_INCLUDE: see
+ *          arbo_file_add() and arbo_include_add().
  * @levels: The levels of the name of a value or a block. NULL in the
  *          other items.
  * @nr:     Number of elements in @levels.
@@ -277,16 +336,29 @@ void arbo_items_merge(struct arbo_item *parent, arbo_same_fn *same);
  * @before: The item of @to that @item goes before. NULL for the end.
  *
  * The lines keep their nodes. The lines of the nodes are put in the new
- * order. In another file, the items get the @lineno 0. The call needs no
- * memory.
+ * order. In another file, the items get the @lineno 0, but not the items of
+ * an included file: they stay in their file. The call needs no memory.
  */
 void arbo_item_move(struct arbo_item *item, struct arbo_item *to,
 		    struct arbo_item *before);
 
 /**
+ * arbo_put_place() - Add the place of a line to a buffer: "file:line".
+ * @sb:     The buffer.
+ * @file:   The file with the line.
+ * @lineno: Number of the line, or 0: then the place is only "file".
+ *
+ * Return: 0, or ARBO_ENOMEM. Then @sb does not change.
+ */
+int arbo_put_place(struct bazo_sbuf *sb, const struct arbo_item *file,
+		   size_t lineno) BAZO_MUST_CHECK;
+
+/**
  * arbo_verror() - Write the message of an error.
- * @msg:    Gets "file:line: message" at its end, or NULL.
- * @file:   Name of the file, or NULL for a message without a place.
+ * @msg:    Gets "file:line: message" at its end, and for each `include`
+ *          that led to the file a line "  included from file:line". It may
+ *          be NULL.
+ * @file:   The file, or NULL for a message without a place.
  * @lineno: Number of the line, or 0: then the place is only "file".
  * @fmt:    printf() format of the message.
  * @ap:     Arguments for @fmt.
@@ -294,8 +366,8 @@ void arbo_item_move(struct arbo_item *item, struct arbo_item *to,
  * Return: ARBO_EDATA. ARBO_ENOMEM, or ARBO_EINVAL when vsnprintf() fails,
  * when the message cannot be written: then @msg does not change.
  */
-int arbo_verror(struct bazo_sbuf *msg, const char *file, size_t lineno,
-		const char *fmt, va_list ap) BAZO_PRINTF(4, 0);
+int arbo_verror(struct bazo_sbuf *msg, const struct arbo_item *file,
+		size_t lineno, const char *fmt, va_list ap) BAZO_PRINTF(4, 0);
 
 /**
  * arbo_scan_name() - Parse the name of a new line.

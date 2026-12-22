@@ -266,6 +266,38 @@ Every arbo file works in this way. It is a list of names with their
 words. A block makes the names shorter, `${}` uses words again, and `if`
 chooses lines. This is the same in a file with thousands of names.
 
+### More than one file
+
+A file can get long. Then a part of it can go to another file. Here, the
+lines of the shop are in the file `shop.arbo`:
+
+```
+title "My shop"
+dir ${base}/shop
+```
+
+In the first file, `include shop.arbo` stands for these lines:
+
+```
+base /srv
+site.shop {
+	include shop.arbo
+}
+```
+
+This is the same as:
+
+```
+base /srv
+site.shop {
+	title "My shop"
+	dir ${base}/shop
+}
+```
+
+Both files are in the same directory. For a file in another directory,
+write its path, as in `include sites/shop.arbo`.
+
 ### What the names mean
 
 arbo does not know what `port` means. The program that reads the file
@@ -323,7 +355,7 @@ int bazo_main(int argc, char **argv)
 
 	if (argc != 2)
 		bazo_die("usage: %s FILE", argv[0]);
-	err = arbo_parse_file(&file, argv[1], &msg);
+	err = arbo_parse_file(&file, argv[1], NULL, &msg);
 	if (!err)
 		err = arbo_eval_tree(&file, &ctx, &values);
 	if (err == ARBO_EDATA)
@@ -355,7 +387,9 @@ blog: /srv/blog
 shop: /srv/shop
 ```
 
-1. `arbo_parse_file()` reads the lines of the file.
+1. `arbo_parse_file()` reads the lines of the file, and of the files
+   that it includes. The NULL is for a list of directories, see
+   [Included files](#included-files).
 2. `arbo_eval_tree()` makes the plain list of names and words, as at the
    end of the tutorial. The list is a second tree.
 3. `arbo_find()` finds a name, and the program uses its words. This is
@@ -381,6 +415,9 @@ them to the users. The format stays the same. Decide these things:
   `${language}` a value in the files of its users.
 - **A rule of its own for `${}`**, when the search of arbo is not
   enough. See [The lookup function](#the-lookup-function).
+- **Directories for `include`.** arbo looks next to the file with the
+  line. A program can give more directories, for example for the files
+  that it brings with it. See [Included files](#included-files).
 
 ### Change a file
 
@@ -392,7 +429,7 @@ static const char *const address[] = { "10.0.0.3" };
 struct arbo t = ARBO_INIT(t);
 int err;
 
-if ((err = arbo_parse_file(&t, "server.arbo", NULL)) ||
+if ((err = arbo_parse_file(&t, "server.arbo", NULL, NULL)) ||
     (err = arbo_add_value(arbo_first_file(&t), NULL, "allow", address, 1,
 			  NULL)) ||
     (err = arbo_write_file(arbo_first_file(&t), "server.arbo")))
@@ -421,6 +458,7 @@ The start of a line tells what the line is:
 | `elif EXPR` | The next branch of a condition |
 | `else` | The last branch of a condition |
 | `endif` | The end of a condition |
+| `include PATH` | The lines of another file |
 | `\| text` | A line of text for the value line before it |
 | `# text` | A comment |
 
@@ -452,9 +490,9 @@ a.b=1
 ```
 
 - `Log` and `log` are two names.
-- `if`, `elif`, `else` and `endif` at the start of a line are keywords,
-  so a name cannot be only one of them. `elseif` and `elsif` are errors
-  there. With more levels, all of them are normal: `if.x 1`.
+- `if`, `elif`, `else`, `endif` and `include` at the start of a line are
+  keywords, so a name cannot be only one of them. `elseif` and `elsif`
+  are errors there. With more levels, all of them are normal: `if.x 1`.
 - Text with other characters is a value, not a name:
 
 ```
@@ -666,6 +704,53 @@ in quotes, with the escapes and lookups of a word. Parentheses group.
 - `1 < ${x} < 10` is an error. Write `1 < ${x} && ${x} < 10`.
 - `!${a} == 1` is an error. Write `!(${a} == 1)` or `(!${a}) == 1`.
 
+### Include
+
+`include PATH` stands for the lines of another file. They count as if
+they were written at its place. For example, this is `site.arbo`:
+
+```
+index index.html
+dir ${base}/www
+```
+
+This file includes it two times:
+
+```
+base /srv
+site.blog {
+	# `site.blog.dir` is `/srv/www`
+	include site.arbo
+}
+site.shop {
+	base /mnt/disk2
+	# `site.shop.dir` is `/mnt/disk2/www`
+	include site.arbo
+}
+```
+
+- The path is one word. A path with a space in it needs quotes. Write
+  `/` between the directories, on every system.
+- arbo looks for the file in the directory of the file with the
+  `include` line. When it is not there, arbo looks in the directories
+  that the program gives, in their order. An absolute path is used as
+  it is.
+- A file that is included two times gives its lines two times.
+- A block and an `if` end in the file where they start.
+- A file cannot include itself, also not through other files.
+
+arbo reads all files before it tests a condition or does a lookup. So a
+file must exist, also when its `include` is in a false branch. And the
+path cannot have a lookup, but there can be an `if` around the line:
+
+```
+if ${language} eq "de"
+	include german.arbo
+endif
+# error: a path cannot have `${}`
+include ${language}.arbo
+```
+
 ### The tree
 
 All files that a program reads are one tree. Each level of a name is a
@@ -680,7 +765,7 @@ node.
 
 ### Evaluation
 
-1. **Parse.** arbo reads the lines and checks the syntax of all of them,
+1. **Parse.** arbo reads the lines of all files and checks their syntax,
    also in false branches. It tests no condition and does no lookup.
 2. **Evaluate.** For each line that the program asks for, arbo tests the
    conditions around it. When the line counts, arbo does its lookups.
@@ -887,7 +972,8 @@ log {
 - `arbo_move()` moves an item into a branch, out of a branch, or to
   another place in its block. The names of its lines do not change, so
   it cannot move an item into another block.
-- No function changes a name. Remove the item and add a new one.
+- No function changes a name or the path of an `include`. Remove the
+  item and add a new one.
 - An added line has the `lineno` 0. A message about it has only the name
   of the file.
 - On an error, the tree does not change. `ARBO_EINVAL` tells that an
@@ -933,12 +1019,65 @@ site.blog {
 - A parse of the written text gives the same values, and a second write
   gives the same text.
 
+### Included files
+
+The parse functions take a list of directories for `include`, with NULL
+at the end. The list can also be NULL:
+
+```c
+static const char *const dirs[] = { "/etc/server", "/usr/share/server",
+				    NULL };
+
+err = arbo_parse_file(&t, "server.arbo", dirs, &msg);
+```
+
+An `include` is an item. It holds the file, and the file holds its
+lines:
+
+```text
+file        server.arbo
+  block       site.blog
+    include     site.arbo
+      file        site.arbo
+        value       index index.html
+        value       dir ${base}/www
+```
+
+- `line->file->name` and `line->lineno` are the place of a line. The
+  name of an included file is its path, so a program can open it.
+- `t.files` has only the files that the program has parsed. An included
+  file is in its `include`.
+- `arbo_write()` writes the lines of one file. An `include` stays an
+  `include`. To write a change in an included file, call
+  `arbo_write_file()` with that file.
+- The lines of the second tree, from `arbo_eval_tree()`, are in their
+  files too, so they keep their places. But the text of this tree has
+  the lines of all files, without `include`.
+- `arbo_add_include()` adds an `include` line and a new file, for a
+  program that makes both.
+
+This function prints the names of all files that a file includes:
+
+```c
+static void print_files(const struct arbo_item *parent)
+{
+	const struct arbo_item *item;
+
+	ARBO_FOR_EACH_ITEM(item, parent) {
+		if (item->kind == ARBO_FILE)
+			bazo_printf("%s\n", item->name);
+		print_files(item);
+	}
+}
+```
+
 ### Simplify
 
 `arbo_simplify()` is for a program that adds each line with a condition
 of its own. It joins `if` statements in a row that have the same
 expressions, and blocks in a row that have the same name. It also
-removes an `if` that is in a branch with the same expression.
+removes an `if` that is in a branch with the same expression. It changes
+one file, and not the files that it includes.
 
 An evaluation gives the same values before and after. This is true only
 when a name has the same value at every line of one block. A lookup
@@ -957,17 +1096,27 @@ function must follow this rule.
   server.arbo:20: ${language} is 'de', which is not a number
   ```
 
+- The message for a line of an included file also has the `include`
+  lines that led to it. The same line can be right at one place and
+  wrong at another one:
+
+  ```text
+  site.arbo:2: unknown name 'base'
+    included from server.arbo:4
+  ```
+
 - Every other code has the name and the value of a bazo code. So arbo
   and a lookup function can return the code of a bazo function as it is.
 - `arbo_parse_file()` gives no message when it cannot read the file. The
-  code tells the reason, for example `ARBO_ENOENT`.
+  code tells the reason, for example `ARBO_ENOENT`. For an included file
+  that it cannot read, it gives `ARBO_EDATA` and a message.
 - GCC and Clang warn when a caller ignores the result
   (`BAZO_MUST_CHECK`).
 
 ### Limits
 
-- 64 `if` statements can be inside each other, and 64 `(` and `!` in one
-  expression (`ARBO_MAX_DEPTH`).
+- 64 `if` statements can be inside each other, 64 `include` lines, and
+  64 `(` and `!` in one expression (`ARBO_MAX_DEPTH`).
 - 100 lookups can wait for each other (`ARBO_MAX_LOOKUPS`). They need
   about 200 KB of stack, or up to 2 MB with many parentheses.
 - arbo keeps no lookup values. When each name uses the name before it
@@ -1001,7 +1150,7 @@ One line, without its line end:
 
 ```text
 line       ::= S* (statement S* | comment | text)?
-statement  ::= value | block | end | if | elif | else | endif
+statement  ::= value | block | end | if | elif | else | endif | include
 
 value      ::= first (S+ word)*
 block      ::= first S* '{'
@@ -1010,8 +1159,9 @@ if         ::= 'if' expr
 elif       ::= 'elif' expr
 else       ::= 'else'
 endif      ::= 'endif'
+include    ::= 'include' S+ word
 first      ::= name - (keyword | reserved)
-keyword    ::= 'if' | 'elif' | 'else' | 'endif'
+keyword    ::= 'if' | 'elif' | 'else' | 'endif' | 'include'
 reserved   ::= 'elseif' | 'elsif'
 text       ::= '|' [^#x0]*
 comment    ::= '#' [^#x0]*
@@ -1035,6 +1185,7 @@ S          ::= #x20 | #x9
 - `${` always starts a `lookup`: a `$` is a `wchar` or a `qchar` only
   when no `{` follows it.
 - In `text`, one space right after `|` is not part of the text.
+- The `word` of an `include` is not empty and has no `lookup`.
 
 An expression. The longest match wins: `<=` is one operator.
 
@@ -1058,13 +1209,13 @@ file       ::= item*
 item       ::= value-line text-line*
              | block-line item* end-line
              | if-line item* (elif-line item*)* (else-line item*)? endif-line
+             | include-line
              | comment-line
              | empty-line
 ```
 
 ## Not decided yet
 
-- Reading another file from a file.
 - Continuing a long line on the next line.
 
 ## API
@@ -1088,7 +1239,8 @@ See `arbo.h`:
   `arbo_lookup_default()`, `arbo_error()`
 - Add: `arbo_add_file()`, `arbo_add_value()`, `arbo_add_text()`,
   `arbo_add_block()`, `arbo_add_if()`, `arbo_add_elif()`,
-  `arbo_add_else()`, `arbo_add_comment()`, `arbo_add_blank()`
+  `arbo_add_else()`, `arbo_add_include()`, `arbo_add_comment()`,
+  `arbo_add_blank()`
 - Change: `arbo_set_words()`, `arbo_set_expr()`, `arbo_set_comment()`,
   `arbo_move()`, `arbo_remove()`, `arbo_simplify()`
 - Write: `arbo_write()`, `arbo_write_file()`, `arbo_quote()`
@@ -1104,6 +1256,7 @@ These modules of bazo:
 - error
 - io
 - list
+- path
 - sbuf
 - smap
 - svec

@@ -1,4 +1,3 @@
-#include <inttypes.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -18,7 +17,7 @@
  */
 struct place {
 	const struct arbo_node *from;
-	const char *file;
+	const struct arbo_item *file;
 	size_t lineno;
 };
 
@@ -84,7 +83,7 @@ static void cut_words(struct bazo_svec *words, size_t nr)
 static int verror(const struct arbo_ctx *ctx, const struct place *pl,
 		  const char *fmt, va_list ap)
 {
-	const char *file = pl ? pl->file : NULL;
+	const struct arbo_item *file = pl ? pl->file : NULL;
 	size_t lineno = pl ? pl->lineno : 0;
 	const struct arbo_ctx *c;
 
@@ -464,7 +463,7 @@ static int test(struct state *e, struct memo *m,
 		if (b->cond) {
 			/* A condition names no node: its block counts. */
 			pl.from = b->block;
-			pl.file = b->file->name;
+			pl.file = b->file;
 			pl.lineno = b->lineno;
 			err = number(e->ctx, &pl, b->cond, &n);
 			if (err)
@@ -525,8 +524,7 @@ static int kept(struct state *e, const struct arbo_item *item, int *out)
 static int add_words(const struct arbo_ctx *ctx, const struct arbo_item *line,
 		     struct bazo_svec *words)
 {
-	struct place pl = { line->node->parent, line->file->name,
-			    line->lineno };
+	struct place pl = { line->node->parent, line->file, line->lineno };
 	const struct arbo_piece *pc = line->pieces;
 	struct bazo_sbuf sb = BAZO_SBUF_INIT;
 	size_t i;
@@ -588,15 +586,6 @@ int arbo_eval(const struct arbo_node *node, const struct arbo_ctx *ctx,
 	return err;
 }
 
-/* Add the place of a line to sb: "file:line", or "file" without a number. */
-static int add_place(struct bazo_sbuf *sb, const struct arbo_item *line)
-{
-	if (!line->lineno)
-		return bazo_sbuf_addstr(sb, line->file->name);
-	return bazo_sbuf_addf(sb, "%s:%" PRIuMAX, line->file->name,
-			      (uintmax_t)line->lineno);
-}
-
 int arbo_eval_one(const struct arbo_node *node,
 		  const struct arbo_ctx *ctx, struct bazo_svec *words,
 		  const struct arbo_item **item)
@@ -626,10 +615,11 @@ int arbo_eval_one(const struct arbo_node *node,
 			continue;
 		if (first) {
 			pl.from = node->parent;
-			pl.file = line->file->name;
+			pl.file = line->file;
 			pl.lineno = line->lineno;
 			if (!(err = arbo_path(node, &path)) &&
-			    !(err = add_place(&where, first)))
+			    !(err = arbo_put_place(&where, first->file,
+						   first->lineno)))
 				err = error(ctx, &pl, "second value of '%s'; "
 					    "the first one is at %s",
 					    path.buf, where.buf);
@@ -758,6 +748,36 @@ static int copy_line(const struct arbo_ctx *ctx, const struct arbo_item *line,
 	return arbo_item_set_pieces(it, tmp->pieces, tmp->words.nr);
 }
 
+/*
+ * Copy a kept item to the end of `dst`: a value line with its words, or a
+ * block or an include without items. *out is the item that gets the items
+ * of `it`.
+ */
+static int copy_item(const struct arbo_ctx *ctx, const struct arbo_item *it,
+		     struct arbo_item *dst, struct scratch *tmp,
+		     struct arbo_item **out)
+{
+	int err;
+
+	if (it->kind != ARBO_INCLUDE)
+		return copy_line(ctx, it, dst, tmp, out);
+	/* Without a path: the lines of the file are written in its place. */
+	err = arbo_include_add(dst, NULL, NULL, arbo_first(it)->name, out);
+	if (!err)
+		(*out)->parent->lineno = it->lineno;
+	return err;
+}
+
+/* The item in the new tree that gets the items after `it`. */
+static struct arbo_item *leave(const struct arbo_item *it,
+			       struct arbo_item *dst)
+{
+	if (it->kind == ARBO_BLOCK)
+		return dst->parent;
+	/* `dst` is the file in the include. */
+	return it->kind == ARBO_INCLUDE ? dst->parent->parent : dst;
+}
+
 /* Add a file to `out`, with the kept value lines and blocks of `file`. */
 static int eval_file(struct state *e, const struct arbo_item *file,
 		     struct arbo *out, struct scratch *tmp)
@@ -775,13 +795,14 @@ static int eval_file(struct state *e, const struct arbo_item *file,
 	for (;;) {
 		/* The items in `it` count, unless `it` is a dropped line. */
 		in = 1;
-		if (it->kind == ARBO_VALUE || it->kind == ARBO_BLOCK) {
+		if (it->kind == ARBO_VALUE || it->kind == ARBO_BLOCK ||
+		    it->kind == ARBO_INCLUDE) {
 			err = kept(e, it, &in);
 			if (!err && in)
-				err = copy_line(e->ctx, it, dst, tmp, &copy);
+				err = copy_item(e->ctx, it, dst, tmp, &copy);
 			if (err)
 				return err;
-			if (in && it->kind == ARBO_BLOCK)
+			if (in && it->kind != ARBO_VALUE)
 				dst = copy;
 		}
 		x = in ? arbo_first(it) : NULL;
@@ -790,12 +811,11 @@ static int eval_file(struct state *e, const struct arbo_item *file,
 			continue;
 		}
 		/* The item ends, and so does each item that it is last in. */
-		if (in && it->kind == ARBO_BLOCK)
-			dst = dst->parent;
+		if (in)
+			dst = leave(it, dst);
 		while (it != file && !(x = arbo_next(it))) {
 			it = it->parent;
-			if (it->kind == ARBO_BLOCK)
-				dst = dst->parent;
+			dst = leave(it, dst);
 		}
 		if (it == file)
 			return 0;

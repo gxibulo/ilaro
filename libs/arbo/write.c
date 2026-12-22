@@ -268,12 +268,23 @@ static int is_shown(const struct arbo_item *it)
 	return 0;
 }
 
+/*
+ * Is it an include of an evaluated tree? It has no path. The lines of its
+ * file are written in its place.
+ */
+static int is_inline(const struct arbo_item *it)
+{
+	return it->kind == ARBO_INCLUDE && !it->nr_pieces;
+}
+
 /* Write the first line of an item: all its lines, when it holds no items. */
 static int put_open(struct bazo_sbuf *sb, const struct arbo_item *it,
 		    const struct arbo_item *top, size_t depth)
 {
 	int err;
 
+	if (is_inline(it))
+		return 0;
 	switch (it->kind) {
 	case ARBO_FILE:
 	case ARBO_IF:
@@ -293,6 +304,11 @@ static int put_open(struct bazo_sbuf *sb, const struct arbo_item *it,
 		return put_value(sb, it, depth);
 	case ARBO_COMMENT:
 		return put_comment(sb, it);
+	case ARBO_INCLUDE:
+		if ((err = bazo_sbuf_addstr(sb, "include ")) ||
+		    (err = put_word(sb, it->pieces, it->nr_pieces, 0)))
+			return err;
+		break;
 	case ARBO_BLOCK:
 		if ((err = bazo_sbuf_addstr(sb, it->name)) ||
 		    (err = bazo_sbuf_addstr(sb, " {")))
@@ -346,7 +362,7 @@ int arbo_write(const struct arbo_item *item, struct bazo_sbuf *sb)
 	while (!err) {
 		if (down) {
 			err = put_open(sb, it, item, depth);
-			x = arbo_first(it);
+			x = is_inline(it) ? arbo_first(it) : arbo_first_own(it);
 			if (!err && x) {
 				depth += (size_t)is_deeper(it);
 				it = x;

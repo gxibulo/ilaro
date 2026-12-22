@@ -71,10 +71,12 @@ enum arbo_error {
 const char *arbo_strerror(int err);
 
 /**
- * define ARBO_MAX_DEPTH - Limit for the nesting of `if` statements.
+ * define ARBO_MAX_DEPTH - Limit for the nesting of `if` and `include`.
  *
- * At most this many `if` statements can be inside each other. The same
- * limit holds for `(` and `!` inside each other in one expression.
+ * At most this many `if` statements can be inside each other, and at most
+ * this many `include` lines: a file includes a file that includes a file,
+ * and so on. The same limit holds for `(` and `!` inside each other in one
+ * expression.
  */
 #define ARBO_MAX_DEPTH 64
 
@@ -99,6 +101,7 @@ struct arbo_piece;
  * @ARBO_IF:      An `if` statement, from `if` to `endif`. Its items are its
  *                branches.
  * @ARBO_BRANCH:  An `if`, `elif` or `else` line, with the items after it.
+ * @ARBO_INCLUDE: An `include` line. Its one item is the file that it names.
  * @ARBO_COMMENT: A comment line.
  * @ARBO_BLANK:   An empty line, or a row of empty lines.
  */
@@ -108,6 +111,7 @@ enum arbo_kind {
 	ARBO_BLOCK,
 	ARBO_IF,
 	ARBO_BRANCH,
+	ARBO_INCLUDE,
 	ARBO_COMMENT,
 	ARBO_BLANK
 };
@@ -115,12 +119,13 @@ enum arbo_kind {
 /**
  * struct arbo_item - A part of a file: a line, with the items inside it.
  * @kind:        What the item is.
- * @parent:      The item that holds this one. NULL in a file.
- * @link:        The link of the item in @items of @parent. In a file: its
- *               link in @files of the tree.
+ * @parent:      The item that holds this one. For an included file, this
+ *               is the include. NULL in a file of @files of the tree.
+ * @link:        The link of the item in @items of @parent, or in @files of
+ *               the tree.
  * @items:       The list of the items in a file, a block or a branch, in
- *               the order of the lines. In an `if`: its branches. Empty in
- *               the other items.
+ *               the order of the lines. In an `if`: its branches. In an
+ *               include: its file. Empty in the other items.
  * @nr_items:    Number of items in @items.
  * @file:        The file that the item is in. In a file: the file itself.
  * @block:       The node of the block that the item is in, or the root.
@@ -128,11 +133,14 @@ enum arbo_kind {
  *               the other items.
  * @node_link:   In a value: its link in @values of @node. In a block: its
  *               link in @blocks of @node.
- * @name:        In a file: the name of the file. In a value and in a block:
- *               the name, as it is written in the file. NULL in the other
- *               items.
+ * @name:        In a file: the name of the file. For an included file, it
+ *               is the path of the file that was read. In a value and in a
+ *               block: the name, as it is written in the file. NULL in the
+ *               other items.
  * @words:       In a value: the words, followed by NULL. NULL when a word
- *               has a lookup: then only an evaluation gives the words.
+ *               has a lookup: then only an evaluation gives the words. In
+ *               an include: the path, as the only word. NULL in the other
+ *               items, and in an include that arbo_eval_tree() made.
  * @nr_words:    Number of strings in @words.
  * @is_text:     In a value: 1 when its one word is written as text lines,
  *               also when the word has only one line.
@@ -286,7 +294,8 @@ void arbo_release(struct arbo *t);
  * ARBO_FOR_EACH_ITEM() - Loop over the items in an item.
  * @item:   Variable of the type `struct arbo_item *`. It is the item in
  *          each round.
- * @parent: The file, the block, the branch or the `if` statement.
+ * @parent: The file, the block, the branch, the `if` statement or the
+ *          include.
  *
  * The loop does not go into the items. The body must not remove or move
  * @item: for that, see arbo_next(). When the loop ends without a break,
@@ -362,7 +371,7 @@ static inline struct arbo_item *arbo_last_file(const struct arbo *t)
 
 /**
  * arbo_first() - Get the first item in an item.
- * @parent: A file, a block, a branch or an `if` statement.
+ * @parent: A file, a block, a branch, an `if` statement or an include.
  *
  * Return: the first item of @parent->items, or NULL when there is none.
  */
@@ -373,7 +382,7 @@ static inline struct arbo_item *arbo_first(const struct arbo_item *parent)
 
 /**
  * arbo_last() - Get the last item in an item.
- * @parent: A file, a block, a branch or an `if` statement.
+ * @parent: A file, a block, a branch, an `if` statement or an include.
  *
  * Return: the last item of @parent->items, or NULL when there is none.
  */
@@ -417,30 +426,42 @@ static inline struct arbo_item *arbo_prev(const struct arbo_item *item)
  * @name: Name of the file, for the messages. The tree stores a copy.
  * @buf:  The text. It may be NULL when @len is 0.
  * @len:  Number of bytes in @buf.
+ * @dirs: Directories for `include`, and NULL at the end. arbo looks for the
+ *        file next to the file with the line first, and then in these. It
+ *        may be NULL.
  * @msg:  Gets "name:line: message" at its end when the result is
- *        ARBO_EDATA. It may be NULL.
+ *        ARBO_EDATA. For a line of an included file, each `include` that
+ *        led to it adds a line "  included from name:line". It may be NULL.
  *
  * Checks the syntax of every line, also in branches that are false later.
- * It does not test conditions and does not look up names. The new file is
- * the last one of @t->files: arbo_last_file() gives it.
+ * It does not test conditions and does not look up names. So it reads the
+ * file of every `include`, and it is an error when one cannot be read.
  *
- * Return: 0, ARBO_EDATA for an error in the text, or ARBO_ENOMEM.
+ * The new file is the last one of @t->files: arbo_last_file() gives it. The
+ * included files are not in this list: each one is in its include. A
+ * relative path in an `include` starts at the directory of @name.
+ *
+ * Return: 0, ARBO_EDATA for an error in the text or for an `include`, or
+ * ARBO_ENOMEM.
  */
 int arbo_parse(struct arbo *t, const char *name, const char *buf,
-	       size_t len, struct bazo_sbuf *msg) BAZO_MUST_CHECK;
+	       size_t len, const char *const *dirs, struct bazo_sbuf *msg)
+	BAZO_MUST_CHECK;
 
 /**
  * arbo_parse_file() - Read an arbo file and add it to a tree.
  * @t:    The tree. On an error, its nodes and items do not change.
  * @path: Path of the file. It is also the name of the file in the tree.
- * @msg:  Gets "path:line: message" at its end when the result is
- *        ARBO_EDATA. It may be NULL.
+ * @dirs: Directories for `include`, or NULL, as in arbo_parse().
+ * @msg:  Gets the message when the result is ARBO_EDATA, as in
+ *        arbo_parse(). It may be NULL.
  *
- * Return: 0, ARBO_EDATA for an error in the text, ARBO_ENOMEM, or the
- * code of the error when the file cannot be read, for example ARBO_ENOENT.
+ * Return: 0, ARBO_EDATA as in arbo_parse(), ARBO_ENOMEM, or the code of the
+ * error when the file @path cannot be read, for example ARBO_ENOENT.
  */
 int arbo_parse_file(struct arbo *t, const char *path,
-		    struct bazo_sbuf *msg) BAZO_MUST_CHECK;
+		    const char *const *dirs, struct bazo_sbuf *msg)
+	BAZO_MUST_CHECK;
 
 /**
  * arbo_parse_items() - Parse lines of arbo text and add them at a place.
@@ -450,20 +471,23 @@ int arbo_parse_file(struct arbo *t, const char *path,
  * @buf:    The text: whole lines, as in a file. A block and an `if` that
  *          start in it also end in it. It may be NULL when @len is 0.
  * @len:    Number of bytes in @buf.
- * @msg:    Gets "name:line: message" at its end when the result is
- *          ARBO_EDATA, with the name of the file of @parent and the number
- *          of the line in @buf. It may be NULL.
+ * @dirs:   Directories for `include`, or NULL, as in arbo_parse().
+ * @msg:    Gets the message when the result is ARBO_EDATA, as in
+ *          arbo_parse(). It has the name of the file of @parent and the
+ *          number of the line in @buf. It may be NULL.
  *
  * It adds everything that a file can have. So it also adds what the
- * arbo_add functions cannot, for example a word with a lookup. The new
- * items have the @lineno 0. On an error, the tree does not change.
+ * arbo_add functions cannot, for example a word with a lookup, or an
+ * `include` with the lines of its file. The new items have the @lineno 0,
+ * but the lines of an included file have their numbers. On an error, the
+ * tree does not change.
  *
- * Return: 0, ARBO_EDATA for an error in the text, ARBO_EINVAL when @parent
- * cannot hold items or @before is not in @parent, or ARBO_ENOMEM.
+ * Return: 0, ARBO_EDATA as in arbo_parse(), ARBO_EINVAL when @parent cannot
+ * hold lines or @before is not in @parent, or ARBO_ENOMEM.
  */
 int arbo_parse_items(struct arbo_item *parent, struct arbo_item *before,
-		     const char *buf, size_t len, struct bazo_sbuf *msg)
-	BAZO_MUST_CHECK;
+		     const char *buf, size_t len, const char *const *dirs,
+		     struct bazo_sbuf *msg) BAZO_MUST_CHECK;
 
 /**
  * arbo_child() - Find a node directly under a node.
@@ -615,6 +639,29 @@ int arbo_add_else(struct arbo_item *cond, struct arbo_item **out)
 	BAZO_MUST_CHECK;
 
 /**
+ * arbo_add_include() - Add an `include` line, with a file without lines.
+ * @parent: The file, the block or the branch that gets the line.
+ * @before: An item of @parent, or NULL, as in arbo_add_value().
+ * @path:   The path, as it is written after `include`. It is plain text:
+ *          arbo writes the quotes that it needs.
+ * @out:    Set to the new file, which takes the lines. Its @parent is the
+ *          include. It may be NULL.
+ *
+ * This is for a program that makes the included file too. It reads no
+ * file. arbo_write_file() writes the new file: its @name is the path from
+ * the directory of the file with the line. To include a file that exists,
+ * add the `include` line with arbo_parse_items().
+ *
+ * On an error, the tree does not change.
+ *
+ * Return: 0, ARBO_EINVAL when @path is empty, when @parent cannot hold
+ * lines or when @before is not in @parent, or ARBO_ENOMEM.
+ */
+int arbo_add_include(struct arbo_item *parent, struct arbo_item *before,
+		     const char *path, struct arbo_item **out)
+	BAZO_MUST_CHECK;
+
+/**
  * arbo_add_comment() - Add a comment line.
  * @parent: The file, the block or the branch that gets the line.
  * @before: An item of @parent, or NULL, as in arbo_add_value().
@@ -685,8 +732,8 @@ int arbo_set_comment(struct arbo_item *item, const char *text)
 
 /**
  * arbo_move() - Move an item, with the items in it, to another place.
- * @item:   The item: a value line, a block, an `if` statement, a comment or
- *          an empty line.
+ * @item:   The item: a value line, a block, an `if` statement, an include,
+ *          a comment or an empty line.
  * @parent: The file, the block or the branch that gets the item. It can
  *          be in another file of the same tree.
  * @before: An item of @parent: @item goes before it. NULL: it goes to the
@@ -700,8 +747,11 @@ int arbo_set_comment(struct arbo_item *item, const char *text)
  * condition.
  *
  * The item stays at its address. In another file, @item and the items in it
- * get the @lineno 0. The call needs no memory. On an error, the tree does
- * not change.
+ * get the @lineno 0. An include moves with its file, and the lines of this
+ * file keep their numbers. The path of the include does not change. So in a
+ * file of another directory, a relative path names another file.
+ *
+ * The call needs no memory. On an error, the tree does not change.
  *
  * Return: 0, or ARBO_EINVAL when @item is a file or a branch, when @parent
  * cannot hold items or is in @item, when the names in @parent start from
@@ -714,22 +764,24 @@ int arbo_move(struct arbo_item *item, struct arbo_item *parent,
 /**
  * arbo_remove() - Remove an item, with the items in it, and free it.
  * @t:    The tree of @item.
- * @item: The item: a file, a value line, a block, an `if` statement, a
- *        branch that is not the first one of its `if`, a comment or an empty
- *        line.
+ * @item: The item: a file of @t->files, a value line, a block, an `if`
+ *        statement, a branch that is not the first one of its `if`, an
+ *        include, a comment or an empty line.
  *
  * A node that no item names anymore is freed too, when no node is under
  * it. Pointers to @item, to the items in it and to these nodes are not
  * valid after the call.
  *
- * Return: 0, or ARBO_EINVAL when @item is not in @t or is the first branch
- * of an `if` statement. Then nothing changes.
+ * Return: 0, or ARBO_EINVAL when @item is not in @t, when it is the first
+ * branch of an `if` statement, or when it is the file of an include. Then
+ * nothing changes.
  */
 int arbo_remove(struct arbo *t, struct arbo_item *item) BAZO_MUST_CHECK;
 
 /**
  * arbo_simplify() - Join the blocks and the conditions that say the same.
- * @item: The item. The items in it change, at every depth.
+ * @item: The item. The items in it change, at every depth, but not the
+ *        items of an included file. For these, call it with that file.
  *
  * It makes these changes, which keep what the lines mean:
  *
@@ -760,8 +812,9 @@ void arbo_simplify(struct arbo_item *item);
 /**
  * arbo_write() - Add the text of an item to a buffer.
  * @item: A file: the result is the text of the whole file. Another item:
- *        the result is its lines and the lines of the items in it. A
- *        branch is not valid.
+ *        the result is its lines and the lines of the items in it. An
+ *        include: the result is the `include` line, without the lines of
+ *        its file. A branch is not valid.
  * @sb:   The buffer. On an error, it does not change.
  *
  * The text has one form for every tree: a tab for each block and each
@@ -776,7 +829,7 @@ int arbo_write(const struct arbo_item *item, struct bazo_sbuf *sb)
 
 /**
  * arbo_write_file() - Write a file of a tree to a file on the disk.
- * @file: The file.
+ * @file: The file. It can be the file of an include.
  * @path: Path of the file on the disk. It is replaced when it exists.
  *
  * Return: 0, ARBO_EINVAL when @file is not a file, ARBO_ENOMEM, or the code
@@ -849,7 +902,7 @@ typedef int arbo_lookup_fn(const struct arbo_ctx *ctx,
  *          `if`, or the root. `${.name}` starts at the root, and each `^`
  *          of `${^name}` starts one node higher. NULL above the root, and
  *          when the program asked for @name without a node.
- * @file:   The name of the file where `${name}` is written, or NULL.
+ * @file:   The file where `${name}` is written, or NULL.
  * @lineno: The line where `${name}` is written. 0 when the program asked
  *          for @name, or added the line.
  * @depth:  Number of lookups in the context.
@@ -875,7 +928,7 @@ struct arbo_ctx {
 	const char *name;
 	enum arbo_use use;
 	const struct arbo_node *from;
-	const char *file;
+	const struct arbo_item *file;
 	size_t lineno;
 	size_t depth;
 };
@@ -990,6 +1043,10 @@ int arbo_eval_one(const struct arbo_node *node,
  * its line in @t. So arbo_write() gives the text of a file as it is for the
  * values of @ctx.
  *
+ * An included file stays a file in its include, so its lines keep their
+ * place. This include has no @words: arbo_write() writes the lines of its
+ * file, and not the `include` line. So the text of a file is complete.
+ *
  * Return: 0, ARBO_EDATA with a message in @msg of the context, ARBO_ENOMEM,
  * or the code of the lookup function.
  */
@@ -1052,9 +1109,10 @@ int arbo_lookup_default(const struct arbo_ctx *ctx, const char *name,
  * @...: Arguments for @fmt.
  *
  * Adds "file:line: message" to @msg of the context, with the place where
- * `${name}` is written. The place is only "file" for a line that a
- * program added. When the program asked for the name, the place is the
- * one of the nearest lookup above, or the message has no place.
+ * `${name}` is written, and the lines for the includes, as in arbo_parse().
+ * The place is only "file" for a line that a program added. When the
+ * program asked for the name, the place is the one of the nearest lookup
+ * above, or the message has no place.
  *
  * Return: ARBO_EDATA, for the lookup function to return. ARBO_ENOMEM, or
  * ARBO_EINVAL when vsnprintf() fails, when the message cannot be written.

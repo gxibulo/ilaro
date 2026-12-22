@@ -64,7 +64,7 @@ bug in io cannot hide a result.
 
 The io tests make the file `test-io.tmp` and the directory `test-io.dir`
 in the current directory, and remove them at the end of each test. The
-arbo tests do the same with the file `test-arbo.tmp`.
+arbo tests do the same with `test-arbo.tmp` and `test-arbo.dir`.
 
 ## Write a test
 

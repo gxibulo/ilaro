@@ -180,6 +180,23 @@ static struct arbo_item *new_item(enum arbo_kind kind, size_t len, char **name)
 	return it;
 }
 
+/* Make a file without items. Its names start from the node `block`. */
+static struct arbo_item *new_file(const char *name, struct arbo_node *block)
+{
+	size_t len = strlen(name);
+	struct arbo_item *file;
+	char *copy;
+
+	file = new_item(ARBO_FILE, len, &copy);
+	if (!file)
+		return NULL;
+	memcpy(copy, name, len);
+	file->name = copy;
+	file->file = file;
+	file->block = block;
+	return file;
+}
+
 static size_t depth_of(const struct arbo_item *it)
 {
 	size_t depth = 0;
@@ -550,10 +567,8 @@ static int get_node(struct arbo_node *base, const struct arbo_piece *levels,
 int arbo_file_add(struct arbo *t, const char *name, struct arbo_item **out)
 {
 	struct arbo_node *root = NULL;
-	size_t len = strlen(name);
 	struct arbo_item *file;
 	struct arbo_item *last;
-	char *copy;
 
 	if (t->root == &arbo_empty) {
 		root = new_node("", 0);
@@ -561,17 +576,13 @@ int arbo_file_add(struct arbo *t, const char *name, struct arbo_item **out)
 			return ARBO_ENOMEM;
 	}
 	/* The last allocation: after an error, the tree holds no new memory. */
-	file = new_item(ARBO_FILE, len, &copy);
+	file = new_file(name, root ? root : t->root);
 	if (!file) {
 		free(root);
 		return ARBO_ENOMEM;
 	}
 	if (root)
 		t->root = root;
-	memcpy(copy, name, len);
-	file->name = copy;
-	file->file = file;
-	file->block = t->root;
 	/* The files are in the order of their keys. */
 	last = arbo_last_file(t);
 	file->key = last ? last->key + 1 : 1;
@@ -708,6 +719,32 @@ int arbo_item_add(struct arbo_item *parent, struct arbo_item *before,
 	it->node = node;
 	link_item(it);
 	*out = it;
+	return 0;
+}
+
+int arbo_include_add(struct arbo_item *parent, struct arbo_item *before,
+		     const struct arbo_piece *path, const char *name,
+		     struct arbo_item **out)
+{
+	struct arbo_item *file;
+	struct arbo_item *it;
+	int err;
+
+	file = new_file(name, base_node(parent));
+	if (!file)
+		return ARBO_ENOMEM;
+	err = arbo_item_add(parent, before, ARBO_INCLUDE, NULL, 0, &it);
+	if (!err && path) {
+		err = arbo_item_set_pieces(it, path, 1);
+		if (err)
+			arbo_item_remove(it);
+	}
+	if (err) {
+		free_item(file);
+		return err;
+	}
+	insert_item(it, NULL, file);
+	*out = file;
 	return 0;
 }
 
@@ -940,7 +977,7 @@ static void set_file(struct arbo_item *top, struct arbo_item *file)
 		it->file = file;
 		/* The number of a line in the old file tells nothing here. */
 		it->lineno = 0;
-		x = arbo_first(it);
+		x = arbo_first_own(it);
 		if (x) {
 			it = x;
 			continue;
@@ -1051,22 +1088,36 @@ void arbo_item_set_cond(struct arbo_item *it, const struct arbo_cond *cond)
 	it->expr = cond->text;
 }
 
-int arbo_verror(struct bazo_sbuf *msg, const char *file, size_t lineno,
-		const char *fmt, va_list ap)
+int arbo_put_place(struct bazo_sbuf *sb, const struct arbo_item *file,
+		   size_t lineno)
 {
+	if (!lineno)
+		return bazo_sbuf_addstr(sb, file->name);
+	return bazo_sbuf_addf(sb, "%s:%" PRIuMAX, file->name,
+			      (uintmax_t)lineno);
+}
+
+int arbo_verror(struct bazo_sbuf *msg, const struct arbo_item *file,
+		size_t lineno, const char *fmt, va_list ap)
+{
+	const struct arbo_item *it;
 	size_t len;
 	int err = 0;
 
 	if (!msg)
 		return ARBO_EDATA;
 	len = msg->len;
-	if (file && lineno)
-		err = bazo_sbuf_addf(msg, "%s:%" PRIuMAX ": ", file,
-				     (uintmax_t)lineno);
-	else if (file)
-		err = bazo_sbuf_addf(msg, "%s: ", file);
+	if (file && !(err = arbo_put_place(msg, file, lineno)))
+		err = bazo_sbuf_addstr(msg, ": ");
 	if (!err)
 		err = bazo_sbuf_vaddf(msg, fmt, ap);
+	/* The `include` lines that led to the file, the nearest one first. */
+	for (it = file ? file->parent : NULL; !err && it;
+	     it = it->file->parent) {
+		err = bazo_sbuf_addstr(msg, "\n  included from ");
+		if (!err)
+			err = arbo_put_place(msg, it->file, it->lineno);
+	}
 	if (err) {
 		bazo_sbuf_setlen(msg, len);
 		return err;

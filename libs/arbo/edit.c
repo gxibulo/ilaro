@@ -5,6 +5,7 @@
 #include "arbo/arbo.h"
 #include "arbo/internal.h"
 #include "bazo/alloc/alloc.h"
+#include "bazo/sbuf/sbuf.h"
 
 int arbo_add_file(struct arbo *t, const char *name, struct arbo_item **out)
 {
@@ -207,6 +208,31 @@ int arbo_add_else(struct arbo_item *cond, struct arbo_item **out)
 	return 0;
 }
 
+int arbo_add_include(struct arbo_item *parent, struct arbo_item *before,
+		     const char *path, struct arbo_item **out)
+{
+	struct bazo_sbuf name = BAZO_SBUF_INIT;
+	struct arbo_piece piece;
+	struct arbo_item *file;
+	int err;
+
+	if (!arbo_place_ok(parent, before) || !*path)
+		return ARBO_EINVAL;
+	piece.s = path;
+	piece.len = strlen(path);
+	piece.flags = ARBO_PIECE_WORD;
+	err = arbo_include_name(parent->file, path, &name);
+	if (!err)
+		err = arbo_include_add(parent, before, &piece, name.buf,
+				       &file);
+	bazo_sbuf_release(&name);
+	if (err)
+		return err;
+	if (out)
+		*out = file;
+	return 0;
+}
+
 int arbo_add_comment(struct arbo_item *parent, struct arbo_item *before,
 		     const char *text, struct arbo_item **out)
 {
@@ -341,8 +367,17 @@ int arbo_move(struct arbo_item *item, struct arbo_item *parent,
 
 int arbo_remove(struct arbo *t, struct arbo_item *item)
 {
-	/* The @block of a file is the root of its tree. */
-	if (!item || item->file->block != t->root)
+	const struct arbo_node *node;
+
+	if (!item)
+		return ARBO_EINVAL;
+	/* The nodes around an item lead to the root of its tree. */
+	for (node = item->block; node->parent; node = node->parent)
+		;
+	if (node != t->root)
+		return ARBO_EINVAL;
+	/* An include always has its file. */
+	if (item->kind == ARBO_FILE && item->parent)
 		return ARBO_EINVAL;
 	/* An `if` statement always has its `if` line. */
 	if (item->kind == ARBO_BRANCH && !arbo_prev(item))

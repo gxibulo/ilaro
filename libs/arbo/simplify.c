@@ -66,7 +66,7 @@ void arbo_simplify(struct arbo_item *item)
 			arbo_items_expand(it, is_repeated);
 			arbo_items_merge(it, is_joined);
 		}
-		x = arbo_first(it);
+		x = arbo_first_own(it);
 		if (x) {
 			it = x;
 			continue;
