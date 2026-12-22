@@ -59,8 +59,11 @@ program exits.
 ## File functions
 
 - `bazo_fopen()` opens a file in binary mode on every system, so "\n" is
-  never written as "\r\n" on Windows.
+  never written as "\r\n" on Windows. A program that proc starts does not
+  get the file, unless it is the stdin, stdout or stderr of the program.
 - `bazo_read_file()` adds the content of a file to an sbuf.
+- `bazo_read_stream()` does the same for the rest of an open stream, for
+  example a pipe from proc.
 - `bazo_write_file()` writes bytes to a file. It makes the file when it
   does not exist, and replaces it when it does.
 - `bazo_stat()` gives the type, the size and the time of the last change
@@ -105,7 +108,7 @@ example, `ERROR_SHARING_VIOLATION` becomes `BAZO_EACCES`.
 |---|---|
 | `print.c` | `bazo_printf()` and `bazo_fprintf()` |
 | `print_posix.c`, `print_win.c` | `bazo_vfprintf()` and `bazo_fputs()` |
-| `file.c` | `bazo_read_file()`, `bazo_write_file()` and `bazo_mkdirs()` |
+| `file.c` | `bazo_read_stream()`, `bazo_read_file()`, `bazo_write_file()` and `bazo_mkdirs()` |
 | `file_posix.c`, `file_win.c` | the other file functions |
 
 The build compiles a `*_win.c` file only on Windows and a `*_posix.c`
@@ -142,6 +145,7 @@ See `io.h`:
 - `bazo_vfprintf()`
 - `bazo_fputs()`
 - `bazo_fopen()`
+- `bazo_read_stream()`
 - `bazo_read_file()`
 - `bazo_write_file()`
 - `bazo_stat()`

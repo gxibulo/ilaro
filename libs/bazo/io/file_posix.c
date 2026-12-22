@@ -8,6 +8,7 @@
 #define _TIME_BITS 64
 
 #include <errno.h>
+#include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <sys/stat.h>
@@ -21,6 +22,8 @@ int bazo_fopen(FILE **fp, const char *path, const char *mode)
 
 	if (!f)
 		return bazo_error_from_errno(errno);
+	/* A program that the caller starts must not get the file. */
+	fcntl(fileno(f), F_SETFD, FD_CLOEXEC);
 	*fp = f;
 	return 0;
 }

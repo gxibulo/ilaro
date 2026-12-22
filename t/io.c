@@ -63,6 +63,26 @@ static void read_file(void)
 	remove("test-io.tmp");
 }
 
+static void read_stream(void)
+{
+	struct bazo_sbuf sb = BAZO_SBUF_INIT;
+	FILE *fp;
+
+	make("one\ntwo\n");
+	check(!bazo_fopen(&fp, "test-io.tmp", "r"));
+	check(!bazo_sbuf_addstr(&sb, "rest:"));
+	test_fail_alloc(1);
+	check(bazo_read_stream(fp, &sb) == BAZO_ENOMEM);
+	check(!strcmp(sb.buf, "rest:"));
+	/* Only what the caller did not read yet. The stream stays open. */
+	check(fgetc(fp) == 'o');
+	check(!bazo_read_stream(fp, &sb) && !strcmp(sb.buf, "rest:ne\ntwo\n"));
+	check(!bazo_read_stream(fp, &sb) && !strcmp(sb.buf, "rest:ne\ntwo\n"));
+	fclose(fp);
+	bazo_sbuf_release(&sb);
+	remove("test-io.tmp");
+}
+
 static void write_file(void)
 {
 	struct bazo_sbuf sb = BAZO_SBUF_INIT;
@@ -211,6 +231,7 @@ static void remove_path(void)
 void test_io(void)
 {
 	test("io/print", print);
+	test("io/read_stream", read_stream);
 	test("io/read_file", read_file);
 	test("io/write_file", write_file);
 	test("io/stat_file", stat_file);

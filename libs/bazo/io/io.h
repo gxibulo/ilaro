@@ -66,11 +66,24 @@ int bazo_fputs(FILE *fp, const char *s);
  * @mode: Mode as for fopen(), for example "r" or "w".
  *
  * Like fopen(), but the file is always opened in binary mode, so "\n" is
- * never written as "\r\n" on Windows.
+ * never written as "\r\n" on Windows. A program that proc starts does not
+ * get the file, unless it is the stdin, stdout or stderr of the program.
  *
  * Return: 0, or a BAZO_E* code.
  */
 int bazo_fopen(FILE **fp, const char *path, const char *mode) BAZO_MUST_CHECK;
+
+/**
+ * bazo_read_stream() - Read the rest of a stream.
+ * @fp: The stream.
+ * @sb: Buffer. The bytes are added at its end.
+ *
+ * Reads to the end of the file. The end of a pipe comes when no program can
+ * write to it any more. On an error, @sb keeps its old length.
+ *
+ * Return: 0, or a BAZO_E* code.
+ */
+int bazo_read_stream(FILE *fp, struct bazo_sbuf *sb) BAZO_MUST_CHECK;
 
 /**
  * bazo_read_file() - Read a whole file.

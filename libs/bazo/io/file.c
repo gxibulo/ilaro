@@ -6,15 +6,12 @@
 #include "bazo/path/path.h"
 #include "bazo/sbuf/sbuf.h"
 
-int bazo_read_file(const char *path, struct bazo_sbuf *sb)
+int bazo_read_stream(FILE *fp, struct bazo_sbuf *sb)
 {
 	size_t len = sb->len;
 	size_t n;
-	FILE *fp;
-	int err = bazo_fopen(&fp, path, "r");
+	int err;
 
-	if (err)
-		return err;
 	errno = 0;
 	do {
 		err = bazo_sbuf_grow(sb, 8192);
@@ -25,13 +22,20 @@ int bazo_read_file(const char *path, struct bazo_sbuf *sb)
 	} while (n);
 	if (!err && ferror(fp))
 		err = bazo_error_from_errno(errno);
-	fclose(fp);
-	if (err) {
-		bazo_sbuf_setlen(sb, len);
+	bazo_sbuf_setlen(sb, err ? len : sb->len);
+	return err;
+}
+
+int bazo_read_file(const char *path, struct bazo_sbuf *sb)
+{
+	FILE *fp;
+	int err = bazo_fopen(&fp, path, "r");
+
+	if (err)
 		return err;
-	}
-	sb->buf[sb->len] = '\0';
-	return 0;
+	err = bazo_read_stream(fp, sb);
+	fclose(fp);
+	return err;
 }
 
 int bazo_write_file(const char *path, const void *buf, size_t len)
