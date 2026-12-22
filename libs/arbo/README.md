@@ -3,14 +3,15 @@
 arbo is a text format for data that people write and programs read:
 configuration, build descriptions and the inputs of other tools. A file
 describes a tree of named nodes that hold values. Conditions choose the
-lines that count, and lookups take values from the program that reads
-the file.
+lines that count. Lookups take values from other nodes, or from the
+program that reads the file.
 
 ```
 # The text editor of the project.
 program.edit {
 	version 1.10
 	summary "A small text editor"
+	package edit-${version}.tar.gz
 	sources main.c buffer.c
 	if ${os} eq "windows"
 		sources console_win.c
@@ -27,13 +28,15 @@ program.edit {
 }
 ```
 
-When the program gives `linux` as the value of `os`, the file gives
-these values:
+`${version}` is the value of the node `version` in the same block. No
+node has the name `os`: the program that reads the file gives its
+value. With `linux` for `os`, the file gives these values:
 
 | Node | Words of the value |
 |---|---|
 | `program.edit.version` | `1.10` |
 | `program.edit.summary` | `A small text editor`, one word |
+| `program.edit.package` | `edit-1.10.tar.gz` |
 | `program.edit.sources` | `main.c` `buffer.c` |
 | `program.edit.sources` | `console_posix.c`, a second value |
 | `program.edit.flags` | `-D_GNU_SOURCE` |
@@ -57,13 +60,12 @@ Read a file and get the values of one node:
 
 #include "arbo/arbo.h"
 
-/* Give the value of a name. Here only `os` has a value. */
+/* Give the value of `os`. arbo searches the tree for the other names. */
 static int lookup(const struct arbo_ctx *ctx, const char *name,
 		  struct bazo_svec *value, void *data)
 {
-	(void)ctx;
 	if (strcmp(name, "os"))
-		return ARBO_ENOENT;
+		return arbo_lookup_default(ctx, name, value);
 	return bazo_svec_push(value, data);
 }
 
@@ -135,9 +137,10 @@ The block in `project.arbo` now ends with these lines:
 - Strict. A mistake in a name, a block, a condition or a lookup gives
   an error with `file:line`. For example, a condition without `${}`, a
   quote that does not end and an `if` without `endif` are errors.
-- The program gives the values for conditions and lookups. So one file
-  serves every configuration, and a program can evaluate it again
-  after a value changes.
+- A lookup takes its value from the closest node with its name, or
+  from the program. So a file can use its own values, one file serves
+  every configuration, and a program can evaluate it again after a
+  value changes.
 - Long text, such as a help text, needs no escapes.
 - A program can write what a person can write. It can make and change
   every file, with its conditions and comments, and the library writes
@@ -383,13 +386,12 @@ say \"hello
 
 ### Lookups
 
-`${name}` is the value of `name`. The program that reads the file gives
-this value, see [Evaluation](#evaluation). `${name}` is the only way to
-refer to a value.
-
-When the program gives `-Wall -g` for `flags` and `src` for `dir`:
+`${name}` is the value of `name`. It is the only way to refer to a
+value.
 
 ```
+flags -Wall -g
+dir src
 # the two words of the value: `-Wall` and `-g`
 all ${flags}
 # one word: `-Wall -g`
@@ -412,16 +414,29 @@ cost 5$ $dir
   between them, as `${program.edit.sources}`.
 - Lookups work in the words of value lines and in expressions. Names and
   text lines have no lookups.
-- A name that the program does not know is an error.
 - An empty value is not an error. It is a value with no words or with
   one empty word, as the value lines `x` and `x ""` give. In quotes, in
   a longer word and in an expression, both are the empty text.
+
+The value comes from the tree or from the program:
+
+- arbo searches the tree for the closest node `name`: in the block of
+  the line, and then in the blocks around it. See
+  [The search for a name](#the-search-for-a-name).
+- A `.` or a `^` before the name sets where this search starts.
+  `${.flags}` is the node `flags` of the root, and `${^flags}` is the
+  closest `flags` above the block of the line.
+- A program can give values of its own, as it gives `os` in the first
+  example. See [The lookup](#the-lookup).
+- A name without a value is an error.
 
 ```
 # error: `${` without `}`
 inc -I${dir
 # error: a space in `${}`
 inc -I${my dir}
+# error: `^` stands only before the name
+inc ${flags^}
 ```
 
 ### Text lines
@@ -639,17 +654,142 @@ A program reads arbo files in two steps.
 - Evaluation does not change the parsed tree. A program can evaluate
   the same node again with other values.
 - Parse reports only syntax errors. Evaluation reports the other errors,
-  such as text next to `==`, a name the program does not know or a
-  loop, and only in the lines it tests.
+  such as text next to `==`, a name without a value or a loop, and
+  only in the lines it tests.
 - An error in either step gives `file:line: message`.
+
+### The search for a name
+
+The value of `${name}` comes from a node of the tree. arbo looks for
+the node `name` in the block of the line, then in the block around it,
+and so on up to the root. The closest node gives the value:
+
+```
+flags -Wall
+program {
+	flags -O1
+	edit {
+		flags -O2
+		# `cc -O2`: this block has a node `flags`
+		run cc ${flags}
+	}
+	view {
+		# `cc -O1`: the `flags` of the block around this one
+		run cc ${flags}
+	}
+}
+# `cc -Wall`
+tool.run cc ${flags}
+```
+
+- The search starts at the node above the node of the line. In the
+  block `edit`, the line `run` names the node `program.edit.run`, so
+  the search starts at `program.edit`. arbo looks for `flags` under
+  this node, then under `program`, and then under the root.
+- A line with a path is the same as the line in its blocks. The line
+  `program.edit.run cc ${flags}`, outside every block, gives `cc -O2`
+  too.
+- A name with dots is searched as a whole. For `${cc.path}` in the
+  block `edit`, arbo looks for `program.edit.cc.path`, then for
+  `program.cc.path`, and then for `cc.path`.
+- The search goes only up. In the block `view`, `${flags}` does not
+  find `program.edit.flags`.
+- For a `${name}` in an expression, the search starts at the node of
+  the block around the `if`, or at the root.
+- When no node gives a value, the result is the error
+  `unknown name 'flags'`.
+
+Only a kept value line gives a value:
+
+```
+flags -O2
+debug 0
+program.edit {
+	if ${debug}
+		flags -g
+	endif
+	# `cc -O2`: the line `flags -g` is not kept
+	run cc ${flags}
+}
+```
+
+- The first node with a kept value line ends the search. The value is
+  the words of all kept value lines of this node, in the order of the
+  lines. With `debug 1`, the line `flags -g` is kept, and `run` is
+  `cc -g`.
+- A kept line without words gives a value with no words. With the line
+  `flags` in the block, `run` is `cc`.
+- A node without a kept value line gives no value, and the search goes
+  on in the nodes above. This is a node whose value lines are all in
+  false branches, and a node that has only nodes under it.
+
+A `.` or a `^` before the name sets where the search starts:
+
+| Lookup | Where arbo looks for `flags` |
+|---|---|
+| `${flags}` | Under the node above the line, then under each node above it |
+| `${.flags}` | Only under the root: the name is a full path |
+| `${^flags}` | As `${flags}`, but the search starts one node higher |
+| `${^^flags}` | As `${flags}`, but the search starts two nodes higher |
+
+```
+flags -Wall
+program {
+	# `-Wall -O1`: the `flags` above this block, and one more word
+	flags ${^flags} -O1
+	edit {
+		# `-Wall -O1 -g`
+		flags ${^flags} -g
+		# `-Wall`: the `flags` of the root
+		warn ${.flags}
+		# `-Wall -O1`: the full path of a node
+		base ${.program.flags}
+	}
+}
+```
+
+- A value cannot use its own node. In the block `program`, the line
+  `flags ${flags} -O1` is a loop, and a loop is an error: `${flags}`
+  finds the node of the line itself. `${^flags}` starts above the
+  block, so it gives the `flags` of the root.
+- `^` can stand more than once, and a path can follow it:
+  `${^^cc.path}`.
+- No node is above the root. Outside every block, the line
+  `run cc ${^flags}` is an error.
+
+A name in the value of a node is searched from the place where this
+value is written, not from the place of the lookup that needs it:
+
+```
+dir /usr
+inc -I${dir}/include
+program {
+	dir /opt
+	# `cc -I/usr/include`: `inc` uses the `dir` of the root
+	run cc ${inc}
+}
+```
 
 ### The lookup
 
-For each `${name}`, arbo asks the program for the value. It gives the
-program the name and a context. The context tells:
+arbo gets the value of `${name}` in one of two ways:
+
+- A program without values of its own gives arbo no lookup function.
+  Then arbo searches the tree for each name, as
+  [The search for a name](#the-search-for-a-name) describes.
+- A program with a lookup function gets every `${name}`. arbo does not
+  search the tree first: the function decides. It can know the value
+  at once, as a build tool knows `os`. It can let arbo search the tree.
+  Or the value depends on other nodes by a rule of the program, as in
+  the config tool below.
+
+arbo gives the function the name and a context. The context tells:
 
 - Which names are looked up now, in the order of the requests, and
-  where each `${name}` is written: the block and `file:line`.
+  where each `${name}` is written: `file:line`.
+- The node where the search for the name starts. A `.` and a `^`
+  before the name only move this node, so the function gets the name
+  without them.
 - How the value is used: as a number or as text. arbo needs a number
   when `${name}` is tested as true or false, and when it is one side of
   `==`, `!=`, `<`, `>`, `<=` or `>=`. In all other places the value is
@@ -657,29 +797,30 @@ program the name and a context. The context tells:
   `ne`. So a program can give `1` for a bool in `if ${debug}`, and
   `yes` in a word.
 
-A program can know the value at once, as a build tool knows `os`. Or
-the value depends on other values of the tree. Then the program asks
-arbo, and it passes the context on:
+A function whose value depends on other values of the tree asks arbo,
+and it passes the context on:
 
-- It asks for the values of a node. arbo evaluates the node, and asks
-  the program for each `${name}` that it meets.
-- It asks for the value of another name. arbo asks the program for it.
+- It asks for the values of a node. arbo evaluates the node, and looks
+  up each `${name}` that it meets.
+- It asks for the value of another name.
+- It asks for the search in the tree.
 
-arbo adds a name to the context before it asks the program for it. When
-the context already has the same name, written in the same block, its
-value needs itself. This is a loop. arbo reports it as an error, with
-the names in the context. The block is part of the rule, because a
-program can search a name from the block where `${name}` is written.
-Then `${flags}` in two blocks is two names.
+arbo adds a name to the context before it looks the name up. When the
+context already has the same name with the same start node, its value
+needs itself. This is a loop. arbo reports it as an error, with the
+names in the context. The start node is part of the rule: `${flags}` in
+two blocks is two lookups, and each can find another node.
 
 A program that needs the value of a name for itself asks arbo in the
-same way, without a context. Then arbo starts a new context.
+same way, with the node where the search starts. Then arbo starts a
+new context.
 
 ### Example: a config tool
 
 A config tool keeps its options in arbo files. arbo does not know the
 names `default` and `force` in the examples below. The tool gives them
-their meaning.
+their meaning. Its lookup function has the rule for the value of an
+option, so it does not use the search in the tree.
 
 ```
 log {
@@ -1006,6 +1147,9 @@ item:
   `arbo_eval(arbo_find(...), ...)` needs no check between the calls.
 - `arbo_eval()` and `arbo_eval_one()` add their result at the end of
   `out` and `words`.
+- The context tells how a lookup gets its value. A context without a
+  lookup function, `ARBO_CTX_INIT(NULL, NULL, &msg)`, searches the tree
+  for every name.
 - `arbo_eval_tree()` adds one file to the second tree for each file of
   the first one, with the kept value lines and blocks. The new files
   have no conditions, no lookups, no comments and no empty lines, and
@@ -1017,6 +1161,7 @@ item:
   program.edit {
   	version 1.10
   	summary "A small text editor"
+  	package edit-1.10.tar.gz
   	sources main.c buffer.c
   	sources console_posix.c
   	flags -D_GNU_SOURCE
@@ -1029,7 +1174,10 @@ item:
 ### The lookup function
 
 For each `${name}`, arbo calls the lookup function of the context. The
-function adds the words of the value at the end of `value`.
+function adds the words of the value at the end of `value`. `lookup()`
+in [Use](#use) knows one name, and it lets arbo search the tree for the
+other names. The function of a config tool gives every value by its own
+rule:
 
 ```c
 /* The value of an option: its `force` value, or its `default` value. */
@@ -1054,9 +1202,9 @@ The context that the function gets tells:
 
 | Field | Contents |
 |---|---|
-| `ctx->name` | The name that is looked up |
+| `ctx->name` | The name that is looked up, without `.` and `^` |
 | `ctx->use` | `ARBO_NUMBER` or `ARBO_TEXT` |
-| `ctx->block` | The node of the block where `${name}` is written |
+| `ctx->from` | The node where the search for the name starts |
 | `ctx->file` | The name of the file where `${name}` is written |
 | `ctx->lineno` | The line where `${name}` is written |
 | `ctx->up` | The context of the lookup that waits for this value |
@@ -1067,26 +1215,35 @@ The context that the function gets tells:
 - `ctx->use` tells how arbo uses the value, see
   [The lookup](#the-lookup). In a string in quotes, the use is always
   `ARBO_TEXT`.
-- `ctx->block` is the root for a `${name}` outside every block. With
-  it, a program can search a name from the block where it is written:
-  `arbo_find(ctx->block, name)`.
+- `ctx->from` is the node above the node of the line. For a `${name}`
+  in an expression, it is the node of the block around the `if`, or
+  the root. A `.` before the name makes it the root, and each `^`
+  moves it one node up. Above the root, it is NULL.
+- `arbo_lookup_default()` is the search in the tree. It looks for the
+  name under `ctx->from`, and then under each node above it. It
+  returns `ARBO_ENOENT` when no node gives a value, so the function can
+  return its result as it is.
+- A function with another search uses `ctx->from` itself, for example
+  with `arbo_find(ctx->from, name)` and `arbo_eval()`.
 - `ctx->up` leads from a lookup to all the lookups that wait for it,
   and at the end to the context of the program, which has no name.
 - `arbo_lookup()` asks for the value of a name, as `${name}` does. A
   program uses it for the first name that it needs, and a lookup
-  function uses it for a name that its value depends on. For such a
-  request, `block` and `file` of the new context are NULL.
-- A context without a lookup function knows no name: every `${name}` is
-  an error.
-- arbo keeps no values. It calls the function each time it meets
+  function uses it for a name that its value depends on. It takes the
+  node where the search starts, such as `t.root`, and the name can
+  start with `.` or `^`. For such a request, `file` of the new context
+  is NULL.
+- A context without a lookup function searches the tree for every
+  name.
+- arbo keeps no values. It looks a name up each time it meets
   `${name}`.
 
 ### Loops
 
 A lookup is a loop when its value needs itself. arbo finds it in the
 context: one of the lookups that wait has the same name and the same
-block, and was asked with the same `lookup` and the same `data`. Then
-the result is `ARBO_EDATA`, with the names in the message:
+start node, and was asked with the same `lookup` and the same `data`.
+Then the result is `ARBO_EDATA`, with the names in the message:
 
 ```text
 options.arbo:2: loop: tls -> net -> tls
@@ -1376,10 +1533,11 @@ It makes three changes, and it repeats them until none is left:
 - Two items are in a row when no line is between them, also no comment
   and no empty line.
 - A block between the two `if` statements stops change 2, because a
-  program can give a name another value in each block.
+  name can have another value in each block.
 - arbo assumes that an expression has the same value at every line of
-  one block. This holds when the value of a name depends only on the
-  name and on the block where `${name}` is written.
+  one block. This holds for the search in the tree. It holds for a
+  lookup function when its value depends only on the name and on the
+  node where the search starts.
 - An `if` statement or a block that goes away is freed. The other
   items and all nodes stay at their addresses.
 - The call needs no memory. So it cannot fail, and it returns nothing.
@@ -1413,9 +1571,11 @@ It makes three changes, and it repeats them until none is left:
   leave the tree as it was, and a failed evaluation or `arbo_write()`
   leaves its output as it was.
 - The lookup function returns `ARBO_ENOENT` for a name that it does not
-  know. arbo makes the error `unknown name 'X'` from it. For an error
-  of its own, the function calls `arbo_error()` and returns its result.
-  Every other code goes to the caller of the evaluation as it is.
+  know. arbo makes the error `unknown name 'X'` from it, with the name
+  as it is written. The search in the tree gives the same error when
+  no node gives a value. For an error of its own, the function calls
+  `arbo_error()` and returns its result. Every other code goes to the
+  caller of the evaluation as it is.
 - `arbo_parse_file()` and `arbo_write_file()` return the code of the
   file error when the file cannot be read or written, for example
   `ARBO_ENOENT`. They write no message then.
@@ -1430,8 +1590,16 @@ It makes three changes, and it repeats them until none is left:
   other. The same limit holds for `(` and `!` in one expression.
 - Blocks and the levels of a name have no limit.
 - A file, a block or a branch holds at most 2,000,000,000 items.
-- A lookup function runs on the C stack of the evaluation that calls
-  it. `ARBO_MAX_LOOKUPS` limits this depth.
+- A lookup runs on the C stack of the evaluation that needs it, with
+  and without a lookup function. `ARBO_MAX_LOOKUPS` limits this depth.
+  100 lookups that wait for each other need about 200 KB of stack.
+  With 64 nested `(` around each of them, they need up to 2 MB.
+- The time of an evaluation has no limit. arbo keeps no lookup values,
+  so it evaluates a node again for each lookup. When each name uses
+  the name before it twice, the work doubles with each name: a chain
+  of 20 such names needs about 2,000,000 lookups. A program that
+  evaluates files from an unknown source needs a time limit of its
+  own.
 - `arbo_write_file()` writes into the file itself. When the write
   fails, the file can have only a part of the text.
 - Not in this version: a function that changes the name of an item or
@@ -1450,6 +1618,7 @@ works on:
 | `arbo_parse()`, `arbo_write()`, `arbo_simplify()` | the size of the text |
 | `arbo_find()` | the length of the path |
 | `arbo_eval()` | the lines of the node, and the branches around each line |
+| A lookup that searches the tree | the nodes above the line, and the lines of the node that it finds |
 | `arbo_set_words()`, `arbo_set_comment()`, `arbo_set_expr()` | the length of the new text |
 | `arbo_add_*()` | the length of the new line |
 | `arbo_move()`, `arbo_remove()` | the number of items in the item |
@@ -1546,7 +1715,7 @@ wchar      ::= [^#x20#x9"#x0]
 string     ::= '"' (qchar | escape | lookup)* '"'
 qchar      ::= [^"\#x0]
 escape     ::= '\' ([^A-Za-z0-9#x0] | 'n' | 'r' | 't')
-lookup     ::= '${' name '}'
+lookup     ::= '${' ('.' | '^'+)? name '}'
 
 S          ::= #x20 | #x9
 ```
@@ -1559,6 +1728,8 @@ S          ::= #x20 | #x9
   So `name {` is never a value with the word `{`.
 - In a `word` and in a `string`, `${` always starts a `lookup`. A `$`
   is a `wchar` or a `qchar` only when no `{` follows it.
+- In a `lookup`, the `.` and the `^` before the name are not part of
+  the name. They set where the search for the name starts.
 - In `text`, one space right after `|` is not part of the text.
 
 ### Grammar of an expression
@@ -1672,6 +1843,7 @@ See `arbo.h`:
 - `arbo_eval_one()`
 - `arbo_eval_tree()`
 - `arbo_lookup()`
+- `arbo_lookup_default()`
 - `arbo_error()`
 - `ARBO_MAX_DEPTH`, `ARBO_MAX_LOOKUPS`
 

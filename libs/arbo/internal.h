@@ -11,7 +11,9 @@
 /* The parts of a tree that only arbo uses. They are not part of the API. */
 
 /**
- * define ARBO_PIECE_LOOKUP - Flag of a piece: it is a lookup, @s is the name.
+ * define ARBO_PIECE_LOOKUP - Flag of a piece: it is a lookup.
+ *
+ * @s is the name as it is written, with the `.` or the `^` at its start.
  */
 #define ARBO_PIECE_LOOKUP 1u
 
@@ -34,7 +36,8 @@
 
 /**
  * struct arbo_piece - A part of a word: text, or a lookup.
- * @s:     The text, or the name of the lookup, with a 0 byte at the end.
+ * @s:     The text, or the name of the lookup as it is written, with a 0
+ *         byte at the end.
  * @len:   Number of bytes in @s.
  * @flags: The ARBO_PIECE flags.
  *

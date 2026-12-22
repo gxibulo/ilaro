@@ -816,10 +816,14 @@ enum arbo_use {
  * typedef arbo_lookup_fn - Give the value of a name.
  * @ctx:   The context of this lookup. Pass it to every arbo function that
  *         the function calls.
- * @name:  The name, as it is written in `${name}`.
+ * @name:  The name, as it is written in `${name}`, without the `.` or the
+ *         `^` at its start. These only set @from of the context.
  * @value: The function adds the words of the value at its end. It may
  *         hold other words already.
  * @data:  @data of the context.
+ *
+ * The function can call arbo_lookup_default() for a name that it does not
+ * handle itself.
  *
  * Return: 0, ARBO_ENOENT when it does not know @name, ARBO_EDATA when it
  * has written a message with arbo_error(), or another ARBO_E* code.
@@ -830,15 +834,21 @@ typedef int arbo_lookup_fn(const struct arbo_ctx *ctx,
 
 /**
  * struct arbo_ctx - The context of an evaluation.
- * @lookup: Gives the values of the names. NULL when no name has a value.
+ * @lookup: Gives the values of the names. NULL: arbo searches the tree for
+ *          each name, as arbo_lookup_default() does.
  * @data:   Passed to @lookup.
  * @msg:    Gets the message when a result is ARBO_EDATA. It may be NULL.
  * @up:     The context that this lookup was made in. NULL in the context
  *          of the program.
- * @name:   The name that is looked up. NULL in the context of the program.
+ * @name:   The name that is looked up, without the `.` or the `^` at its
+ *          start. NULL in the context of the program.
  * @use:    How arbo uses the value of @name.
- * @block:  The block where `${name}` is written: its node, or the root.
- *          NULL when the program asked for @name.
+ * @from:   The node where the search for @name starts. For a `${name}` in
+ *          a value line, it is the node above the node of the line. For
+ *          one in a condition, it is the node of the block around the
+ *          `if`, or the root. `${.name}` starts at the root, and each `^`
+ *          of `${^name}` starts one node higher. NULL above the root, and
+ *          when the program asked for @name without a node.
  * @file:   The name of the file where `${name}` is written, or NULL.
  * @lineno: The line where `${name}` is written. 0 when the program asked
  *          for @name, or added the line.
@@ -850,7 +860,7 @@ typedef int arbo_lookup_fn(const struct arbo_ctx *ctx,
  * wait for it.
  *
  * A lookup is a loop when one of these lookups has the same @name and the
- * same @block, and was asked with the same @lookup and the same @data:
+ * same @from, and was asked with the same @lookup and the same @data:
  * then the value of @name needs itself. arbo reports a loop as an error.
  *
  * A lookup function can pass on a copy of its context with another @lookup
@@ -864,7 +874,7 @@ struct arbo_ctx {
 	const struct arbo_ctx *up;
 	const char *name;
 	enum arbo_use use;
-	const struct arbo_node *block;
+	const struct arbo_node *from;
 	const char *file;
 	size_t lineno;
 	size_t depth;
@@ -872,7 +882,7 @@ struct arbo_ctx {
 
 /**
  * ARBO_CTX_INIT() - Initializer for the context of a program.
- * @fn:  The lookup function, or NULL.
+ * @fn:  The lookup function, or NULL for the search in the tree.
  * @arg: Passed to @fn.
  * @buf: struct bazo_sbuf pointer for the messages, or NULL.
  */
@@ -882,7 +892,7 @@ struct arbo_ctx {
 /**
  * arbo_ctx_init() - Make the context of a program.
  * @ctx:    The context.
- * @lookup: The lookup function, or NULL.
+ * @lookup: The lookup function, or NULL for the search in the tree.
  * @data:   Passed to @lookup.
  * @msg:    Buffer for the messages, or NULL.
  *
@@ -991,20 +1001,49 @@ int arbo_eval_tree(const struct arbo *t,
  * arbo_lookup() - Ask for the value of a name, as `${name}` does.
  * @ctx:   The context: the one of the program, or the one that the lookup
  *         function got.
- * @name:  The name.
+ * @from:  The node where the search for @name starts, for example the
+ *         root of the tree. It may be NULL.
+ * @name:  The name, as it is written in `${name}`. It can start with `.`
+ *         or with `^`.
  * @use:   How the caller uses the value.
  * @value: Gets the words of the value at its end. On an error, it does not
  *         change.
  *
- * Calls the lookup function of @ctx with a new context under @ctx. The
- * @block of the new context is NULL. A loop is an error, see struct arbo_ctx.
+ * Calls the lookup function of @ctx with a new context under @ctx. Without
+ * a lookup function, it searches the tree, as arbo_lookup_default() does.
+ * A loop is an error, see struct arbo_ctx.
  *
  * Return: 0, ARBO_EDATA with a message in @msg of the context, ARBO_ENOMEM,
  * or the code of the lookup function.
  */
-int arbo_lookup(const struct arbo_ctx *ctx, const char *name,
-		enum arbo_use use, struct bazo_svec *value)
+int arbo_lookup(const struct arbo_ctx *ctx, const struct arbo_node *from,
+		const char *name, enum arbo_use use, struct bazo_svec *value)
 	BAZO_MUST_CHECK;
+
+/**
+ * arbo_lookup_default() - Search the tree for the value of a name.
+ * @ctx:   The context that the lookup function got.
+ * @name:  The name: a path without `.` or `^` at its start, as "flags" or
+ *         "cc.path".
+ * @value: Gets the words of the value at its end. On an error, it does not
+ *         change.
+ *
+ * This is the lookup of a context without a lookup function. A lookup
+ * function calls it for a name that it does not handle itself.
+ *
+ * It looks for the node @name under @from of @ctx, then under the node
+ * above it, and so on up to the root. The first node with a kept value
+ * line gives the value: the words of all its kept value lines, in the
+ * order of the lines. A kept line without words gives a value with no
+ * words. A node without a kept value line gives no value, so the search
+ * goes on.
+ *
+ * Return: 0, ARBO_ENOENT when no node gives a value, ARBO_EDATA with a
+ * message in @msg of the context, ARBO_ENOMEM, or the code of the lookup
+ * function.
+ */
+int arbo_lookup_default(const struct arbo_ctx *ctx, const char *name,
+			struct bazo_svec *value) BAZO_MUST_CHECK;
 
 /**
  * arbo_error() - Write the message of an error in a lookup function.

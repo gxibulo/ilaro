@@ -283,6 +283,12 @@ static int lookup(struct parser *p, size_t first, const char **sp,
 	const char *level;
 	char tmp[12];
 
+	/* A `.`, or one or more `^`, can stand before the name. */
+	if (s < end && *s == '.')
+		s++;
+	else
+		while (s < end && *s == '^')
+			s++;
 	for (;;) {
 		level = s;
 		while (s < end && is_plain(*s))

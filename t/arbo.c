@@ -121,6 +121,10 @@ static int nlookups;	/* calls of lookup() */
 	" is not an escape; '\\' stands before 'n', 'r' or 't', or before a " \
 	"character that is not a letter or a digit"
 
+/* The end of the message for a character that is not in a name. */
+#define NOT_IN_NAME \
+	" in '${}'; the name has only letters, digits, '_' and '.'"
+
 /* The end of the message for a comment that is not a line of its own. */
 #define OWN_LINE "; write it on a line of its own"
 
@@ -498,34 +502,51 @@ static int formats(const char *text, const char *want)
 }
 
 /*
- * Parse the text and evaluate the whole tree with the values of vars. Is
+ * Parse the text and evaluate the whole tree with a lookup function. Is
  * `want` the text form of the result?
  */
-static int evals(const char *text, const char *want)
+static int evals_with(arbo_lookup_fn *fn, void *data, const char *text,
+		      const char *want)
 {
 	struct arbo t = ARBO_INIT(t);
 	struct arbo out = ARBO_INIT(out);
 	struct bazo_sbuf msg = BAZO_SBUF_INIT;
-	struct arbo_ctx ctx =
-		ARBO_CTX_INIT(lookup, (void *)vars, &msg);
+	struct arbo_ctx ctx = ARBO_CTX_INIT(fn, data, &msg);
 	int ok;
 
 	ok = !parse(&t, text, &msg) && !arbo_eval_tree(&t, &ctx, &out) &&
 	     said(&msg, "") && same(&out, want) && sound(&out);
+	if (!ok && msg.len)
+		printf("# the message is: %s\n", msg.buf);
 	arbo_release(&t);
 	arbo_release(&out);
 	bazo_sbuf_release(&msg);
 	return ok;
 }
 
-/* Does the text parse, and fail in the evaluation with the message `want`? */
-static int fails(const char *text, const char *want)
+/* The same with the values of vars. */
+static int evals(const char *text, const char *want)
+{
+	return evals_with(lookup, (void *)vars, text, want);
+}
+
+/* The same without a lookup function: arbo searches the tree. */
+static int finds(const char *text, const char *want)
+{
+	return evals_with(NULL, NULL, text, want);
+}
+
+/*
+ * Does the text parse, and fail in the evaluation with a lookup function
+ * with the message `want`?
+ */
+static int fails_with(arbo_lookup_fn *fn, void *data, const char *text,
+		      const char *want)
 {
 	struct arbo t = ARBO_INIT(t);
 	struct arbo out = ARBO_INIT(out);
 	struct bazo_sbuf msg = BAZO_SBUF_INIT;
-	struct arbo_ctx ctx =
-		ARBO_CTX_INIT(lookup, (void *)vars, &msg);
+	struct arbo_ctx ctx = ARBO_CTX_INIT(fn, data, &msg);
 	int ok;
 
 	ok = !parse(&t, text, &msg) &&
@@ -536,6 +557,18 @@ static int fails(const char *text, const char *want)
 	arbo_release(&out);
 	bazo_sbuf_release(&msg);
 	return ok;
+}
+
+/* The same with the values of vars. */
+static int fails(const char *text, const char *want)
+{
+	return fails_with(lookup, (void *)vars, text, want);
+}
+
+/* The same without a lookup function: arbo searches the tree. */
+static int misses(const char *text, const char *want)
+{
+	return fails_with(NULL, NULL, text, want);
 }
 
 /*
@@ -1019,8 +1052,25 @@ static void syntax(void)
 		  "only letters, digits, '_' and '.'"));
 	check(bad("a ${}\n", "f:1: empty name level in '${}'"));
 	check(bad("a ${a..b}\n", "f:1: empty name level in '${}'"));
-	check(bad("a ${.a}\n", "f:1: empty name level in '${}'"));
 	check(bad("a ${a.}\n", "f:1: empty name level in '${}'"));
+	/* A `.`, or one or more `^`, can stand only before the name. */
+	check(bad("a ${.}\n", "f:1: empty name level in '${}'"));
+	check(bad("a ${^}\n", "f:1: empty name level in '${}'"));
+	check(bad("a ${^^}\n", "f:1: empty name level in '${}'"));
+	check(bad("a ${..a}\n", "f:1: empty name level in '${}'"));
+	check(bad("a ${^.a}\n", "f:1: empty name level in '${}'"));
+	check(bad("a ${.a.}\n", "f:1: empty name level in '${}'"));
+	check(bad("a ${.^a}\n", "f:1: unexpected '^'" NOT_IN_NAME));
+	check(bad("a ${a^}\n", "f:1: unexpected '^'" NOT_IN_NAME));
+	check(bad("a ${a.^b}\n", "f:1: unexpected '^'" NOT_IN_NAME));
+	check(bad("a ${^a^}\n", "f:1: unexpected '^'" NOT_IN_NAME));
+	check(bad("a ${^ a}\n", "f:1: unexpected space" NOT_IN_NAME));
+	check(bad("a ${^\n", "f:1: '${' without '}'"));
+	check(bad("a ${.", "f:1: '${' without '}'"));
+	check(bad("if ${^}\nendif\n", "f:1: empty name level in '${}'"));
+	check(bad("if ${.^a}\nendif\n", "f:1: unexpected '^'" NOT_IN_NAME));
+	check(bad("if \"${a^}\" eq \"\"\nendif\n",
+		  "f:1: unexpected '^'" NOT_IN_NAME));
 	check(bad("a ${a b}\n", "f:1: unexpected space in '${}'; the name "
 		  "has only letters, digits, '_' and '.'"));
 	check(bad("a ${\"b\"}\n", "f:1: unexpected '\"' in '${}'; the name has "
@@ -1443,7 +1493,7 @@ static void expressions(void)
 
 static void lookups(void)
 {
-	/* The example of the README, with C for flags and T for dir. */
+	/* A lookup alone, in quotes and in a longer word. */
 	check(evals("cmd ${C} \"${C}\" -I${T}/include\n",
 		    "cmd=[x][y][x y][-Ilinux/include]\n"));
 	/* A word that is only `${name}` gives all the words of the value. */
@@ -1468,7 +1518,7 @@ static void lookups(void)
 /* What record() saw in its last call. */
 static struct {
 	char name[32];
-	char block[64];
+	char from[64];
 	char file[16];
 	size_t lineno;
 	size_t depth;
@@ -1482,26 +1532,33 @@ static int record(const struct arbo_ctx *ctx, const char *name,
 {
 	struct bazo_sbuf sb = BAZO_SBUF_INIT;
 
-	check(ctx->block && !arbo_path(ctx->block, &sb));
-	check(strlen(name) < sizeof(seen.name) && sb.len < sizeof(seen.block));
+	/* The path of the node where the search starts, or "-" for none. */
+	if (ctx->from)
+		check(!arbo_path(ctx->from, &sb));
+	else
+		check(!bazo_sbuf_addstr(&sb, "-"));
+	check(strlen(name) < sizeof(seen.name) && sb.len < sizeof(seen.from));
 	strcpy(seen.name, ctx->name);
-	strcpy(seen.block, sb.buf);
+	strcpy(seen.from, sb.buf);
 	strcpy(seen.file, ctx->file);
 	seen.lineno = ctx->lineno;
 	seen.depth = ctx->depth;
 	seen.use = ctx->use;
 	/* The context above is the one of the program. */
 	seen.up_ok = ctx->up && !ctx->up->name && !ctx->up->up &&
-		     !ctx->up->depth && !ctx->up->file && !ctx->up->block &&
+		     !ctx->up->depth && !ctx->up->file && !ctx->up->from &&
 		     ctx->lookup == record && ctx->data == data &&
 		     ctx->name == name && data == (void *)vars;
 	bazo_sbuf_release(&sb);
 	return lookup(ctx, name, value, data);
 }
 
-/* Evaluate the text. Did record() see this name, use and line? */
+/*
+ * Evaluate the text. Did record() see this name, this use, this line, and
+ * the node with the path `from` as the start of the search?
+ */
 static int sees(const char *text, const char *name, enum arbo_use use,
-		const char *block, size_t lineno)
+		const char *from, size_t lineno)
 {
 	struct arbo t = ARBO_INIT(t);
 	struct arbo out = ARBO_INIT(out);
@@ -1512,7 +1569,7 @@ static int sees(const char *text, const char *name, enum arbo_use use,
 	memset(&seen, 0, sizeof(seen));
 	ok = !parse(&t, text, NULL) && !arbo_eval_tree(&t, &ctx, &out) &&
 	     !strcmp(seen.name, name) && seen.use == use &&
-	     !strcmp(seen.block, block) && seen.lineno == lineno &&
+	     !strcmp(seen.from, from) && seen.lineno == lineno &&
 	     !strcmp(seen.file, "f") && seen.depth == 1 && seen.up_ok;
 	arbo_release(&t);
 	arbo_release(&out);
@@ -1541,8 +1598,13 @@ static void context(void)
 	check(sees("if \"a\" ne ${T}\nx 1\nendif\n", "T", ARBO_TEXT, "", 1));
 	check(sees("if \"${X}\" == 16\nx 1\nendif\n", "X", ARBO_TEXT, "", 1));
 	check(sees("if \"${A}\"\nx 1\nendif\n", "A", ARBO_TEXT, "", 1));
-	/* The block where `${name}` is written, and its line. */
+	/* A value line: the node above the node of the line, and the line. */
 	check(sees("p.q {\n\n  x ${A}\n}\n", "A", ARBO_TEXT, "p.q", 3));
+	/* A line with a path gives the same node as the blocks. */
+	check(sees("p.q.x ${A}\n", "A", ARBO_TEXT, "p.q", 1));
+	check(sees("p {\n q.x ${A}\n}\n", "A", ARBO_TEXT, "p.q", 2));
+	check(sees("x \"a ${A}\"\n", "A", ARBO_TEXT, "", 1));
+	/* A condition names no node: the block around the `if` counts. */
 	check(sees("p {\n q {\n }\n if 0\n elif ${A}\n  x 1\n endif\n}\n", "A",
 		   ARBO_NUMBER, "p", 5));
 	check(sees("p {\n q {\n  if ${A}\n   r.x 1\n  endif\n }\n}\n", "A",
@@ -1605,7 +1667,7 @@ static int ask(const char *text, const struct var *user, const char *name,
 	nlookups = 0;
 	err = parse(&t, text, msg);
 	if (!err)
-		err = arbo_lookup(&ctx, name, ARBO_TEXT, &value);
+		err = arbo_lookup(&ctx, NULL, name, ARBO_TEXT, &value);
 	if (err)
 		ok = !want && !value.nr;
 	else
@@ -1724,9 +1786,9 @@ static void config(void)
 }
 
 /*
- * A lookup function that searches a name in the block where `${name}` is
- * written, and then from the root. The value is all the values of the
- * node.
+ * A lookup function with its own search: it looks for a name under the
+ * node where the search starts, and then under the root. The value is all
+ * the values of the node.
  */
 static int scoped(const struct arbo_ctx *ctx, const char *name,
 		  struct bazo_svec *value, void *data)
@@ -1738,7 +1800,7 @@ static int scoped(const struct arbo_ctx *ctx, const char *name,
 	size_t j;
 	int err;
 
-	n = arbo_find(ctx->block, name);
+	n = arbo_find(ctx->from, name);
 	if (!n)
 		n = arbo_find(t->root, name);
 	if (!n)
@@ -1756,8 +1818,11 @@ static void scopes(void)
 {
 	struct arbo t = ARBO_INIT(t);
 	struct bazo_sbuf msg = BAZO_SBUF_INIT;
-	struct arbo_ctx ctx = ARBO_CTX_INIT(scoped, &t, &msg);
+	struct arbo_ctx own = ARBO_CTX_INIT(scoped, &t, &msg);
+	struct arbo_ctx none = ARBO_CTX_INIT(NULL, NULL, &msg);
 	struct arbo_values vals = ARBO_VALUES_INIT;
+	const struct arbo_ctx *ctx;
+	int i;
 
 	check(!parse(&t,
 		     "target.lib {\n"
@@ -1774,20 +1839,26 @@ static void scopes(void)
 		     "\tx ${y}\n"
 		     "\ty ${x}\n"
 		     "}\n", &msg));
-	check(!arbo_eval(arbo_find(t.root, "target.app.recipe"),
-			 &ctx, &vals) && said(&msg, ""));
-	/* Each `recipe` line is one value. */
-	check(vals.nr == 2 && vals.v[0].words.nr == 4 &&
-	      !strcmp(vals.v[0].words.v[0], "cc") &&
-	      !strcmp(vals.v[0].words.v[1], "-DLIB") &&
-	      !strcmp(vals.v[0].words.v[2], "-Ilib") &&
-	      !strcmp(vals.v[0].words.v[3], "-DAPP"));
-	check(vals.nr == 2 && vals.v[1].words.nr == 2 &&
-	      !strcmp(vals.v[1].words.v[1], "a.out"));
-	/* The same name in the same block again is a loop. */
-	check(arbo_eval(arbo_find(t.root, "bad.x"), &ctx, &vals) == ARBO_EDATA);
-	check(said(&msg, "f:12: loop: y -> x -> y") && vals.nr == 2);
-	arbo_values_release(&vals);
+	/* The search of arbo gives the same as the one of scoped(). */
+	for (i = 0; i < 2; i++) {
+		ctx = i ? &none : &own;
+		bazo_sbuf_setlen(&msg, 0);
+		check(!arbo_eval(arbo_find(t.root, "target.app.recipe"),
+				 ctx, &vals) && said(&msg, ""));
+		/* Each `recipe` line is one value. */
+		check(vals.nr == 2 && vals.v[0].words.nr == 4 &&
+		      !strcmp(vals.v[0].words.v[0], "cc") &&
+		      !strcmp(vals.v[0].words.v[1], "-DLIB") &&
+		      !strcmp(vals.v[0].words.v[2], "-Ilib") &&
+		      !strcmp(vals.v[0].words.v[3], "-DAPP"));
+		check(vals.nr == 2 && vals.v[1].words.nr == 2 &&
+		      !strcmp(vals.v[1].words.v[1], "a.out"));
+		/* The same name from the same node again is a loop. */
+		check(arbo_eval(arbo_find(t.root, "bad.x"), ctx, &vals) ==
+		      ARBO_EDATA);
+		check(said(&msg, "f:12: loop: y -> x -> y") && vals.nr == 2);
+		arbo_values_release(&vals);
+	}
 	arbo_release(&t);
 	bazo_sbuf_release(&msg);
 }
@@ -1847,6 +1918,491 @@ static void instances(void)
 	bazo_sbuf_release(&msg);
 }
 
+/* Without a lookup function, arbo searches the tree for a name. */
+static void default_lookup(void)
+{
+	struct arbo t = ARBO_INIT(t);
+	struct bazo_sbuf msg = BAZO_SBUF_INIT;
+	struct bazo_sbuf sb = BAZO_SBUF_INIT;
+	struct arbo_ctx none = ARBO_CTX_INIT(NULL, NULL, &msg);
+	struct bazo_svec words = BAZO_SVEC_INIT;
+	int i;
+
+	/* The examples of the README. */
+	check(finds("flags -Wall -g\n"
+		    "dir src\n"
+		    "all ${flags}\n"
+		    "one \"${flags}\"\n"
+		    "inc -I${dir}/include\n"
+		    "cost 5$ $dir\n",
+		    "flags=[-Wall][-g]\n"
+		    "dir=[src]\n"
+		    "all=[-Wall][-g]\n"
+		    "one=[-Wall -g]\n"
+		    "inc=[-Isrc/include]\n"
+		    "cost=[5$][$dir]\n"));
+	check(finds("flags -Wall\n"
+		    "program {\n"
+		    "\tflags ${^flags} -O1\n"
+		    "\tedit {\n"
+		    "\t\tflags ${^flags} -g\n"
+		    "\t\twarn ${.flags}\n"
+		    "\t\tbase ${.program.flags}\n"
+		    "\t}\n"
+		    "}\n",
+		    "flags=[-Wall]\n"
+		    "program.flags=[-Wall][-O1]\n"
+		    "program.edit.flags=[-Wall][-O1][-g]\n"
+		    "program.edit.warn=[-Wall]\n"
+		    "program.edit.base=[-Wall][-O1]\n"));
+	/* The node under the closest node above the line gives the value. */
+	check(finds("flags -Wall\n"
+		    "program {\n"
+		    "\tflags -O1\n"
+		    "\tedit {\n"
+		    "\t\tflags -O2\n"
+		    "\t\trun cc ${flags}\n"
+		    "\t}\n"
+		    "\tview {\n"
+		    "\t\trun cc ${flags}\n"
+		    "\t}\n"
+		    "}\n"
+		    "tool.run cc ${flags}\n",
+		    "flags=[-Wall]\n"
+		    "program.flags=[-O1]\n"
+		    "program.edit.flags=[-O2]\n"
+		    "program.edit.run=[cc][-O2]\n"
+		    "program.view.run=[cc][-O1]\n"
+		    "tool.run=[cc][-Wall]\n"));
+	/* A line with a path gives the same as the line in its blocks. */
+	check(finds("flags -Wall\n"
+		    "program.edit.flags -O2\n"
+		    "program.edit.run cc ${flags}\n"
+		    "program {\n"
+		    "\tedit {\n"
+		    "\t\trun2 cc ${flags}\n"
+		    "\t}\n"
+		    "\tedit.run3 cc ${flags}\n"
+		    "}\n",
+		    "flags=[-Wall]\n"
+		    "program.edit.flags=[-O2]\n"
+		    "program.edit.run=[cc][-O2]\n"
+		    "program.edit.run2=[cc][-O2]\n"
+		    "program.edit.run3=[cc][-O2]\n"));
+	/*
+	 * A name with dots is searched as a whole. `view` has a node `cc`,
+	 * but no `cc.path`, so the search goes on.
+	 */
+	check(finds("cc.path /usr/bin/cc\n"
+		    "program {\n"
+		    "\tcc.path /opt/cc\n"
+		    "\tedit {\n"
+		    "\t\tcc.path /home/me/cc\n"
+		    "\t\trun ${cc.path}\n"
+		    "\t}\n"
+		    "\tview {\n"
+		    "\t\tcc.name mycc\n"
+		    "\t\trun ${cc.path}\n"
+		    "\t}\n"
+		    "}\n"
+		    "tool.run ${cc.path}\n",
+		    "cc.path=[/usr/bin/cc]\n"
+		    "program.cc.path=[/opt/cc]\n"
+		    "program.edit.cc.path=[/home/me/cc]\n"
+		    "program.edit.run=[/home/me/cc]\n"
+		    "program.view.cc.name=[mycc]\n"
+		    "program.view.run=[/opt/cc]\n"
+		    "tool.run=[/usr/bin/cc]\n"));
+	/* A node in a block side by side is found only with its path. */
+	check(misses("program {\n\tview.flags -O1\n\tedit.run cc ${flags}\n}\n",
+		     "f:3: unknown name 'flags'"));
+	check(finds("program {\n"
+		    "\tview.flags -O1\n"
+		    "\tedit.run cc ${view.flags} ${program.view.flags}\n"
+		    "}\n",
+		    "program.view.flags=[-O1]\n"
+		    "program.edit.run=[cc][-O1][-O1]\n"));
+
+	/* Only a kept value line gives a value: here the outer one. */
+	check(finds("flags -O2\n"
+		    "debug 0\n"
+		    "program.edit {\n"
+		    "\tif ${debug}\n"
+		    "\t\tflags -g\n"
+		    "\tendif\n"
+		    "\trun cc ${flags}\n"
+		    "}\n",
+		    "flags=[-O2]\n"
+		    "debug=[0]\n"
+		    "program.edit.run=[cc][-O2]\n"));
+	check(finds("flags -O2\n"
+		    "debug 1\n"
+		    "program.edit {\n"
+		    "\tif ${debug}\n"
+		    "\t\tflags -g\n"
+		    "\tendif\n"
+		    "\trun cc ${flags}\n"
+		    "}\n",
+		    "flags=[-O2]\n"
+		    "debug=[1]\n"
+		    "program.edit.flags=[-g]\n"
+		    "program.edit.run=[cc][-g]\n"));
+	/* A kept line without words is a value: the search ends there. */
+	check(finds("flags -O2\n"
+		    "program.edit {\n"
+		    "\tflags\n"
+		    "\trun cc ${flags}\n"
+		    "}\n",
+		    "flags=[-O2]\n"
+		    "program.edit.flags=\n"
+		    "program.edit.run=[cc]\n"));
+	/* A node with only nodes or a block under it gives no value. */
+	check(finds("cc gcc\n"
+		    "program.edit {\n"
+		    "\tcc.flags -O2\n"
+		    "\trun ${cc} ${cc.flags}\n"
+		    "}\n",
+		    "cc=[gcc]\n"
+		    "program.edit.cc.flags=[-O2]\n"
+		    "program.edit.run=[gcc][-O2]\n"));
+	check(finds("cc gcc\nprogram.edit {\n\tcc {\n\t}\n\trun ${cc}\n}\n",
+		    "cc=[gcc]\n"
+		    "program.edit.cc\n"
+		    "program.edit.run=[gcc]\n"));
+	check(misses("a.cc {\n}\na.run ${cc}\n", "f:3: unknown name 'cc'"));
+
+	/* The value is the words of all kept lines, in their order. */
+	check(finds("flags -O2\n"
+		    "flags -g \"a b\"\n"
+		    "if 1\n"
+		    "\tflags -Wall\n"
+		    "endif\n"
+		    "if 0\n"
+		    "\tflags -Werror\n"
+		    "endif\n"
+		    "run cc ${flags}\n"
+		    "all \"${flags}\" x${flags}\n",
+		    "flags=[-O2]\n"
+		    "flags=[-g][a b]\n"
+		    "flags=[-Wall]\n"
+		    "run=[cc][-O2][-g][a b][-Wall]\n"
+		    "all=[-O2 -g a b -Wall][x-O2 -g a b -Wall]\n"));
+	check(finds("t\n| a  b\nx ${t} end\n", "t=[a  b]\nx=[a  b][end]\n"));
+	/* The lines of two files. */
+	check(!parse_as(&t, "f", "flags -O2\n", &msg) &&
+	      !parse_as(&t, "g", "flags -g\nrun cc ${flags}\n", &msg));
+	check(!arbo_eval_one(arbo_find(t.root, "run"), &none, &words, NULL));
+	check(words.nr == 3 && !strcmp(words.v[1], "-O2") &&
+	      !strcmp(words.v[2], "-g") && said(&msg, ""));
+	arbo_release(&t);
+
+	/*
+	 * A name in the value of a node is searched from the place of that
+	 * node: `${dir}` of `inc` is the outer `dir`.
+	 */
+	check(finds("dir /usr\n"
+		    "inc -I${dir}/include\n"
+		    "program {\n"
+		    "\tdir /opt\n"
+		    "\trun cc ${inc}\n"
+		    "}\n",
+		    "dir=[/usr]\n"
+		    "inc=[-I/usr/include]\n"
+		    "program.dir=[/opt]\n"
+		    "program.run=[cc][-I/usr/include]\n"));
+	/* A name in a condition is searched from the block around it. */
+	check(finds("on 0\n"
+		    "program.edit {\n"
+		    "\ton 1\n"
+		    "\tif ${on}\n"
+		    "\t\tflags -g\n"
+		    "\tendif\n"
+		    "}\n"
+		    "if ${on}\n"
+		    "\tprogram.edit.other 1\n"
+		    "endif\n",
+		    "on=[0]\n"
+		    "program.edit.on=[1]\n"
+		    "program.edit.flags=[-g]\n"));
+	check(finds("n 3\nif ${n} > 2 && \"${n}\" eq \"3\"\nbig 1\nendif\n",
+		    "n=[3]\nbig=[1]\n"));
+	check(misses("name x\nif ${name}\ny 1\nendif\n",
+		     "f:2: ${name} is 'x', which is not a number"));
+	check(misses("n 1 2\nif ${n}\ny 1\nendif\n",
+		     "f:2: ${n} is '1 2', which is not a number"));
+	check(misses("n\nif ${n}\ny 1\nendif\n",
+		     "f:2: ${n} is '', which is not a number"));
+
+	/* No node, and errors in the value of a node. */
+	check(misses("a 1\nb.c x ${nope}\n", "f:2: unknown name 'nope'"));
+	check(misses("b ${a}\na 1 ${nope}\n", "f:2: unknown name 'nope'"));
+	check(misses("b ${a}\nif ${nope}\na 1\nendif\n",
+		     "f:2: unknown name 'nope'"));
+
+	/* An error in the closest node ends the search. */
+	check(!parse(&t, "a 2\np {\n\ta 1 ${nope}\n\tb ${a}\n}\n", &msg));
+	check(arbo_eval_one(arbo_find(t.root, "p.b"), &none, &words, NULL) ==
+	      ARBO_EDATA);
+	check(said(&msg, "f:3: unknown name 'nope'") && words.nr == 3);
+	bazo_sbuf_setlen(&msg, 0);
+	arbo_release(&t);
+
+	/* A value that needs its own node is a loop. */
+	check(misses("flags ${flags} -g\n", "f:1: loop: flags -> flags"));
+	check(misses("flags -O2\nprogram {\n\tflags ${flags} -g\n}\n",
+		     "f:3: loop: flags -> flags"));
+	check(misses("flags -O2\n"
+		     "program.edit {\n"
+		     "\tmyflags ${flags}\n"
+		     "\tflags ${myflags} -g\n"
+		     "}\n",
+		     "f:3: loop: flags -> myflags -> flags"));
+	check(misses("if ${on}\non 1\nendif\n", "f:1: loop: on -> on"));
+	/* The same name from another node is not a loop. */
+	check(finds("flags -O2\n"
+		    "myflags ${flags}\n"
+		    "program.edit {\n"
+		    "\tflags ${myflags} -g\n"
+		    "\trun cc ${flags}\n"
+		    "}\n",
+		    "flags=[-O2]\n"
+		    "myflags=[-O2]\n"
+		    "program.edit.flags=[-O2][-g]\n"
+		    "program.edit.run=[cc][-O2][-g]\n"));
+
+	/* 100 lookups can need each other, but not 101. */
+	for (i = 0; i < 100; i++)
+		check(!bazo_sbuf_addf(&sb, "n%d ${n%d}\n", i, i + 1));
+	check(!bazo_sbuf_addstr(&sb, "n100 1\n"));
+	check(!parse(&t, sb.buf, &msg));
+	check(!arbo_eval_one(arbo_find(t.root, "n0"), &none, &words, NULL));
+	check(words.nr == 4 && !strcmp(words.v[3], "1") && said(&msg, ""));
+	arbo_release(&t);
+	bazo_sbuf_setlen(&sb, sb.len - strlen("n100 1\n"));
+	check(!bazo_sbuf_addstr(&sb, "n100 ${n101}\nn101 1\n"));
+	check(!parse(&t, sb.buf, &msg));
+	check(arbo_eval_one(arbo_find(t.root, "n0"), &none, &words, NULL) ==
+	      ARBO_EDATA);
+	check(said(&msg, "f:101: more than 100 lookups need each other") &&
+	      words.nr == 4);
+	arbo_release(&t);
+	bazo_svec_release(&words);
+	bazo_sbuf_release(&sb);
+	bazo_sbuf_release(&msg);
+}
+
+/* `.` and `^` before a name set the node where the search starts. */
+static void prefixes(void)
+{
+	struct arbo t = ARBO_INIT(t);
+	struct bazo_sbuf msg = BAZO_SBUF_INIT;
+	struct arbo_ctx none = ARBO_CTX_INIT(NULL, NULL, &msg);
+	struct bazo_svec value = BAZO_SVEC_INIT;
+	const struct arbo_node *edit;
+
+	/* `.` is a full path. Each `^` starts the search one node higher. */
+	check(finds("flags -Wall\n"
+		    "program {\n"
+		    "\tflags -O1\n"
+		    "\tedit {\n"
+		    "\t\tflags -O2\n"
+		    "\t\ta ${flags}\n"
+		    "\t\tb ${.flags}\n"
+		    "\t\tc ${.program.flags}\n"
+		    "\t\td ${.program.edit.flags}\n"
+		    "\t\te ${^flags}\n"
+		    "\t\tf ${^^flags}\n"
+		    "\t\tg ${^program.flags}\n"
+		    "\t\th \"${.flags} ${^flags}\" -x${^^flags}\n"
+		    "\t}\n"
+		    "}\n",
+		    "flags=[-Wall]\n"
+		    "program.flags=[-O1]\n"
+		    "program.edit.flags=[-O2]\n"
+		    "program.edit.a=[-O2]\n"
+		    "program.edit.b=[-Wall]\n"
+		    "program.edit.c=[-O1]\n"
+		    "program.edit.d=[-O2]\n"
+		    "program.edit.e=[-O1]\n"
+		    "program.edit.f=[-Wall]\n"
+		    "program.edit.g=[-O1]\n"
+		    "program.edit.h=[-Wall -O1][-x-Wall]\n"));
+	/* A full path is not searched in the nodes above. */
+	check(misses("flags -Wall\nprogram.edit {\n\tflags -O2\n"
+		     "\ta ${.edit.flags}\n}\n",
+		     "f:4: unknown name '.edit.flags'"));
+	/* There is no node above the root. */
+	check(misses("flags -Wall\na ${^flags}\n",
+		     "f:2: unknown name '^flags'"));
+	check(misses("flags -Wall\np.q.a ${^^^flags}\n",
+		     "f:2: unknown name '^^^flags'"));
+	check(finds("flags -Wall\np.q.a ${^^flags}\n",
+		    "flags=[-Wall]\np.q.a=[-Wall]\n"));
+	/* A node adds words to the value of the closest node above it. */
+	check(finds("flags -Wall\n"
+		    "program {\n"
+		    "\tflags ${^flags} -O1\n"
+		    "\tedit {\n"
+		    "\t\tflags ${^flags} -g\n"
+		    "\t\trun cc ${flags}\n"
+		    "\t\ttwo ${^^flags}\n"
+		    "\t}\n"
+		    "}\n",
+		    "flags=[-Wall]\n"
+		    "program.flags=[-Wall][-O1]\n"
+		    "program.edit.flags=[-Wall][-O1][-g]\n"
+		    "program.edit.run=[cc][-Wall][-O1][-g]\n"
+		    "program.edit.two=[-Wall]\n"));
+	/* In a condition. */
+	check(finds("on 1\n"
+		    "program {\n"
+		    "\ton 0\n"
+		    "\tif ${^on}\n"
+		    "\t\tx 1\n"
+		    "\tendif\n"
+		    "\tif ${.on} && !${on}\n"
+		    "\t\ty 1\n"
+		    "\tendif\n"
+		    "}\n",
+		    "on=[1]\nprogram.on=[0]\nprogram.x=[1]\nprogram.y=[1]\n"));
+	check(misses("if ${.n}\ny 1\nendif\nn x\n",
+		     "f:1: ${.n} is 'x', which is not a number"));
+	/*
+	 * `^` counts from the place where it is written: `${^x}` of `a.y`
+	 * is the `x` of the root, also for a lookup of `y` in `a.b`.
+	 */
+	check(finds("x 1\n"
+		    "a {\n"
+		    "\tx 2\n"
+		    "\ty ${^x}\n"
+		    "\tb {\n"
+		    "\t\tx 3\n"
+		    "\t\tz ${y}\n"
+		    "\t}\n"
+		    "}\n",
+		    "x=[1]\na.x=[2]\na.y=[1]\na.b.x=[3]\na.b.z=[1]\n"));
+	/* The node where the search starts is a part of the loop rule. */
+	check(misses("x ${.x}\n", "f:1: loop: x -> x"));
+	check(misses("p {\n\tx ${y}\n\ty ${^p.x}\n}\n",
+		     "f:2: loop: y -> p.x -> y"));
+	check(misses("p.x ${^x}\nx ${p.x}\n", "f:1: loop: x -> p.x -> x"));
+
+	/* A lookup function gets the name without the `.` or the `^`. */
+	check(evals("v ${.A} ${^A} ${^^a.b} \"${.C}\"\n",
+		    "v=[1][1][7][x y]\n"));
+	check(fails("a ${^NOPE}\n", "f:1: unknown name '^NOPE'"));
+	check(fails("a.b ${.NOPE}\n", "f:1: unknown name '.NOPE'"));
+	check(sees("p.q {\n x ${.A}\n}\n", "A", ARBO_TEXT, "", 2));
+	check(sees("p.q {\n x ${^A}\n}\n", "A", ARBO_TEXT, "p", 2));
+	check(sees("p.q {\n x ${^^A}\n}\n", "A", ARBO_TEXT, "", 2));
+	check(sees("p.q {\n x ${^^^A}\n}\n", "A", ARBO_TEXT, "-", 2));
+	check(sees("p.q.x ${^A}\n", "A", ARBO_TEXT, "p", 1));
+	check(sees("x ${.A}\n", "A", ARBO_TEXT, "", 1));
+	check(sees("x ${^a.b}\n", "a.b", ARBO_TEXT, "-", 1));
+	check(sees("p {\n if ${^A}\n  x 1\n endif\n}\n", "A", ARBO_NUMBER, "",
+		   2));
+	check(sees("p {\n if ${.X} == 16\n  x 1\n endif\n}\n", "X",
+		   ARBO_NUMBER, "", 2));
+
+	/* The program asks for a name from a node. */
+	check(!parse(&t, "flags -Wall\nprogram {\n\tflags -O1\n\tedit {\n"
+		     "\t\tflags -O2 -g\n\t}\n}\n", &msg));
+	edit = arbo_find(t.root, "program.edit");
+	check(!bazo_svec_push(&value, "old"));
+	check(!arbo_lookup(&none, edit, "flags", ARBO_TEXT, &value));
+	check(value.nr == 3 && !strcmp(value.v[0], "old") &&
+	      !strcmp(value.v[1], "-O2") && !strcmp(value.v[2], "-g"));
+	check(!arbo_lookup(&none, edit, "^flags", ARBO_TEXT, &value));
+	check(value.nr == 4 && !strcmp(value.v[3], "-O1"));
+	check(!arbo_lookup(&none, edit, "^^flags", ARBO_TEXT, &value));
+	check(value.nr == 5 && !strcmp(value.v[4], "-Wall"));
+	check(!arbo_lookup(&none, edit, ".program.flags", ARBO_TEXT, &value));
+	check(value.nr == 6 && !strcmp(value.v[5], "-O1"));
+	/* `edit.flags` is under `program`, the node above `edit`. */
+	check(!arbo_lookup(&none, edit, "edit.flags", ARBO_TEXT, &value));
+	check(value.nr == 8 && !strcmp(value.v[7], "-g"));
+	check(!arbo_lookup(&none, t.root, "program.edit.flags", ARBO_TEXT,
+			   &value));
+	check(value.nr == 10 && !strcmp(value.v[8], "-O2") && said(&msg, ""));
+	check(arbo_lookup(&none, edit, ".edit.flags", ARBO_TEXT, &value) ==
+	      ARBO_EDATA);
+	check(said(&msg, "unknown name '.edit.flags'") && value.nr == 10);
+	bazo_sbuf_setlen(&msg, 0);
+	check(arbo_lookup(&none, edit, "^^^flags", ARBO_TEXT, &value) ==
+	      ARBO_EDATA);
+	check(said(&msg, "unknown name '^^^flags'") && value.nr == 10);
+	/* Without a node, there is no root to start at. */
+	bazo_sbuf_setlen(&msg, 0);
+	check(arbo_lookup(&none, NULL, ".flags", ARBO_TEXT, &value) ==
+	      ARBO_EDATA);
+	check(said(&msg, "unknown name '.flags'") && value.nr == 10);
+	bazo_svec_release(&value);
+	arbo_release(&t);
+	bazo_sbuf_release(&msg);
+}
+
+/*
+ * The lookup function of a program that knows `os` and `debug`. It lets
+ * arbo search the tree for every other name.
+ */
+static int partly(const struct arbo_ctx *ctx, const char *name,
+		  struct bazo_svec *value, void *data)
+{
+	size_t nr = value->nr;
+	int err;
+
+	(void)data;
+	nlookups++;
+	if (!strcmp(name, "os"))
+		return bazo_svec_push(value, "linux");
+	if (!strcmp(name, "debug"))
+		return bazo_svec_push(value, "1");
+	err = arbo_lookup_default(ctx, name, value);
+	/* On an error, the value does not change. */
+	check(!err || value->nr == nr);
+	return err;
+}
+
+/* A lookup function can let arbo search the tree for a name. */
+static void own_lookup(void)
+{
+	/* The function decides: its `os` wins over the node `os`. */
+	nlookups = 0;
+	check(evals_with(partly, NULL,
+			 "os none\n"
+			 "flags -O2 -D${os}\n"
+			 "program {\n"
+			 "\tif ${debug}\n"
+			 "\t\tflags ${^flags} -g\n"
+			 "\tendif\n"
+			 "\trun cc ${flags} ${.os}\n"
+			 "}\n",
+			 "os=[none]\n"
+			 "flags=[-O2][-Dlinux]\n"
+			 "program.flags=[-O2][-Dlinux][-g]\n"
+			 "program.run=[cc][-O2][-Dlinux][-g][linux]\n"));
+	/*
+	 * Line 2: os. Line 4: debug. Line 5: flags, os. Line 7: flags,
+	 * debug, flags, os, and then os.
+	 */
+	check(nlookups == 9);
+	/*
+	 * arbo does not search the tree after the function: a name that the
+	 * function does not know is unknown, also when a node has the name.
+	 */
+	check(fails("NOPE 1\na ${NOPE}\n", "f:2: unknown name 'NOPE'"));
+	check(fails("NOPE 1\nif ${.NOPE}\na 1\nendif\n",
+		    "f:2: unknown name '.NOPE'"));
+	/* The search finds no node: the name is unknown. */
+	check(fails_with(partly, NULL, "a 1\nb.c x ${a} ${nope}\n",
+			 "f:2: unknown name 'nope'"));
+	/* An error in the value of a node, after the search added a word. */
+	check(fails_with(partly, NULL, "b ${os} ${a}\na 1 ${nope}\n",
+			 "f:2: unknown name 'nope'"));
+	check(fails_with(partly, NULL, "flags ${flags} -D${os}\n",
+			 "f:1: loop: flags -> flags"));
+}
+
 /* The value of "n<i>" is the value of "n<i+1>". "n<last>" is 1. */
 static int chain(const struct arbo_ctx *ctx, const char *name,
 		 struct bazo_svec *value, void *data)
@@ -1859,7 +2415,7 @@ static int chain(const struct arbo_ctx *ctx, const char *name,
 	if (i == last)
 		return bazo_svec_push(value, "1");
 	snprintf(next, sizeof(next), "n%d", i + 1);
-	return arbo_lookup(ctx, next, ctx->use, value);
+	return arbo_lookup(ctx, ctx->from, next, ctx->use, value);
 }
 
 /* A lookup function that asks for its own name, or for another one. */
@@ -1868,15 +2424,15 @@ static int self(const struct arbo_ctx *ctx, const char *name,
 {
 	(void)data;
 	if (!strcmp(name, "P"))
-		return arbo_lookup(ctx, "Q", ARBO_TEXT, value);
+		return arbo_lookup(ctx, NULL, "Q", ARBO_TEXT, value);
 	if (!strcmp(name, "Q"))
-		return arbo_lookup(ctx, "P", ARBO_NUMBER, value);
+		return arbo_lookup(ctx, NULL, "P", ARBO_NUMBER, value);
 	if (!strcmp(name, "W")) {
 		int err = bazo_svec_push(value, "w");
 
 		if (err)
 			return err;
-		return arbo_lookup(ctx, "NOPE", ARBO_TEXT, value);
+		return arbo_lookup(ctx, NULL, "NOPE", ARBO_TEXT, value);
 	}
 	return ARBO_ENOENT;
 }
@@ -1894,15 +2450,23 @@ static void asks(void)
 
 	/* The words are added at the end. */
 	check(!bazo_svec_push(&value, "old"));
-	check(!arbo_lookup(&ctx, "C", ARBO_TEXT, &value));
+	check(!arbo_lookup(&ctx, NULL, "C", ARBO_TEXT, &value));
 	check(value.nr == 3 && !strcmp(value.v[0], "old") &&
 	      !strcmp(value.v[2], "y"));
-	check(arbo_lookup(&ctx, "NOPE", ARBO_TEXT, &value) == ARBO_EDATA);
+	check(arbo_lookup(&ctx, NULL, "NOPE", ARBO_TEXT, &value) ==
+	      ARBO_EDATA);
 	check(said(&msg, "unknown name 'NOPE'") && value.nr == 3);
 
-	/* Without a lookup function, no name has a value. */
+	/*
+	 * Without a lookup function, arbo searches the tree. Without a
+	 * node, and in a tree without the name, there is no value.
+	 */
 	bazo_sbuf_setlen(&msg, 0);
-	check(arbo_lookup(&none, "A", ARBO_TEXT, &value) == ARBO_EDATA);
+	check(arbo_lookup(&none, NULL, "A", ARBO_TEXT, &value) == ARBO_EDATA);
+	check(said(&msg, "unknown name 'A'") && value.nr == 3);
+	bazo_sbuf_setlen(&msg, 0);
+	check(arbo_lookup(&none, t.root, "A", ARBO_TEXT, &value) ==
+	      ARBO_EDATA);
 	check(said(&msg, "unknown name 'A'") && value.nr == 3);
 	bazo_sbuf_setlen(&msg, 0);
 	check(!parse(&t, "x 1\ny ${A}\n", &msg));
@@ -1913,11 +2477,11 @@ static void asks(void)
 	/* P needs Q, and Q needs P. */
 	bazo_sbuf_setlen(&msg, 0);
 	ctx.lookup = self;
-	check(arbo_lookup(&ctx, "P", ARBO_TEXT, &value) == ARBO_EDATA);
+	check(arbo_lookup(&ctx, NULL, "P", ARBO_TEXT, &value) == ARBO_EDATA);
 	check(said(&msg, "loop: P -> Q -> P") && value.nr == 3);
 	/* The words of a lookup that fails later are removed. */
 	bazo_sbuf_setlen(&msg, 0);
-	check(arbo_lookup(&ctx, "W", ARBO_TEXT, &value) == ARBO_EDATA);
+	check(arbo_lookup(&ctx, NULL, "W", ARBO_TEXT, &value) == ARBO_EDATA);
 	check(said(&msg, "unknown name 'NOPE'") && value.nr == 3);
 	/* The message has the place of the nearest lookup in a file. */
 	bazo_sbuf_setlen(&msg, 0);
@@ -1931,10 +2495,11 @@ static void asks(void)
 	ctx.lookup = chain;
 	ctx.data = &last;
 	last = 99;
-	check(!arbo_lookup(&ctx, "n0", ARBO_NUMBER, &value));
+	check(!arbo_lookup(&ctx, NULL, "n0", ARBO_NUMBER, &value));
 	check(value.nr == 4 && !strcmp(value.v[3], "1"));
 	last = 100;
-	check(arbo_lookup(&ctx, "n0", ARBO_NUMBER, &value) == ARBO_EDATA);
+	check(arbo_lookup(&ctx, NULL, "n0", ARBO_NUMBER, &value) ==
+	      ARBO_EDATA);
 	check(said(&msg, "more than 100 lookups need each other") &&
 	      value.nr == 4);
 
@@ -2035,6 +2600,7 @@ static const char example[] =
 	"program.edit {\n"
 	"\tversion 1.10\n"
 	"\tsummary \"A small text editor\"\n"
+	"\tpackage edit-${version}.tar.gz\n"
 	"\tsources main.c buffer.c\n"
 	"\tif ${os} eq \"windows\"\n"
 	"\t\tsources console_win.c\n"
@@ -2050,6 +2616,19 @@ static const char example[] =
 	"\t\t| Press F1 for the list of keys.\n"
 	"}\n";
 
+/*
+ * The lookup function of the README: it gives the value of `os`, and
+ * arbo searches the tree for the other names.
+ */
+static int os_lookup(const struct arbo_ctx *ctx, const char *name,
+		     struct bazo_svec *value, void *data)
+{
+	nlookups++;
+	if (strcmp(name, "os"))
+		return arbo_lookup_default(ctx, name, value);
+	return bazo_svec_push(value, data);
+}
+
 static const struct var os_linux[] = {
 	{ "os", { "linux" } }, { NULL, { NULL } }
 };
@@ -2063,16 +2642,18 @@ static void eval_tree(void)
 	struct arbo t = ARBO_INIT(t);
 	struct arbo out = ARBO_INIT(out);
 	struct bazo_sbuf msg = BAZO_SBUF_INIT;
-	struct arbo_ctx ctx = ARBO_CTX_INIT(lookup, (void *)os_linux, &msg);
+	struct arbo_ctx ctx = ARBO_CTX_INIT(os_lookup, "linux", &msg);
 	const struct arbo_node *n;
 
 	check(!parse_as(&t, "example.arbo", example, &msg));
 	check(writes(file_at(&t, 0), example));
+	/* One lookup of `version`, and two of `os`. */
 	nlookups = 0;
-	check(!arbo_eval_tree(&t, &ctx, &out) && nlookups == 2);
+	check(!arbo_eval_tree(&t, &ctx, &out) && nlookups == 3);
 	check(same(&out,
 		   "program.edit.version=[1.10]\n"
 		   "program.edit.summary=[A small text editor]\n"
+		   "program.edit.package=[edit-1.10.tar.gz]\n"
 		   "program.edit.sources=[main.c][buffer.c]\n"
 		   "program.edit.sources=[console_posix.c]\n"
 		   "program.edit.flags=[-D_GNU_SOURCE]\n"
@@ -2083,6 +2664,7 @@ static void eval_tree(void)
 	      "program.edit {\n"
 	      "\tversion 1.10\n"
 	      "\tsummary \"A small text editor\"\n"
+	      "\tpackage edit-1.10.tar.gz\n"
 	      "\tsources main.c buffer.c\n"
 	      "\tsources console_posix.c\n"
 	      "\tflags -D_GNU_SOURCE\n"
@@ -2096,17 +2678,17 @@ static void eval_tree(void)
 	n = arbo_find(out.root, "program.edit.flags");
 	check(n && n->nr_values == 1 &&
 	      !strcmp(value_at(n, 0)->file->name, "example.arbo") &&
-	      value_at(n, 0)->lineno == 12 &&
+	      value_at(n, 0)->lineno == 13 &&
 	      value_at(n, 0)->block == n->parent && value_at(n, 0)->node == n &&
 	      value_at(n, 0)->parent->kind == ARBO_BLOCK);
 	n = arbo_find(out.root, "program.edit");
 	check(n && n->nr_blocks == 1 && block_at(n, 0)->lineno == 2 &&
 	      block_at(n, 0)->block == out.root && !n->nr_values &&
-	      block_at(n, 0)->nr_items == 6 && !block_at(n, 0)->comment);
+	      block_at(n, 0)->nr_items == 7 && !block_at(n, 0)->comment);
 	check(sound(&out));
 
 	/* The result of another evaluation is added to the tree. */
-	ctx.data = (void *)os_windows;
+	ctx.data = "windows";
 	check(!parse(&t, "extra {\n\tx ${os}\n}\nprogram.edit.libs m\n", &msg));
 	check(!arbo_eval_tree(&t, &ctx, &out));
 	n = arbo_find(out.root, "program.edit.libs");
@@ -2496,6 +3078,13 @@ static void write(void)
 		      "\"${X}\"\n"));
 	check(formats("a \"x\"${X} ${a.b}/\\$\n",
 		      "a \"x${X}\" ${a.b}/\\$\n"));
+	/* The `.` and the `^` before a name are written as they are. */
+	check(formats("a ${.X} ${^X} ${^^a.b} \"${.X}${^Y}\" x${^^^X}y\n",
+		      "a ${.X} ${^X} ${^^a.b} \"${.X}${^Y}\" x${^^^X}y\n"));
+	check(formats("if ${.A}&&${^B}||\"${^^a.b}\"eq\"x\"\nendif\n",
+		      "if ${.A} && ${^B} || \"${^^a.b}\" eq \"x\"\nendif\n"));
+	/* After `}`, `^` is a character of the word. */
+	check(formats("a ${X}^ ^${X}\n", "a ${X}^ ^${X}\n"));
 	/* `$` before a lookup, and `{` after one, are text. */
 	check(formats("a $${X} ${X}{ \"$${X}{\" \"\\${X}\"${X}\n",
 		      "a $${X} ${X}{ \"$${X}{\" \"\\${X}${X}\"\n"));
@@ -2614,7 +3203,7 @@ static void build(void)
 	static const char *const brace[] = { "{" };
 	struct arbo t = ARBO_INIT(t);
 	struct bazo_sbuf msg = BAZO_SBUF_INIT;
-	struct arbo_ctx ctx = ARBO_CTX_INIT(lookup, (void *)os_linux, &msg);
+	struct arbo_ctx ctx = ARBO_CTX_INIT(os_lookup, "linux", &msg);
 	struct arbo out = ARBO_INIT(out);
 	struct arbo_values vals = ARBO_VALUES_INIT;
 	struct arbo_item *file = NULL;
@@ -2636,6 +3225,9 @@ static void build(void)
 	check(block && block->node == arbo_find(t.root, "program.edit"));
 	check(!arbo_add_value(block, NULL, "version", version, 1, NULL));
 	check(!arbo_add_value(block, NULL, "summary", summary, 1, NULL));
+	/* A word with a lookup is added as text. */
+	check(!add_lines(block, NULL, "package edit-${version}.tar.gz\n",
+			 &msg));
 	check(!arbo_add_value(block, NULL, "sources", sources, 2, &it));
 	check(it && it->nr_words == 2 && !strcmp(it->words[1], "buffer.c") &&
 	      !it->words[2] && it->block == block->node &&
@@ -2667,6 +3259,8 @@ static void build(void)
 	check(!arbo_eval_tree(&t, &ctx, &out) && sound(&out));
 	check(arbo_find(out.root, "program.edit.flags") &&
 	      !arbo_find(out.root, "program.edit.libs"));
+	it = arbo_first(block_at(arbo_find(out.root, "program.edit"), 0));
+	check(writes(arbo_next(arbo_next(it)), "package edit-1.10.tar.gz\n"));
 	arbo_release(&out);
 
 	/* A word is plain text: arbo writes its quotes and escapes. */
@@ -3825,9 +4419,21 @@ static void nomem_eval(void)
 	struct bazo_sbuf msg = BAZO_SBUF_INIT;
 	struct bazo_sbuf path = BAZO_SBUF_INIT;
 	struct bazo_sbuf was = BAZO_SBUF_INIT;
+	static const char search[] =
+		"dir /usr\n"
+		"flags -I${dir}/include -O2\n"
+		"program {\n"
+		"\tif ${.on}\n"
+		"\t\tflags ${^flags} \"${dir} x\"\n"
+		"\tendif\n"
+		"\trun cc ${flags}\n"
+		"}\n"
+		"on 1\n";
 	struct arbo_ctx ctx = ARBO_CTX_INIT(lookup, (void *)vars, &msg);
+	struct arbo_ctx none = ARBO_CTX_INIT(NULL, NULL, &msg);
 	struct arbo_values vals = ARBO_VALUES_INIT;
 	struct bazo_svec words = BAZO_SVEC_INIT;
+	struct bazo_svec found = BAZO_SVEC_INIT;
 	const struct arbo_item *line = NULL;
 	const struct arbo_node *src;
 	int err;
@@ -3878,7 +4484,7 @@ static void nomem_eval(void)
 
 	for (n = 1; n < 1000; n++) {
 		test_fail_alloc(n);
-		err = arbo_lookup(&ctx, "C", ARBO_TEXT, &words);
+		err = arbo_lookup(&ctx, NULL, "C", ARBO_TEXT, &words);
 		test_fail_alloc(0);
 		if (!err)
 			break;
@@ -3944,6 +4550,68 @@ static void nomem_eval(void)
 	check(n > 3 && n < 1000 && err == ARBO_EDATA);
 	check(said(&msg, "f:1: unknown name 'NOPE'") && same(&out, "") &&
 	      out.root == &arbo_empty);
+
+	/* The search in the tree, without a lookup function. */
+	arbo_release(&t);
+	bazo_sbuf_setlen(&msg, 0);
+	check(!parse(&t, search, &msg));
+	check(!bazo_svec_push(&found, "old"));
+	for (n = 1; n < 1000; n++) {
+		test_fail_alloc(n);
+		err = arbo_eval_one(arbo_find(t.root, "program.run"), &none,
+				    &found, NULL);
+		test_fail_alloc(0);
+		if (!err)
+			break;
+		check(err == ARBO_ENOMEM && !msg.len && found.nr == 1);
+	}
+	check(n > 10 && n < 1000 && found.nr == 5 &&
+	      !strcmp(found.v[1], "cc") &&
+	      !strcmp(found.v[2], "-I/usr/include") &&
+	      !strcmp(found.v[3], "-O2") && !strcmp(found.v[4], "/usr x"));
+	for (n = 1; n < 1000; n++) {
+		test_fail_alloc(n);
+		err = arbo_lookup(&none, arbo_find(t.root, "program"),
+				  "^flags", ARBO_TEXT, &found);
+		test_fail_alloc(0);
+		if (!err)
+			break;
+		check(err == ARBO_ENOMEM && !msg.len && found.nr == 5);
+	}
+	check(n > 3 && n < 1000 && found.nr == 7 &&
+	      !strcmp(found.v[5], "-I/usr/include") &&
+	      !strcmp(found.v[6], "-O2"));
+	bazo_svec_release(&found);
+	for (n = 1; n < 1000; n++) {
+		test_fail_alloc(n);
+		err = arbo_eval_tree(&t, &none, &out);
+		test_fail_alloc(0);
+		if (!err)
+			break;
+		check(err == ARBO_ENOMEM && !msg.len && same(&out, "") &&
+		      !out.nr_files);
+	}
+	check(n > 20 && n < 1000 && sound(&out));
+	check(same(&out,
+		   "dir=[/usr]\n"
+		   "flags=[-I/usr/include][-O2]\n"
+		   "program.flags=[-I/usr/include][-O2][/usr x]\n"
+		   "program.run=[cc][-I/usr/include][-O2][/usr x]\n"
+		   "on=[1]\n"));
+	/* A loop whose message cannot be written. */
+	arbo_release(&t);
+	arbo_release(&out);
+	check(!parse(&t, "p {\n\tx ${y}\n\ty ${^p.x}\n}\n", &msg));
+	for (n = 1; n < 1000; n++) {
+		test_fail_alloc(n);
+		err = arbo_eval_tree(&t, &none, &out);
+		test_fail_alloc(0);
+		if (err != ARBO_ENOMEM)
+			break;
+		check(!msg.len && same(&out, "") && !out.nr_files);
+	}
+	check(n > 3 && n < 1000 && err == ARBO_EDATA);
+	check(said(&msg, "f:2: loop: y -> p.x -> y") && same(&out, ""));
 
 	arbo_release(&t);
 	arbo_release(&out);
@@ -4305,6 +4973,9 @@ void test_arbo(void)
 	test("arbo/context", context);
 	test("arbo/config", config);
 	test("arbo/scopes", scopes);
+	test("arbo/default_lookup", default_lookup);
+	test("arbo/prefixes", prefixes);
+	test("arbo/own_lookup", own_lookup);
 	test("arbo/instances", instances);
 	test("arbo/asks", asks);
 	test("arbo/eval_node", eval_node);

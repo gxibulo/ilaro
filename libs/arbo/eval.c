@@ -12,9 +12,12 @@
 #include "bazo/sbuf/sbuf.h"
 #include "bazo/svec/svec.h"
 
-/* Where a lookup or an expression is written. */
+/*
+ * Where a lookup or an expression is written: the node where the search
+ * for a name starts, and the line.
+ */
 struct place {
-	const struct arbo_node *block;
+	const struct arbo_node *from;
 	const char *file;
 	size_t lineno;
 };
@@ -119,11 +122,11 @@ int arbo_error(const struct arbo_ctx *ctx, const char *fmt, ...)
 }
 
 /*
- * Report a loop: the context `from` already looks up `name`. The message
- * has the names from `from` to `ctx`, and `name` again.
+ * Report a loop: the context `first` already looks up `name`. The message
+ * has the names from `first` to `ctx`, and `name` again.
  */
 static int loop(const struct arbo_ctx *ctx,
-		const struct arbo_ctx *from, const struct place *pl,
+		const struct arbo_ctx *first, const struct place *pl,
 		const char *name)
 {
 	const char *names[ARBO_MAX_LOOKUPS];
@@ -132,7 +135,7 @@ static int loop(const struct arbo_ctx *ctx,
 	size_t nr = 0;
 	int err = 0;
 
-	for (c = ctx; c != from->up; c = c->up)
+	for (c = ctx; c != first->up; c = c->up)
 		names[nr++] = c->name;
 	while (!err && nr) {
 		err = bazo_sbuf_addstr(&sb, names[--nr]);
@@ -146,50 +149,64 @@ static int loop(const struct arbo_ctx *ctx,
 }
 
 /*
- * Ask the program for the value of a name, which is written at a place.
- * The words of the value are added to `value`.
+ * Give the value of a name, which is written at a place as `written`:
+ * ask the lookup function of the context, or search the tree when the
+ * context has none. The words of the value are added to `value`.
  */
 static int lookup(const struct arbo_ctx *ctx, const struct place *pl,
-		  const char *name, enum arbo_use use, struct bazo_svec *value)
+		  const char *written, enum arbo_use use,
+		  struct bazo_svec *value)
 {
+	const struct arbo_node *from = pl->from;
+	const char *name = written;
 	const struct arbo_ctx *c;
 	struct arbo_ctx next;
 	int err;
 
+	/* `.` starts the search at the root, and each `^` one node higher. */
+	if (*name == '.') {
+		while (from && from->parent)
+			from = from->parent;
+		name++;
+	}
+	for (; *name == '^'; name++)
+		from = from ? from->parent : NULL;
+
 	/*
-	 * The same name from the same block, asked with the same function and
+	 * The same name from the same node, asked with the same function and
 	 * data: the value of the name needs itself. A lookup was asked with
 	 * the function and the data of the context above it.
 	 */
 	for (c = ctx; c; c = c->up)
-		if (c->name && c->up && c->block == pl->block &&
+		if (c->name && c->up && c->from == from &&
 		    c->up->lookup == ctx->lookup && c->up->data == ctx->data &&
 		    !strcmp(c->name, name))
 			return loop(ctx, c, pl, name);
 	if (ctx->depth >= ARBO_MAX_LOOKUPS)
 		return error(ctx, pl, "more than %d lookups need each other",
 			     ARBO_MAX_LOOKUPS);
-	if (!ctx->lookup)
-		return error(ctx, pl, "unknown name '%s'", name);
 
 	next = *ctx;
 	next.up = ctx;
 	next.name = name;
 	next.use = use;
-	next.block = pl->block;
+	next.from = from;
 	next.file = pl->file;
 	next.lineno = pl->lineno;
 	next.depth = ctx->depth + 1;
-	err = ctx->lookup(&next, name, value, ctx->data);
+	if (ctx->lookup)
+		err = ctx->lookup(&next, name, value, ctx->data);
+	else
+		err = arbo_lookup_default(&next, name, value);
 	if (err == ARBO_ENOENT)
-		return error(ctx, pl, "unknown name '%s'", name);
+		return error(ctx, pl, "unknown name '%s'", written);
 	return err;
 }
 
-int arbo_lookup(const struct arbo_ctx *ctx, const char *name,
-		enum arbo_use use, struct bazo_svec *value)
+int arbo_lookup(const struct arbo_ctx *ctx, const struct arbo_node *from,
+		const char *name, enum arbo_use use, struct bazo_svec *value)
 {
-	struct place pl = { NULL, NULL, 0 };
+	struct place pl = { from, NULL, 0 };
 	size_t nr = value->nr;
 	int err;
 
@@ -445,7 +462,8 @@ static int test(struct state *e, struct memo *m,
 		b = m->next;
 		n = 1;	/* `else` */
 		if (b->cond) {
-			pl.block = b->block;
+			/* A condition names no node: its block counts. */
+			pl.from = b->block;
 			pl.file = b->file->name;
 			pl.lineno = b->lineno;
 			err = number(e->ctx, &pl, b->cond, &n);
@@ -498,11 +516,17 @@ static int kept(struct state *e, const struct arbo_item *item, int *out)
 	return 0;
 }
 
-/* Add the words of a value line to `words`, after the lookups. */
+/*
+ * Add the words of a value line to `words`, after the lookups. A name is
+ * searched from the node above the node of the line. So a line with a
+ * path, `a.b.c ${x}`, gives the same as the line `c ${x}` in the block
+ * `a.b`.
+ */
 static int add_words(const struct arbo_ctx *ctx, const struct arbo_item *line,
 		     struct bazo_svec *words)
 {
-	struct place pl = { line->block, line->file->name, line->lineno };
+	struct place pl = { line->node->parent, line->file->name,
+			    line->lineno };
 	const struct arbo_piece *pc = line->pieces;
 	struct bazo_sbuf sb = BAZO_SBUF_INIT;
 	size_t i;
@@ -601,7 +625,7 @@ int arbo_eval_one(const struct arbo_node *node,
 		if (!keep)
 			continue;
 		if (first) {
-			pl.block = line->block;
+			pl.from = node->parent;
 			pl.file = line->file->name;
 			pl.lineno = line->lineno;
 			if (!(err = arbo_path(node, &path)) &&
@@ -622,6 +646,58 @@ int arbo_eval_one(const struct arbo_node *node,
 		cut_words(words, nr);
 	else if (item)
 		*item = first;
+	return err;
+}
+
+/*
+ * Add the words of all kept value lines of a node to `words`. *any tells
+ * if a line was kept.
+ */
+static int node_words(const struct arbo_node *node,
+		      const struct arbo_ctx *ctx, struct bazo_svec *words,
+		      int *any)
+{
+	const struct arbo_item *line;
+	struct state e;
+	int keep;
+	int err = 0;
+
+	e.ctx = ctx;
+	e.nr = 0;
+	*any = 0;
+	ARBO_FOR_EACH_VALUE(line, node) {
+		err = kept(&e, line, &keep);
+		if (err)
+			break;
+		if (!keep)
+			continue;
+		*any = 1;
+		err = add_words(ctx, line, words);
+		if (err)
+			break;
+	}
+	return err;
+}
+
+int arbo_lookup_default(const struct arbo_ctx *ctx, const char *name,
+			struct bazo_svec *value)
+{
+	const struct arbo_node *from;
+	const struct arbo_node *node;
+	size_t nr = value->nr;
+	int found = 0;
+	int err = 0;
+
+	/* The node under `from`, then under each node above it. */
+	for (from = ctx->from; from && !found && !err; from = from->parent) {
+		node = arbo_find(from, name);
+		if (node)
+			err = node_words(node, ctx, value, &found);
+	}
+	if (err)
+		cut_words(value, nr);
+	else if (!found)
+		err = ARBO_ENOENT;
 	return err;
 }
 
