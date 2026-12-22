@@ -50,6 +50,17 @@ int bazo_stat(const char *path, struct bazo_stat *st)
 	return 0;
 }
 
+int bazo_same_file(const char *a, const char *b, int *same)
+{
+	struct stat sa;
+	struct stat sb;
+
+	if (stat(a, &sa) || stat(b, &sb))
+		return bazo_error_from_errno(errno);
+	*same = sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino;
+	return 0;
+}
+
 int bazo_mkdir(const char *path)
 {
 	return mkdir(path, 0777) ? bazo_error_from_errno(errno) : 0;

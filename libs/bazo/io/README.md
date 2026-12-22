@@ -67,6 +67,10 @@ program exits.
   of a file. It follows symbolic links. The time is in seconds and
   nanoseconds, as in `struct timespec`, with 64-bit seconds on every
   system. So every file time fits, also before 1677 and after 2262.
+- `bazo_same_file()` tells if two paths are the same file. It asks the
+  file system, so it is also right for a symbolic link and for a path
+  with `..`. The normal form of the path module is only text: there,
+  `a/../b.c` and `b.c` are two paths.
 - `bazo_mkdir()` makes a directory. Its parent must exist.
 - `bazo_mkdirs()` makes a directory and its missing parents. It is not an
   error when the directory exists, so more than one program can make the
@@ -141,6 +145,7 @@ See `io.h`:
 - `bazo_read_file()`
 - `bazo_write_file()`
 - `bazo_stat()`
+- `bazo_same_file()`
 - `bazo_mkdir()`
 - `bazo_mkdirs()`
 - `bazo_remove()`

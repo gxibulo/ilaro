@@ -145,6 +145,22 @@ struct bazo_stat {
 int bazo_stat(const char *path, struct bazo_stat *st) BAZO_MUST_CHECK;
 
 /**
+ * bazo_same_file() - Test if two paths are the same file.
+ * @a:    The first path, in UTF-8.
+ * @b:    The second path, in UTF-8.
+ * @same: Set to 1 when the two are the same file or the same directory, and
+ *        to 0 when they are not. Not changed on an error.
+ *
+ * It asks the file system and does not compare the text of the paths. A
+ * symbolic link is the same file as its target, and two hard links are the
+ * same file. Two files with the same content are not.
+ *
+ * Return: 0, or a BAZO_E* code. BAZO_ENOENT when one of the paths does not
+ * exist.
+ */
+int bazo_same_file(const char *a, const char *b, int *same) BAZO_MUST_CHECK;
+
+/**
  * bazo_mkdir() - Make a directory.
  * @path: Path in UTF-8. Its parent must exist.
  *

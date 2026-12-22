@@ -105,6 +105,8 @@ check(bazo_sbuf_addstr(&sb, "abc") == BAZO_ENOMEM);
   test program uses itself. So they have no tests of their own.
 - Code that runs only on Windows has no tests yet: the console output of
   `print_win.c`, `bazo_error_from_win32()` and `wmain()`.
+- bazo has no function that makes a link. So no test checks what
+  `bazo_stat()`, `bazo_same_file()` and `bazo_remove()` do with one.
 - `bazo_die()`, `BAZO_BUG()` and `wmain()` stop the program, so there
   are no tests for them yet. They need a runner that starts each test in
   its own process, with a proc module.

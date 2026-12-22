@@ -55,6 +55,17 @@ int bazo_fopen(FILE **fp, const char *path, const char *mode)
 	return err;
 }
 
+/*
+ * Open a file or a directory, only to get data about it. For a link, this
+ * opens the target of the link.
+ */
+static HANDLE open_info(const uint16_t *w)
+{
+	return CreateFileW(w, 0, FILE_SHARE_READ | FILE_SHARE_WRITE |
+			   FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+			   FILE_FLAG_BACKUP_SEMANTICS, NULL);
+}
+
 int bazo_stat(const char *path, struct bazo_stat *st)
 {
 	uint16_t *w = wide(path);
@@ -70,9 +81,7 @@ int bazo_stat(const char *path, struct bazo_stat *st)
 		err = GetLastError();
 	} else if (a.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
 		/* A link. The data is about the link, so open its target. */
-		fh = CreateFileW(w, 0, FILE_SHARE_READ | FILE_SHARE_WRITE |
-				 FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
-				 FILE_FLAG_BACKUP_SEMANTICS, NULL);
+		fh = open_info(w);
 		if (fh == INVALID_HANDLE_VALUE ||
 		    !GetFileInformationByHandle(fh, &h)) {
 			err = GetLastError();
@@ -100,6 +109,65 @@ int bazo_stat(const char *path, struct bazo_stat *st)
 	st->mtime.sec = (int64_t)(t / 10000000) - 11644473600LL;
 	st->mtime.nsec = (long)(t % 10000000) * 100;
 	return 0;
+}
+
+/* Get the id of an open file: its volume, and its number there. */
+static DWORD get_id(HANDLE fh, FILE_ID_INFO *id)
+{
+	BY_HANDLE_FILE_INFORMATION h;
+	DWORD err;
+
+	if (GetFileInformationByHandleEx(fh, FileIdInfo, id, sizeof(*id)))
+		return 0;
+	err = GetLastError();
+	if (err != ERROR_NOT_SUPPORTED && err != ERROR_INVALID_PARAMETER)
+		return err;
+	/* Not every file system has numbers of 128 bits. */
+	if (!GetFileInformationByHandle(fh, &h))
+		return GetLastError();
+	memset(id, 0, sizeof(*id));
+	id->VolumeSerialNumber = h.dwVolumeSerialNumber;
+	memcpy(id->FileId.Identifier, &h.nFileIndexHigh, 4);
+	memcpy(id->FileId.Identifier + 4, &h.nFileIndexLow, 4);
+	return 0;
+}
+
+/* Open a path and get the id of its file. The caller closes *fh. */
+static int open_id(const char *path, HANDLE *fh, FILE_ID_INFO *id)
+{
+	uint16_t *w = wide(path);
+	DWORD err;
+
+	if (!w)
+		return BAZO_ENOMEM;
+	*fh = open_info(w);
+	err = *fh == INVALID_HANDLE_VALUE ? GetLastError() : get_id(*fh, id);
+	free(w);
+	return err ? bazo_error_from_win32(err) : 0;
+}
+
+int bazo_same_file(const char *a, const char *b, int *same)
+{
+	HANDLE fa = INVALID_HANDLE_VALUE;
+	HANDLE fb = INVALID_HANDLE_VALUE;
+	FILE_ID_INFO ia;
+	FILE_ID_INFO ib;
+	int err;
+
+	/*
+	 * Both files stay open until the ids are compared. Windows can give
+	 * the id of a file that is not open to another file.
+	 */
+	err = open_id(a, &fa, &ia);
+	if (!err)
+		err = open_id(b, &fb, &ib);
+	if (!err)
+		*same = !memcmp(&ia, &ib, sizeof(ia));
+	if (fa != INVALID_HANDLE_VALUE)
+		CloseHandle(fa);
+	if (fb != INVALID_HANDLE_VALUE)
+		CloseHandle(fb);
+	return err;
 }
 
 int bazo_mkdir(const char *path)

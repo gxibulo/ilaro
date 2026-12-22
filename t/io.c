@@ -101,6 +101,50 @@ static void stat_file(void)
 	remove("test-io.tmp");
 }
 
+/* The result of bazo_same_file(): 1 or 0, or its error. */
+static int is_same(const char *a, const char *b)
+{
+	int same = 7;
+	int err = bazo_same_file(a, b, &same);
+
+	/* On an error, the result does not change. */
+	check(err ? same == 7 : same == 0 || same == 1);
+	return err ? err : same;
+}
+
+static void same_file(void)
+{
+	int n;
+	int ret;
+
+	make("abc");
+	check(!bazo_mkdir("test-io.dir"));
+	check(!bazo_write_file("test-io.dir/f", "abc", 3));
+	/* One file, with the same path and with other paths. */
+	check(is_same("test-io.tmp", "test-io.tmp") == 1);
+	check(is_same("test-io.tmp", ".//test-io.tmp") == 1);
+	check(is_same("test-io.dir/../test-io.tmp", "test-io.tmp") == 1);
+	/* Two files with the same content, and a file and a directory. */
+	check(is_same("test-io.tmp", "test-io.dir/f") == 0);
+	check(is_same("test-io.dir", "test-io.dir/f") == 0);
+	/* Directories. */
+	check(is_same(".", "test-io.dir/..") == 1);
+	check(is_same("test-io.dir", ".") == 0);
+	/* One of the two does not exist. */
+	check(is_same("test-io.missing", "test-io.tmp") == BAZO_ENOENT);
+	check(is_same("test-io.tmp", "test-io.missing") == BAZO_ENOENT);
+	/* Only Windows needs memory: one block for each path. */
+	for (n = 1; n <= 2; n++) {
+		test_fail_alloc(n);
+		ret = is_same("test-io.tmp", "test-io.tmp");
+		test_fail_alloc(0);
+		check(ret == 1 || ret == BAZO_ENOMEM);
+	}
+	check(!bazo_remove("test-io.dir/f"));
+	check(!bazo_remove("test-io.dir"));
+	remove("test-io.tmp");
+}
+
 static int is_dir(const char *path)
 {
 	struct bazo_stat st;
@@ -170,6 +214,7 @@ void test_io(void)
 	test("io/read_file", read_file);
 	test("io/write_file", write_file);
 	test("io/stat_file", stat_file);
+	test("io/same_file", same_file);
 	test("io/mkdir", make_dir);
 	test("io/mkdirs", make_dirs);
 	test("io/remove", remove_path);
