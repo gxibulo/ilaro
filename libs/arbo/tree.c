@@ -591,89 +591,6 @@ int arbo_place_ok(const struct arbo_item *parent,
 	return !before || before->parent == parent;
 }
 
-/* Is the byte a character of a name level without quotes? */
-static int is_plain(char c)
-{
-	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
-	       (c >= '0' && c <= '9') || c == '_' || c == '-';
-}
-
-char arbo_escape(char c, char next)
-{
-	switch (c) {
-	case '"':
-	case '\\':
-		return c;
-	case '$':
-		/* Only `${` starts a lookup. */
-		return next == '{' ? c : 0;
-	case '\n':
-		return 'n';
-	case '\r':
-		return 'r';
-	case '\t':
-		return 't';
-	default:
-		return 0;
-	}
-}
-
-/*
- * Does the level need quotes in a file? `alone` tells that it is the only
- * level of a name: then a keyword needs quotes too.
- */
-static int level_quoted(const char *name, int alone)
-{
-	static const char *const keywords[] = {
-		"if", "elif", "else", "endif", "elseif", "elsif"
-	};
-	const char *s;
-	size_t i;
-
-	for (s = name; *s; s++)
-		if (!is_plain(*s))
-			return 1;
-	if (s == name)
-		return 1;
-	for (i = 0; alone && i < sizeof(keywords) / sizeof(keywords[0]); i++)
-		if (!strcmp(name, keywords[i]))
-			return 1;
-	return 0;
-}
-
-/* The length of a level, as it is written in a file. */
-static size_t level_len(const char *name, int quoted)
-{
-	size_t len = 2;
-	const char *s;
-
-	if (!quoted)
-		return strlen(name);
-	for (s = name; *s; s++)
-		len += arbo_escape(s[0], s[1]) ? 2 : 1;
-	return len;
-}
-
-/* Write a level as it is written in a file. dst has level_len() bytes. */
-static void level_put(char *dst, const char *name, int quoted)
-{
-	const char *s;
-	char c;
-
-	if (!quoted) {
-		memcpy(dst, name, strlen(name));
-		return;
-	}
-	*dst++ = '"';
-	for (s = name; *s; s++) {
-		c = arbo_escape(s[0], s[1]);
-		if (c)
-			*dst++ = '\\';
-		*dst++ = c ? c : *s;
-	}
-	*dst = '"';
-}
-
 /* The node that the names in a file, a block or a branch start from. */
 static struct arbo_node *base_node(const struct arbo_item *parent)
 {
@@ -759,31 +676,23 @@ int arbo_item_add(struct arbo_item *parent, struct arbo_item *before,
 	struct arbo_node *node = NULL;
 	struct arbo_item *it;
 	size_t len = 0;
-	size_t part;
 	char *name;
 	size_t i;
-	int quoted;
 	int err = 0;
 
 	/* The name, as it is written in a file. */
-	for (i = 0; i < nr; i++) {
-		quoted = level_quoted(levels[i].s, nr == 1);
-		part = level_len(levels[i].s, quoted);
-		if (part >= SIZE_MAX - len)
-			return ARBO_ENOMEM;
-		len += part + (i ? 1 : 0);
-	}
+	for (i = 0; i < nr; i++)
+		len += levels[i].len + (i ? 1 : 0);
 	it = new_item(kind, len, &name);
 	if (!it)
 		return ARBO_ENOMEM;
 	for (i = 0; i < nr; i++) {
 		if (i)
 			*name++ = '.';
-		if (!i)
+		else
 			it->name = name;
-		quoted = level_quoted(levels[i].s, nr == 1);
-		level_put(name, levels[i].s, quoted);
-		name += level_len(levels[i].s, quoted);
+		memcpy(name, levels[i].s, levels[i].len);
+		name += levels[i].len;
 	}
 	it->file = parent->file;
 	it->block = base_node(parent);
@@ -1171,128 +1080,55 @@ struct arbo_node *arbo_child(const struct arbo_node *node, const char *name)
 }
 
 /*
- * Read one byte of a name level at *sp, as it is written in a file. In
- * quotes, `\` and the character after it give one byte. Return 1 and set
- * *c, 0 at the end of the level, or -1 when the level is not valid.
- */
-static int level_byte(const char **sp, int quoted, char *c)
-{
-	const char *s = *sp;
-
-	if (!quoted) {
-		if (!is_plain(*s))
-			return 0;
-		*c = *s;
-		*sp = s + 1;
-		return 1;
-	}
-	if (*s == '"') {
-		*sp = s + 1;
-		return 0;
-	}
-	/* As in a file, `${` needs `\` before it. */
-	if (!*s || (s[0] == '$' && s[1] == '{'))
-		return -1;
-	if (*s != '\\') {
-		*c = *s;
-		*sp = s + 1;
-		return 1;
-	}
-	s++;
-	if (*s == 'n')
-		*c = '\n';
-	else if (*s == 'r')
-		*c = '\r';
-	else if (*s == 't')
-		*c = '\t';
-	else if (!*s || (is_plain(*s) && *s != '_' && *s != '-'))
-		return -1;
-	else
-		*c = *s;
-	*sp = s + 1;
-	return 1;
-}
-
-/*
- * Find the child whose name is the level at `level`, which has len bytes
- * after its escapes. This is for a level that is too long for the buffer
- * of arbo_find().
+ * Find the child whose name is the len bytes at `level`. This is for a
+ * level that is too long for the buffer of arbo_find().
  */
 static struct arbo_node *find_long(const struct arbo_node *node,
 				   const char *level, size_t len)
 {
-	int quoted = *level == '"';
-	const char *name;
-	const char *s;
 	struct arbo_node *child;
-	size_t j;
-	char c;
 
-	ARBO_FOR_EACH_CHILD(child, node) {
-		name = child->name;
-		s = level + quoted;
-		for (j = 0; j < len && name[j]; j++)
-			if (level_byte(&s, quoted, &c) <= 0 || name[j] != c)
-				break;
-		if (j == len && !name[j])
+	ARBO_FOR_EACH_CHILD(child, node)
+		if (!strncmp(child->name, level, len) && !child->name[len])
 			return child;
-	}
 	return NULL;
 }
 
 struct arbo_node *arbo_find(const struct arbo_node *from, const char *path)
 {
 	struct arbo_node *node = (struct arbo_node *)from;
-	const char *level;
+	const char *dot;
 	char name[128];
 	size_t len;
-	int quoted;
-	int more;
-	char c;
 
 	while (node) {
-		level = path;
-		quoted = *path == '"';
-		path += quoted;
-		len = 0;
-		while ((more = level_byte(&path, quoted, &c)) > 0) {
-			if (len < sizeof(name) - 1)
-				name[len] = c;
-			len++;
-		}
-		if (more < 0 || !len || (*path && *path != '.'))
-			return NULL;
+		dot = strchr(path, '.');
+		/* The last level has the 0 byte that the map needs. */
+		if (!dot)
+			return bazo_smap_get(&node->index, path);
+		len = (size_t)(dot - path);
 		if (len < sizeof(name)) {
-			/* The map needs a string with a 0 byte at the end. */
+			memcpy(name, path, len);
 			name[len] = '\0';
 			node = bazo_smap_get(&node->index, name);
 		} else {
-			node = find_long(node, level, len);
+			node = find_long(node, path, len);
 		}
-		if (!*path)
-			break;
-		path++;
+		path = dot + 1;
 	}
-	return node;
+	return NULL;
 }
 
 int arbo_path(const struct arbo_node *node, struct bazo_sbuf *sb)
 {
-	/* A path of one level: a keyword needs quotes. */
-	int alone = node->parent && !node->parent->parent;
 	const struct arbo_node *n;
 	size_t len = 0;
 	size_t part;
 	char *end;
 	int err;
 
-	for (n = node; n->parent; n = n->parent) {
-		part = level_len(n->name, level_quoted(n->name, alone)) +
-		       (n == node ? 0 : 1);
-		if (part > SIZE_MAX - len)
-			return ARBO_ENOMEM;
-		len += part;
-	}
+	for (n = node; n->parent; n = n->parent)
+		len += strlen(n->name) + (n == node ? 0 : 1);
 	if (!len)
 		return 0;
 	err = bazo_sbuf_grow(sb, len);
@@ -1303,8 +1139,9 @@ int arbo_path(const struct arbo_node *node, struct bazo_sbuf *sb)
 	for (n = node; n->parent; n = n->parent) {
 		if (n != node)
 			*--end = '.';
-		end -= level_len(n->name, level_quoted(n->name, alone));
-		level_put(end, n->name, level_quoted(n->name, alone));
+		part = strlen(n->name);
+		end -= part;
+		memcpy(end, n->name, part);
 	}
 	bazo_sbuf_setlen(sb, sb->len + len);
 	return 0;

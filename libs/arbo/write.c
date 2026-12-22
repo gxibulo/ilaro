@@ -30,6 +30,32 @@ static int put_comment(struct bazo_sbuf *sb, const struct arbo_item *it)
 }
 
 /*
+ * How is a byte written in quotes? Return the character that is written
+ * after `\`, or 0 for a byte that is written as it is. `"` and `\` give
+ * themselves, and so does `$` when the next byte is `{`. A newline gives
+ * `n`, a carriage return `r` and a tab `t`.
+ */
+static char escape(char c, char next)
+{
+	switch (c) {
+	case '"':
+	case '\\':
+		return c;
+	case '$':
+		/* Only `${` starts a lookup. */
+		return next == '{' ? c : 0;
+	case '\n':
+		return 'n';
+	case '\r':
+		return 'r';
+	case '\t':
+		return 't';
+	default:
+		return 0;
+	}
+}
+
+/*
  * Write text as it is written between quotes. The text has a 0 byte after
  * its len bytes.
  */
@@ -41,7 +67,7 @@ static int put_quoted(struct bazo_sbuf *sb, const char *s, size_t len)
 	int err = 0;
 
 	for (i = 0; !err && i < len; i++) {
-		c = arbo_escape(s[i], s[i + 1]);
+		c = escape(s[i], s[i + 1]);
 		if (!c)
 			continue;
 		if ((err = bazo_sbuf_add(sb, s + start, i - start)) ||

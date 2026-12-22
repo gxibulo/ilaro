@@ -82,10 +82,24 @@ static int is_hex(char c)
 	return is_digit(c) || (c >= 'A' && c <= 'F') || (c >= 'a' && c <= 'f');
 }
 
-/* A character of a name level without quotes. */
+/* A character of a name level. */
 static int is_plain(char c)
 {
-	return is_alnum(c) || c == '_' || c == '-';
+	return is_alnum(c) || c == '_';
+}
+
+/* Is the word a keyword, or reserved as one? */
+static int is_keyword(const char *word)
+{
+	static const char *const words[] = {
+		"if", "elif", "else", "endif", "elseif", "elsif"
+	};
+	size_t i;
+
+	for (i = 0; i < sizeof(words) / sizeof(words[0]); i++)
+		if (!strcmp(word, words[i]))
+			return 1;
+	return 0;
 }
 
 static const char *skip(const char *s, const char *end)
@@ -281,7 +295,7 @@ static int lookup(struct parser *p, size_t first, const char **sp,
 			break;
 		if (*s != '.')
 			return error(p, "unexpected %s in '${}'; the name has "
-				     "only letters, digits, '_', '-' and '.'",
+				     "only letters, digits, '_' and '.'",
 				     show(*s, tmp));
 		s++;
 	}
@@ -372,63 +386,33 @@ static int word(struct parser *p, const char **sp, const char *end)
 }
 
 /*
- * Parse a name: each level becomes a piece. *sp moves after the name.
- * *plain is 1 when the name is one level without quotes, so it can be a
- * keyword.
+ * Parse a name: levels with dots between them. Each level becomes a
+ * piece. *sp moves after the name.
  */
-static int parse_name(struct parser *p, const char **sp, const char *end,
-		      int *plain)
+static int parse_name(struct parser *p, const char **sp, const char *end)
 {
 	const char *s = *sp;
 	const char *q;
 	char tmp[12];
-	char c;
-	int err;
 
-	*plain = 1;
 	for (;;) {
 		new_piece(p, 0);
-		if (s < end && *s == '"') {
-			*plain = 0;
-			s++;
-			while (s < end && *s != '"') {
-				if (is_lookup(s, end))
-					return error(p, "'${' in a name needs "
-						     "'\\' before it");
-				c = *s;
-				if (c != '\\')
-					s++;
-				else if ((err = escape(p, &s, end, &c)))
-					return err;
-				add_bytes(p, &c, 1);
-			}
-			if (s == end)
-				return error(p, "'\"' without the closing "
-					     "'\"'");
-			s++;
-			if (!p->pieces[p->nr_pieces - 1].len)
-				return error(p, "empty name level");
-		} else {
-			q = s;
-			while (q < end && is_plain(*q))
-				q++;
-			if (q == s && p->nr_pieces > 1)
-				return error(p, "'.' without a name level "
-					     "after it");
-			if (q == s && s == end)
-				return error(p, "empty name");
-			if (q == s)
-				return error(p, "unexpected %s at the start of "
-					     "the line", show(*s, tmp));
-			add_bytes(p, s, (size_t)(q - s));
-			s = q;
-		}
-		if (s == end || *s != '.')
+		q = s;
+		while (q < end && is_plain(*q))
+			q++;
+		if (q == s && p->nr_pieces > 1)
+			return error(p, "'.' without a name level after it");
+		if (q == s && s == end)
+			return error(p, "empty name");
+		if (q == s)
+			return error(p, "unexpected %s at the start of the "
+				     "line", show(*s, tmp));
+		add_bytes(p, s, (size_t)(q - s));
+		if (q == end || *q != '.')
 			break;
-		s++;
-		*plain = 0;
+		s = q + 1;
 	}
-	*sp = s;
+	*sp = q;
 	return 0;
 }
 
@@ -1073,7 +1057,6 @@ static int parse_line(struct parser *p, const char *s, size_t len)
 	const char *end = s + len;
 	const char *keyword;
 	const char *q;
-	int plain;
 	int err;
 
 	if (memchr(s, '\0', len))
@@ -1093,9 +1076,10 @@ static int parse_line(struct parser *p, const char *s, size_t len)
 		return close_block(p, s + 1, end);
 
 	if ((err = reserve(p, (size_t)(end - s))) ||
-	    (err = parse_name(p, &s, end, &plain)))
+	    (err = parse_name(p, &s, end)))
 		return err;
-	if (plain) {
+	/* A name of one level can be a keyword. */
+	if (p->nr_pieces == 1) {
 		keyword = p->pieces[0].s;
 		if (!strcmp(keyword, "if"))
 			return open_if(p, s, end);
@@ -1235,14 +1219,16 @@ int arbo_scan_name(const char *name, struct arbo_name *out)
 	const char *end = name + strlen(name);
 	const char *s = name;
 	struct parser p;
-	int plain;
 	int err;
 
 	parser_init(&p);
 	err = reserve(&p, (size_t)(end - s));
 	if (!err)
-		err = parse_name(&p, &s, end, &plain);
+		err = parse_name(&p, &s, end);
 	if (!err && s != end)
+		err = ARBO_EDATA;
+	/* A line with only a keyword as its name is not a value line. */
+	if (!err && p.nr_pieces == 1 && is_keyword(p.pieces[0].s))
 		err = ARBO_EDATA;
 	if (!err) {
 		/* The caller gets the memory of the levels. */

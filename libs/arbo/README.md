@@ -124,7 +124,7 @@ The block in `project.arbo` now ends with these lines:
 
 - Generic. The only keywords are `if`, `elif`, `else` and `endif`. Each
   program gives the nodes their meaning.
-- Small. There are nine kinds of lines, and the grammar has 35 rules.
+- Small. There are nine kinds of lines, and the grammar has 34 rules.
 - Easy to read without docs: words with spaces between them, conditions
   as in the C preprocessor, and expressions as in C, with `eq` and `ne`
   for text.
@@ -226,44 +226,50 @@ step down in the tree.
 version 1.10
 # `sources` under `edit` under `program`
 program.edit.sources main.c
-# a level with a dot is in quotes
-file."main.c".flags -O2
-# a level with a space too
-"my program".version 2
+# a level can start with a digit
+uart.0.baud 115200
 ```
 
-- A level without quotes has ASCII letters, digits, `_` and `-`.
-- A level with other characters is in quotes. In the quotes, the rules
-  of [Quotes and escapes](#quotes-and-escapes) apply, but there are no
-  lookups: `${` is an error. Write `\${` for these two characters.
-- A level is not empty.
+- A level has ASCII letters, digits and `_`. It is not empty.
+- A name has no quotes and no escapes.
 
 ```
 # error: a level is empty
 a..b 1
-# error: a level is empty
-a."".b 1
 # error: a space, a tab or `{` follows a name
 a.b=1
+# error: `-` is not a character of a name
+my-program.version 2
+# error: a name has no quotes
+"main.c".flags -O2
+```
+
+Text with other characters, such as a file name, is a value. The node
+gets a name of its own:
+
+```
+file.main {
+	path main.c
+	flags -O2
+}
 ```
 
 `if`, `elif`, `else` and `endif` are keywords when they are the whole
-first word of a line, without quotes. A node with one of these names
-needs quotes:
+first word of a line. So a line cannot have one of them alone as its
+name. As one level of a longer name, they are normal levels:
 
 ```
-# the node `if`
-"if" 1
 # the node `x` under the node `if`
 if.x 1
+# the node `if` under the node `x`
+x.if 1
 # the node `ifx`
 ifx 1
 ```
 
 - `if(${A})` is a condition.
 - `elseif` and `elsif` are reserved in the same place. A line that
-  starts with one of them is an error, because the keyword is `elif`. A
-  node with one of these names needs quotes: `"elseif" 1`.
+  starts with one of them is an error, because the keyword is `elif`.
 
 ### Values
 
@@ -402,7 +408,8 @@ cost 5$ $dir
   again.
 - Only `${` starts a lookup. A `$` before another character is a normal
   character. For the text `${`, write `"\${"`.
-- The name in `${}` has only levels without quotes.
+- The name in `${}` is written as the name of a line: levels with dots
+  between them, as `${program.edit.sources}`.
 - Lookups work in the words of value lines and in expressions. Names and
   text lines have no lookups.
 - A name that the program does not know is an error.
@@ -856,13 +863,12 @@ An item is a `struct arbo_item`. Its `kind` tells what it is:
 - A program reads these fields. It changes them only with the functions
   of arbo.
 - `arbo_find()` finds a node by its path, as
-  `arbo_find(t.root, "cc.flags")`. The path is written as in a file,
-  so a level with a dot is in quotes: `"file.\"main.c\".flags"`.
-  `arbo_child()` takes one level without quotes, with any characters,
-  as `arbo_child(node, "main.c")`. Both return NULL when there is no
-  such node, and both take NULL as the node to search from.
+  `arbo_find(t.root, "cc.flags")`. The path is written as in a file.
+  `arbo_child()` takes one level, as `arbo_child(node, "flags")`. Both
+  return NULL when there is no such node, and both take NULL as the
+  node to search from.
 - `arbo_path()` writes the path of a node, as it is written in a file:
-  `file."main.c".flags`. `arbo_find()` takes this path.
+  `cc.flags`. `arbo_find()` takes this path.
 - Parsing makes the node of every name, also of a name that only a
   false branch has. So a program can find every node before any
   evaluation.
@@ -1176,9 +1182,9 @@ The place of a new item is `parent` and `before`:
 
 The arguments are written as in a file:
 
-- A name is `"sources"`, `"program.edit"` or
-  `"file.\"main.c\".flags"`. In a block, the name of the block comes
-  before it, as in a file.
+- A name is `"sources"` or `"program.edit.sources"`. In a block, the
+  name of the block comes before it, as in a file. A name that is only
+  a keyword, such as `"if"`, is not valid.
 - An expression is the text after `if`: `"${os} eq \"linux\""`.
   `arbo_quote()` writes any text as a string in quotes for it.
 - A word is plain text, with any characters. arbo writes the quotes and
@@ -1533,15 +1539,14 @@ text       ::= '|' [^#x0]*
 comment    ::= '#' [^#x0]*
 
 name       ::= level ('.' level)*
-level      ::= plain | '"' (qchar | escape)+ '"'
-plain      ::= ([A-Za-z0-9] | '_' | '-')+
+level      ::= [A-Za-z0-9_]+
 
 word       ::= (wchar | lookup | string)+
 wchar      ::= [^#x20#x9"#x0]
 string     ::= '"' (qchar | escape | lookup)* '"'
 qchar      ::= [^"\#x0]
 escape     ::= '\' ([^A-Za-z0-9#x0] | 'n' | 'r' | 't')
-lookup     ::= '${' plain ('.' plain)* '}'
+lookup     ::= '${' name '}'
 
 S          ::= #x20 | #x9
 ```
@@ -1553,8 +1558,7 @@ S          ::= #x20 | #x9
 - A line that matches `block` is a block, also when it matches `value`.
   So `name {` is never a value with the word `{`.
 - In a `word` and in a `string`, `${` always starts a `lookup`. A `$`
-  is a `wchar` or a `qchar` only when no `{` follows it. In a `level`,
-  `${` is an error.
+  is a `wchar` or a `qchar` only when no `{` follows it.
 - In `text`, one space right after `|` is not part of the text.
 
 ### Grammar of an expression

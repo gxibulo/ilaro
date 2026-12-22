@@ -720,9 +720,6 @@ static void values(void)
 	      same(&t, "a=[b$]\n"));
 	check(arbo_parse(&t, "g", "c \"${x}\"", 4, &msg) == ARBO_EDATA &&
 	      said(&msg, "g:1: '\"' without the closing '\"'"));
-	bazo_sbuf_setlen(&msg, 0);
-	check(arbo_parse(&t, "g", "\"n${x}\" 1", 3, &msg) == ARBO_EDATA &&
-	      said(&msg, "g:1: '\"' without the closing '\"'"));
 	arbo_release(&t);
 	bazo_sbuf_release(&msg);
 	/* `{` is a word, but `name {` alone is the start of a block. */
@@ -743,65 +740,85 @@ static void names(void)
 	struct bazo_sbuf sb = BAZO_SBUF_INIT;
 	const struct arbo_node *n;
 	char longname[301];
+	size_t len;
 
+	/* A level has letters, digits and `_`. A digit can be the first. */
 	check(!parse(&t,
 		     "program.edit.sources a.c\n"
-		     "file.\"main.c\".flags -O2\n"
-		     "\"a\\\"b\\\\c\\$d e\" 1\n"
-		     "n-1_ 2\n"
-		     "\"x$y\".\"\\${z}\" 3\n",
+		     "uart.0.baud 115200\n"
+		     "_n1_ 2\n"
+		     "A.b_C.9 3\n",
 		     NULL));
-	/* In a name, `$` needs `\` only before `{`. */
 	check(same(&t,
 		   "program.edit.sources=[a.c]\n"
-		   "file.\"main.c\".flags=[-O2]\n"
-		   "\"a\\\"b\\\\c$d e\"=[1]\n"
-		   "n-1_=[2]\n"
-		   "\"x$y\".\"\\${z}\"=[3]\n"));
+		   "uart.0.baud=[115200]\n"
+		   "_n1_=[2]\n"
+		   "A.b_C.9=[3]\n"));
 	n = arbo_find(t.root, "program.edit.sources");
 	check(n && !strcmp(n->name, "sources") &&
 	      !strcmp(n->parent->name, "edit") &&
 	      n->parent->parent->parent == t.root);
 	check(arbo_find(arbo_find(t.root, "program"), "edit.sources") == n);
 	check(arbo_child(n ? n->parent : NULL, "sources") == n);
-	/* A level with a dot needs quotes in a path. */
-	check(!arbo_find(t.root, "file.main.c.flags"));
-	n = arbo_child(arbo_child(t.root, "file"), "main.c");
-	check(n && arbo_child(n, "flags"));
-	check(arbo_find(t.root, "file.\"main.c\"") == n);
-	check(arbo_find(t.root, "file.\"main.c\".flags") ==
-	      arbo_child(n, "flags"));
-	check(arbo_find(t.root, "\"file\".\"main\\.c\"") == n);
+	/* The name of a line is the name as it is written. */
+	check(!strcmp(it_at(file_at(&t, 0), 1)->name, "uart.0.baud") &&
+	      !strcmp(it_at(file_at(&t, 0), 2)->name, "_n1_"));
 	/* The path of a node is the path that finds it. */
-	n = arbo_child(t.root, "a\"b\\c$d e");
-	check(n && !arbo_path(n, &sb) &&
-	      !strcmp(sb.buf, "\"a\\\"b\\\\c$d e\"") &&
+	n = arbo_child(arbo_child(arbo_child(t.root, "uart"), "0"), "baud");
+	check(n && !arbo_path(n, &sb) && !strcmp(sb.buf, "uart.0.baud") &&
 	      arbo_find(t.root, sb.buf) == n);
-	check(arbo_find(t.root, "\"a\\\"b\\\\c\\$d e\"") == n);
-	n = arbo_child(arbo_child(t.root, "x$y"), "${z}");
-	check(n && arbo_find(t.root, "\"x$y\".\"\\${z}\"") == n &&
-	      !arbo_find(t.root, "\"x$y\".\"${z}\""));
+	bazo_sbuf_setlen(&sb, 0);
+	n = arbo_child(t.root, "_n1_");
+	check(n && !arbo_path(n, &sb) && !strcmp(sb.buf, "_n1_") &&
+	      arbo_find(t.root, sb.buf) == n);
 	bazo_sbuf_setlen(&sb, 0);
 	check(!arbo_find(t.root, "program.edit.nope"));
+	check(!arbo_find(t.root, "program.nope.sources"));
 	check(!arbo_find(t.root, "program..sources"));
 	check(!arbo_find(t.root, "") && !arbo_find(t.root, "."));
 	check(!arbo_find(t.root, "program.") && !arbo_find(t.root, ".program"));
 	/* A path that is not a name finds nothing. */
-	check(!arbo_find(t.root, "\"file") && !arbo_find(t.root, "file.\"\""));
-	check(!arbo_find(t.root, "\"file\"x") && !arbo_find(t.root, "fi le"));
-	check(!arbo_find(t.root, "\"a$b\"") && !arbo_find(t.root, "\"a\\x\""));
-	check(!arbo_find(t.root, "\"a\\") && !arbo_find(t.root, "file "));
+	check(!arbo_find(t.root, "\"program\"") &&
+	      !arbo_find(t.root, "pro gram"));
+	check(!arbo_find(t.root, "program ") &&
+	      !arbo_find(t.root, "program.edit "));
 	check(!arbo_find(NULL, "a") && !arbo_child(NULL, "a"));
-	/* The path of the root is empty. */
+	/* arbo_child() takes one level. */
+	check(!arbo_child(t.root, "program.edit") && !arbo_child(t.root, ""));
+	/* The path of the root is empty, and it needs no memory. */
 	check(!bazo_sbuf_addstr(&sb, "x:") && !arbo_path(t.root, &sb));
 	check(!strcmp(sb.buf, "x:"));
+	bazo_sbuf_release(&sb);
+	test_fail_alloc(1);
+	check(!arbo_path(t.root, &sb) && !sb.len);
+	test_fail_alloc(0);
 	arbo_release(&t);
+
+	/* Levels around the size of the buffer of arbo_find(). */
+	for (len = 126; len <= 129; len++) {
+		memset(longname, 'm', len);
+		longname[len] = '\0';
+		bazo_sbuf_setlen(&sb, 0);
+		check(!bazo_sbuf_addf(&sb, "%s.b 1\n%s 2\n", longname,
+				      longname + 1));
+		check(!parse(&t, sb.buf, NULL));
+		bazo_sbuf_setlen(&sb, 0);
+		check(!bazo_sbuf_addf(&sb, "%s.b", longname));
+		n = arbo_find(t.root, sb.buf);
+		check(n && !strcmp(n->name, "b") &&
+		      strlen(n->parent->name) == len);
+		/* One byte less is another node. */
+		check(!arbo_find(t.root, sb.buf + 1));
+		n = arbo_find(t.root, longname + 1);
+		check(n && n->nr_values == 1 && !n->nr_children);
+		arbo_release(&t);
+	}
 
 	/* A level of 300 bytes does not fit the buffer of arbo_find(). */
 	memset(longname, 'n', 300);
 	longname[300] = '\0';
 	bazo_sbuf_setlen(&sb, 0);
-	check(!bazo_sbuf_addf(&sb, "a.%s.b 1\na.%sx.b 2\na.\"%s y\".b 3\n",
+	check(!bazo_sbuf_addf(&sb, "a.%s.b 1\na.%sx.b 2\n%s 3\na.b 4\n",
 			      longname, longname, longname));
 	check(!parse(&t, sb.buf, NULL));
 	bazo_sbuf_setlen(&sb, 0);
@@ -810,30 +827,43 @@ static void names(void)
 	check(n && n->nr_values == 1 && !strcmp(value_at(n, 0)->words[0], "1"));
 	check(!bazo_sbuf_addch(&sb, 'x') && !arbo_find(t.root, sb.buf));
 	bazo_sbuf_setlen(&sb, 0);
-	check(!bazo_sbuf_addf(&sb, "a.\"%s\\ y\".b", longname));
+	check(!bazo_sbuf_addf(&sb, "a.%sx.b", longname));
 	n = arbo_find(t.root, sb.buf);
+	check(n && n->nr_values == 1 && !strcmp(value_at(n, 0)->words[0], "2"));
+	/* A long level that is longer or shorter than each child. */
+	bazo_sbuf_setlen(&sb, 0);
+	check(!bazo_sbuf_addf(&sb, "a.%sxy.b", longname));
+	check(!arbo_find(t.root, sb.buf));
+	bazo_sbuf_setlen(&sb, 0);
+	check(!bazo_sbuf_addf(&sb, "a.%s.b", longname + 1));
+	check(!arbo_find(t.root, sb.buf));
+	bazo_sbuf_setlen(&sb, 0);
+	check(!bazo_sbuf_addf(&sb, "a.%sy.b", longname));
+	check(!arbo_find(t.root, sb.buf));
+	/* The last level of a path can have any length. */
+	n = arbo_find(t.root, longname);
 	check(n && n->nr_values == 1 && !strcmp(value_at(n, 0)->words[0], "3"));
 	bazo_sbuf_setlen(&sb, 0);
-	check(!bazo_sbuf_addf(&sb, "a.\"%s z\".b", longname));
-	check(!arbo_find(t.root, sb.buf));
+	check(n && !arbo_path(n, &sb) && !strcmp(sb.buf, longname));
 	arbo_release(&t);
-	bazo_sbuf_release(&sb);
 
-	/* The keywords are names in other places and in quotes. */
-	check(parses("ifx 1\nif.x 2\nif-1\n\"if\" 3\nx.if 4\nIF 5\n"
-		     "\"elseif\" 6\nelse.b 7\n",
-		     "ifx=[1]\n\"if\"=[3]\nif.x=[2]\nif-1=\nx.if=[4]\nIF=[5]\n"
-		     "\"elseif\"=[6]\nelse.b=[7]\n"));
-	/* A keyword alone needs quotes in a path too. */
-	check(!parse(&t, "\"if\" 3\n\"endif\".else 4\n", NULL));
+	/* A keyword is a name when it is not the whole first word. */
+	check(parses("ifx 1\nif.x 2\nx.if 4\nIF 5\nelse.b 7\nif_1\n"
+		     "endif.else 8\n",
+		     "ifx=[1]\nif.x=[2]\nx.if=[4]\nIF=[5]\nelse.b=[7]\nif_1=\n"
+		     "endif.else=[8]\n"));
+	check(!parse(&t, "if.x 3\nendif.else 4\n", NULL));
 	n = arbo_child(t.root, "if");
-	check(n && arbo_find(t.root, "\"if\"") == n &&
-	      arbo_find(t.root, "if") == n);
+	check(n && arbo_find(t.root, "if") == n &&
+	      arbo_find(t.root, "if.x") == arbo_child(n, "x"));
 	check(arbo_find(t.root, "endif.else") ==
 	      arbo_child(arbo_child(t.root, "endif"), "else"));
-	check(!strcmp(it_at(file_at(&t, 0), 0)->name, "\"if\"") &&
+	check(!strcmp(it_at(file_at(&t, 0), 0)->name, "if.x") &&
 	      !strcmp(it_at(file_at(&t, 0), 1)->name, "endif.else"));
+	bazo_sbuf_setlen(&sb, 0);
+	check(n && !arbo_path(n, &sb) && !strcmp(sb.buf, "if"));
 	arbo_release(&t);
+	bazo_sbuf_release(&sb);
 }
 
 static void blocks(void)
@@ -944,33 +974,37 @@ static void syntax(void)
 	struct bazo_sbuf sb = BAZO_SBUF_INIT;
 	int i;
 
-	/* Names. */
+	/* Names: a level has only letters, digits and `_`. */
 	check(bad("=x\n", "f:1: unexpected '=' at the start of the line"));
 	check(bad("a 1\n  {\n",
 		  "f:2: unexpected '{' at the start of the line"));
 	check(bad("'a' 1\n", "f:1: unexpected \"'\" at the start of the line"));
 	check(bad("\xc5\xa1 1\n",
 		  "f:1: unexpected byte 0xc5 at the start of the line"));
-	check(bad("\"a\n", "f:1: '\"' without the closing '\"'"));
-	check(bad("\"\" 1\n", "f:1: empty name level"));
-	check(bad("a.\"\".b 1\n", "f:1: empty name level"));
 	check(bad("a. 1\n", "f:1: '.' without a name level after it"));
 	check(bad("a..b 1\n", "f:1: '.' without a name level after it"));
 	check(bad("a.", "f:1: '.' without a name level after it"));
-	check(bad("\"a${b}\" 1\n",
-		  "f:1: '${' in a name needs '\\' before it"));
-	check(bad("\"a\\x\" 1\n", "f:1: '\\x'" NO_ESCAPE));
-	check(bad("\"a\\", "f:1: '\\' at the end of the line"));
 	check(bad("a=1\n", "f:1: unexpected '=' after the name; a space, a "
 		  "tab or '{' follows a name"));
-	check(bad("a\"b\" 1\n", "f:1: unexpected '\"' after the name; a space, "
-		  "a tab or '{' follows a name"));
 	check(bad("a#b 1\n", "f:1: unexpected '#' after the name; a space, a "
 		  "tab or '{' follows a name"));
+	/* A name has no quotes and no `-`. */
+	check(bad("\"a\" 1\n",
+		  "f:1: unexpected '\"' at the start of the line"));
+	check(bad("a.\"b\" 1\n", "f:1: '.' without a name level after it"));
+	check(bad("a\"b\" 1\n", "f:1: unexpected '\"' after the name; a space, "
+		  "a tab or '{' follows a name"));
+	check(bad("-a 1\n", "f:1: unexpected '-' at the start of the line"));
+	check(bad("a-b 1\n", "f:1: unexpected '-' after the name; a space, a "
+		  "tab or '{' follows a name"));
+	check(bad("a.-b 1\n", "f:1: '.' without a name level after it"));
 	check(bad("elseif 1\n",
 		  "f:1: 'elseif' is not a keyword; write 'elif'"));
 	check(bad("if 1\nelsif 1\nendif\n",
 		  "f:2: 'elsif' is not a keyword; write 'elif'"));
+	/* A name ends before `-`, so `if-x` is the keyword `if`. */
+	check(bad("if-x 1\n", "f:1: unexpected '-'; a value is '${name}', a "
+		  "string in quotes, a number or '('"));
 
 	/* Words: only quotes and a lookup can be wrong. */
 	check(bad("a \"b\n", "f:1: '\"' without the closing '\"'"));
@@ -982,15 +1016,15 @@ static void syntax(void)
 	check(bad("a ${b\n", "f:1: '${' without '}'"));
 	check(bad("a b${", "f:1: '${' without '}'"));
 	check(bad("a \"${b\"\n", "f:1: unexpected '\"' in '${}'; the name has "
-		  "only letters, digits, '_', '-' and '.'"));
+		  "only letters, digits, '_' and '.'"));
 	check(bad("a ${}\n", "f:1: empty name level in '${}'"));
 	check(bad("a ${a..b}\n", "f:1: empty name level in '${}'"));
 	check(bad("a ${.a}\n", "f:1: empty name level in '${}'"));
 	check(bad("a ${a.}\n", "f:1: empty name level in '${}'"));
 	check(bad("a ${a b}\n", "f:1: unexpected space in '${}'; the name "
-		  "has only letters, digits, '_', '-' and '.'"));
+		  "has only letters, digits, '_' and '.'"));
 	check(bad("a ${\"b\"}\n", "f:1: unexpected '\"' in '${}'; the name has "
-		  "only letters, digits, '_', '-' and '.'"));
+		  "only letters, digits, '_' and '.'"));
 
 	/* Blocks. Right after a name, `{` is not a word. */
 	check(bad("a{x\n", "f:1: nothing can follow '{'"));
@@ -1101,10 +1135,11 @@ static void syntax(void)
 		  "'${name}', a string in quotes, a number or '('"));
 	check(bad("if \"a\\q\" eq \"a\"\nendif\n", "f:1: '\\q'" NO_ESCAPE));
 	check(bad("if ${a b}\nendif\n", "f:1: unexpected space in '${}'; "
-		  "the name has only letters, digits, '_', '-' and '.'"));
-	check(bad("if - 1\nendif\n",
-		  "f:1: '-' is a word without quotes; write '${name}' for a "
-		  "value, or quotes around text"));
+		  "the name has only letters, digits, '_' and '.'"));
+	check(bad("if - 1\nendif\n", "f:1: unexpected '-'; a value is "
+		  "'${name}', a string in quotes, a number or '('"));
+	check(bad("if ${a-b}\nendif\n", "f:1: unexpected '-' in '${}'; "
+		  "the name has only letters, digits, '_' and '.'"));
 
 	/* An error in a branch that is false later is still an error. */
 	check(bad("if 0\n  x \"a\nendif\n",
@@ -1129,15 +1164,11 @@ static void syntax(void)
  */
 static void escapes(void)
 {
-	struct arbo t = ARBO_INIT(t);
-	const struct arbo_node *n;
-
 	check(parses("x \"a\\nb\" \"c\\td\" \"\\r\" x\"\\n\"y\n",
 		     "x=[a\nb][c\td][\r][x\ny]\n"));
 	/* Outside quotes, `\` is a normal character. */
 	check(parses("x a\\nb \\r \\t\\\n", "x=[a\\nb][\\r][\\t\\]\n"));
-	/* In a name, and in an expression. */
-	check(parses("\"a\\nb\".\"\\t\" 1\n", "\"a\\nb\".\"\\t\"=[1]\n"));
+	/* In an expression. */
 	check(cond("\"a\\tb\" eq \"a\tb\"") == 1);
 	check(cond("\"a\\nb\" ne \"anb\"") == 1);
 	/* Every other escape gives the character after `\`. */
@@ -1145,14 +1176,6 @@ static void escapes(void)
 		     "x=[ ][|][.][\\n][$][${A}]\n"));
 	/* A text line has no escapes. */
 	check(parses("x\n| a\\nb\n", "x=[a\\nb]\n"));
-
-	/* A path with an escape finds the node. */
-	check(!parse(&t, "\"a\\nb\".c 1\n", NULL));
-	n = arbo_child(t.root, "a\nb");
-	check(n && arbo_find(t.root, "\"a\\nb\"") == n &&
-	      arbo_find(t.root, "\"a\\nb\".c") == arbo_child(n, "c"));
-	check(!arbo_find(t.root, "\"anb\""));
-	arbo_release(&t);
 }
 
 /* A failed parse leaves the tree as it was. */
@@ -1436,9 +1459,8 @@ static void lookups(void)
 	/* Only `${` starts a lookup. In quotes, `\${` is the two characters. */
 	check(evals("v $ $A a$ $$ \"\\${A}\" \"${A}$\" $${A} ${A}{ \\${A}\n",
 		    "v=[$][$A][a$][$$][${A}][1$][$1][1{][\\1]\n"));
-	/* Names and text lines have no lookups. */
-	check(evals("t\n| ${A}\n\"\\${A}\" 1\n",
-		    "t=[${A}]\n\"\\${A}\"=[1]\n"));
+	/* A text line has no lookups. */
+	check(evals("t\n| ${A}\n", "t=[${A}]\n"));
 	check(fails("a 1\nb x${NOPE}\n", "f:2: unknown name 'NOPE'"));
 	check(fails("a {\n b ${nope.x}\n}\n", "f:2: unknown name 'nope.x'"));
 }
@@ -2513,13 +2535,9 @@ static void write(void)
 	check(formats("if\t\"a b\"\tne\t\"a\\\"\\$b\"\nendif\n",
 		      "if \"a b\" ne \"a\\\"\\$b\"\nendif\n"));
 
-	/* A name has quotes only where it needs them. */
-	check(formats("\"a\".b.\"c d\" 1\n\"x\" {\n}\n\"if\" 2\n"
-		      "\"if\".\"y\" 3\n",
-		      "a.b.\"c d\" 1\nx {\n}\n\"if\" 2\nif.y 3\n"));
-	/* In a name, `$` gets `\` only before `{`. */
-	check(formats("\"a\\.b\".\"c\\\"\\\\\\$\" 1\n\"\\${x}\".\"$y\" 2\n",
-		      "\"a.b\".\"c\\\"\\\\$\" 1\n\"\\${x}\".\"$y\" 2\n"));
+	/* A name is written as it is. */
+	check(formats("a.b.c_d 1\nx {\n}\nif.y 3\n_0.1 2\n",
+		      "a.b.c_d 1\nx {\n}\nif.y 3\n_0.1 2\n"));
 
 	/* The line ends are LF, and the last line has one. */
 	check(formats("a 1\r\nb {\r\n}\r\n", "a 1\nb {\n}\n"));
@@ -2674,25 +2692,47 @@ static void build(void)
 	check(!arbo_add_text(file, NULL, "one", "", &it));
 	check(writes(it, "one\n\t|\n") && sound(&t));
 
-	/* A name is written as in a file, also with quotes. */
-	check(!arbo_add_value(file, NULL, "file.\"main.c\".flags", gnu, 1,
-			      &it));
-	check(it && !strcmp(it->name, "file.\"main.c\".flags") &&
+	/* A name is written as in a file: levels with dots between them. */
+	check(!arbo_add_value(file, NULL, "file.0.flags", gnu, 1, &it));
+	check(it && !strcmp(it->name, "file.0.flags") &&
 	      it->node == arbo_child(arbo_child(arbo_child(t.root, "file"),
-						"main.c"), "flags"));
-	check(!arbo_add_block(file, NULL, "\"a\".\"if\"", &it));
+						"0"), "flags"));
+	check(!arbo_add_block(file, NULL, "a.if", &it));
 	check(it && !strcmp(it->name, "a.if"));
-	check(!arbo_add_value(file, NULL, "\"else\"", NULL, 0, &it));
-	check(it && !strcmp(it->name, "\"else\"") && sound(&t));
+	check(!arbo_add_value(file, NULL, "else.x", NULL, 0, &it));
+	check(it && !strcmp(it->name, "else.x") && sound(&t));
 	check(arbo_add_value(file, NULL, "", NULL, 0, &it) == ARBO_EINVAL);
 	check(arbo_add_value(file, NULL, "a b", NULL, 0, &it) == ARBO_EINVAL);
 	check(arbo_add_value(file, NULL, "a..b", NULL, 0, &it) == ARBO_EINVAL);
 	check(arbo_add_value(file, NULL, "a.", NULL, 0, &it) == ARBO_EINVAL);
+	check(arbo_add_value(file, NULL, ".a", NULL, 0, &it) == ARBO_EINVAL);
 	check(arbo_add_value(file, NULL, "${a}", NULL, 0, &it) == ARBO_EINVAL);
-	check(arbo_add_value(file, NULL, "\"a", NULL, 0, &it) == ARBO_EINVAL);
 	check(arbo_add_value(file, NULL, "a ", NULL, 0, &it) == ARBO_EINVAL);
 	check(arbo_add_block(file, NULL, "a{", &it) == ARBO_EINVAL);
 	check(arbo_add_text(file, NULL, "a#", "x", &it) == ARBO_EINVAL);
+	/* A level has no quotes and no `-`. */
+	check(arbo_add_value(file, NULL, "\"a\"", NULL, 0, &it) ==
+	      ARBO_EINVAL);
+	check(arbo_add_value(file, NULL, "a.\"b\"", NULL, 0, &it) ==
+	      ARBO_EINVAL);
+	check(arbo_add_value(file, NULL, "a-b", NULL, 0, &it) == ARBO_EINVAL);
+	/* A line with only a keyword as its name is not a value line. */
+	check(arbo_add_value(file, NULL, "if", NULL, 0, &it) == ARBO_EINVAL);
+	check(arbo_add_value(file, NULL, "else", gnu, 1, &it) == ARBO_EINVAL);
+	check(arbo_add_block(file, NULL, "endif", &it) == ARBO_EINVAL);
+	check(arbo_add_block(file, NULL, "elif", &it) == ARBO_EINVAL);
+	check(arbo_add_text(file, NULL, "elseif", "x", &it) == ARBO_EINVAL);
+	check(arbo_add_text(file, NULL, "elsif", "x", &it) == ARBO_EINVAL);
+	check(!arbo_add_value(file, NULL, "If", NULL, 0, &it) && it &&
+	      !strcmp(it->name, "If") && sound(&t));
+	/* A name that only starts as a keyword is a name. */
+	check(!arbo_add_value(file, NULL, "ifx", NULL, 0, &it) && it &&
+	      !strcmp(it->name, "ifx"));
+	check(!arbo_add_value(file, NULL, "i", NULL, 0, NULL) &&
+	      !arbo_add_value(file, NULL, "els", NULL, 0, NULL) &&
+	      !arbo_add_value(file, NULL, "elses", NULL, 0, NULL) &&
+	      !arbo_add_block(file, NULL, "endif_", NULL) &&
+	      !arbo_add_text(file, NULL, "elif2", "x", NULL) && sound(&t));
 
 	/* Only a file, a block and a branch hold lines. */
 	it = it_at(file, 0);
@@ -3596,7 +3636,7 @@ static void simplify(void)
 			 "\t}\nendif\n"));
 
 	/* Two blocks in a row with the same name. */
-	check(simplifies("a {\n x 1\n}\na {\n y 1\n}\na.b {\n}\n\"a\" {\n}\n",
+	check(simplifies("a {\n x 1\n}\na {\n y 1\n}\na.b {\n}\na {\n}\n",
 			 "a {\n\tx 1\n\ty 1\n}\na.b {\n}\na {\n}\n"));
 	check(simplifies("p {\n a.b {\n }\n a.b {\n  c 1\n }\n}\na.b {\n}\n",
 			 "p {\n\ta.b {\n\t\tc 1\n\t}\n}\na.b {\n}\n"));
@@ -4014,7 +4054,7 @@ static int change(struct arbo *t, int op)
 		return arbo_add_text(it_at(it_at(f, 2), 0), NULL, "a.t",
 				     "l1\nl2", NULL);
 	case 3:
-		return arbo_add_block(it_at(it_at(f, 2), 1), NULL, "p.\"q r\"",
+		return arbo_add_block(it_at(it_at(f, 2), 1), NULL, "p.q_r",
 				      NULL);
 	case 4:
 		return arbo_add_if(f, blk, "${A} && (${B} || \"x\" eq ${T})",
@@ -4042,7 +4082,7 @@ static int change(struct arbo *t, int op)
 	case 14:
 		return arbo_set_expr(it_at(stmt, 1), "${B} && ${X} > 1");
 	default:
-		return arbo_add_value(f, it_at(f, 0), "\"if\"", NULL, 0, NULL);
+		return arbo_add_value(f, it_at(f, 0), "if.x", NULL, 0, NULL);
 	}
 }
 

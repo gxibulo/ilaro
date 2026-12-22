@@ -281,17 +281,6 @@ void arbo_item_move(struct arbo_item *item, struct arbo_item *to,
 		    struct arbo_item *before);
 
 /**
- * arbo_escape() - Tell how a byte is written in quotes.
- * @c:    The byte.
- * @next: The byte after it, or 0 at the end of the text.
- *
- * Return: the character that is written after `\`, or 0 for a byte that
- * is written as it is. `"` and `\` give themselves, and so does `$` when
- * @next is `{`. A newline gives `n`, a carriage return `r` and a tab `t`.
- */
-char arbo_escape(char c, char next);
-
-/**
  * arbo_verror() - Write the message of an error.
  * @msg:    Gets "file:line: message" at its end, or NULL.
  * @file:   Name of the file, or NULL for a message without a place.
@@ -306,9 +295,12 @@ int arbo_verror(struct bazo_sbuf *msg, const char *file, size_t lineno,
 		const char *fmt, va_list ap) BAZO_PRINTF(4, 0);
 
 /**
- * arbo_scan_name() - Parse a name.
+ * arbo_scan_name() - Parse the name of a new line.
  * @name: The name, as it is written in a file.
  * @out:  Set to the levels. Free it with arbo_name_release().
+ *
+ * A name that is only a keyword, such as "if", is not valid: a line with
+ * this name is not a value line and not the start of a block.
  *
  * Return: 0, ARBO_EINVAL when @name is not a valid name, or ARBO_ENOMEM.
  */

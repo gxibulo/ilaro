@@ -468,7 +468,7 @@ int arbo_parse_items(struct arbo_item *parent, struct arbo_item *before,
 /**
  * arbo_child() - Find a node directly under a node.
  * @node: The node above, or NULL.
- * @name: One level of a path, without quotes. It can have any characters.
+ * @name: The name of the child: one level of a path.
  *
  * Return: the node, or NULL when @node is NULL or has no such child.
  */
@@ -478,9 +478,7 @@ struct arbo_node *arbo_child(const struct arbo_node *node, const char *name);
  * arbo_find() - Find a node by its path.
  * @from: The node where the path starts, for example the root, or NULL.
  * @path: The path, as it is written in a file: levels with dots between
- *        them, as "program.edit.sources". A level with other characters
- *        than letters, digits, `_` and `-` is in quotes, as
- *        "file.\"main.c\".flags".
+ *        them, as "program.edit.sources".
  *
  * Return: the node, or NULL when @from is NULL, when there is no such
  * node, or when @path is not a valid name.
@@ -492,9 +490,9 @@ struct arbo_node *arbo_find(const struct arbo_node *from, const char *path);
  * @node: The node.
  * @sb:   The buffer. On an error, it does not change.
  *
- * The path is written as in an arbo file: a level with other characters
- * than letters, digits, `_` and `-` is in quotes. The path of the root is
- * empty. arbo_find() takes the path that arbo_path() writes.
+ * The path is written as in an arbo file: the levels with dots between
+ * them. The path of the root is empty. arbo_find() takes the path that
+ * arbo_path() writes.
  *
  * Return: 0, or ARBO_ENOMEM.
  */
@@ -520,8 +518,9 @@ int arbo_add_file(struct arbo *t, const char *name, struct arbo_item **out)
  * @before: An item of @parent: the new line goes before it. NULL: it goes
  *          to the end of @parent.
  * @name:   The name, as it is written in a file, for example "sources" or
- *          "file.\"main.c\".flags". The names of the blocks around @parent
- *          come before it.
+ *          "program.edit.sources". The names of the blocks around @parent
+ *          come before it. A level has only letters, digits and `_`. A
+ *          name that is only a keyword, such as "if", is not valid.
  * @words:  The words of the value. A word is plain text: arbo writes the
  *          quotes and the escapes that it needs, and "${x}" is not a
  *          lookup. It may be NULL when @nr is 0.
