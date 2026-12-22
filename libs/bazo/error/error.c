@@ -39,6 +39,12 @@ const char *bazo_strerror(int err)
 		return "Read-only file system";
 	case BAZO_EXDEV:
 		return "Invalid cross-device link";
+	case BAZO_E2BIG:
+		return "Argument list too long";
+	case BAZO_ENOEXEC:
+		return "Exec format error";
+	case BAZO_EAGAIN:
+		return "Resource temporarily unavailable";
 	case BAZO_EIO:
 		return "Input/output error";
 	default:
@@ -79,6 +85,12 @@ int bazo_error_from_errno(int errnum)
 		return BAZO_EROFS;
 	case EXDEV:
 		return BAZO_EXDEV;
+	case E2BIG:
+		return BAZO_E2BIG;
+	case ENOEXEC:
+		return BAZO_ENOEXEC;
+	case EAGAIN:
+		return BAZO_EAGAIN;
 	default:
 		return BAZO_EIO;
 	}

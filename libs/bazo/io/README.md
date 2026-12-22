@@ -7,10 +7,10 @@ goes to the system from UTF-8 to UTF-16, and calls only the wide-char
 Windows functions. So every file name works, also a name with
 characters that the code page of the system does not have.
 
-Outside io and os, ilaro code never calls a C or POSIX function that
-takes a path or writes text, such as `fopen()`, `stat()` or `printf()`.
-The only exception is error, which writes its messages to stderr itself,
-without memory from `malloc()`.
+Outside io, os and proc, ilaro code never calls a C or POSIX function
+that takes a path or writes text, such as `fopen()`, `stat()` or
+`printf()`. The only exception is error, which writes its messages to
+stderr itself, without memory from `malloc()`.
 
 ## Use
 

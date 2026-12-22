@@ -5,7 +5,7 @@ Error codes, and fatal errors that stop the program.
 A library function returns 0 on success and a negative `BAZO_E*` code on
 failure, for example `BAZO_ENOENT`. The codes are the same on every
 system, and `bazo_strerror()` gives their text. There is no global error
-value like `errno`. io and os convert the errors of the system with
+value like `errno`. io and proc convert the errors of the system with
 `bazo_error_from_errno()` and, in Windows code,
 `bazo_error_from_win32()`.
 

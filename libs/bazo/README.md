@@ -12,6 +12,7 @@ its `.c` files and a README.
 | `list` | A doubly linked list, with the links inside its entries |
 | `os` | The start of the program: `bazo_main()` |
 | `path` | Functions for paths, which on Windows take `/` and `\` |
+| `proc` | Starts other programs, with files or pipes as their streams |
 | `sbuf` | A string buffer that grows |
 | `smap` | A hash map from a string to a pointer |
 | `svec` | An array of strings that grows |
@@ -45,9 +46,9 @@ MinGW needs `-municode`, because os defines `wmain()`.
 
 ## Text
 
-Strings are UTF-8. On Windows, io and os convert them to UTF-16 and
-call only the wide-char functions of Windows. A UTF-16 unit without its
-pair is written in WTF-8. See utf16.
+Strings are UTF-8. On Windows, io, os and proc convert them to UTF-16
+and call only the wide-char functions of Windows. A UTF-16 unit without
+its pair is written in WTF-8. See utf16.
 
 ## Errors
 

@@ -36,6 +36,18 @@ void test(const char *name, void (*fn)(void));
  */
 void test_fail_alloc(int n);
 
+/* The path of the test program: argv[0]. */
+extern const char *test_program;
+
+/**
+ * test_proc_child() - Be a program that the tests of proc start.
+ * @argc: Number of arguments after "--child".
+ * @argv: The arguments after "--child", followed by NULL.
+ *
+ * Return: the exit code of the program.
+ */
+int test_proc_child(int argc, char **argv);
+
 /* The tests of each module of bazo, and of arbo. */
 void test_alloc(void);
 void test_arbo(void);
@@ -43,6 +55,7 @@ void test_error(void);
 void test_io(void);
 void test_list(void);
 void test_path(void);
+void test_proc(void);
 void test_sbuf(void);
 void test_smap(void);
 void test_svec(void);

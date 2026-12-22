@@ -650,6 +650,9 @@ static void errors(void)
 		{ ARBO_ENOSPC, BAZO_ENOSPC },
 		{ ARBO_EROFS, BAZO_EROFS },
 		{ ARBO_EXDEV, BAZO_EXDEV },
+		{ ARBO_E2BIG, BAZO_E2BIG },
+		{ ARBO_ENOEXEC, BAZO_ENOEXEC },
+		{ ARBO_EAGAIN, BAZO_EAGAIN },
 		{ ARBO_EIO, BAZO_EIO }
 	};
 	size_t nr = sizeof(codes) / sizeof(codes[0]);

@@ -1,7 +1,7 @@
 # os
 
-The start of the program. The environment, the current directory and
-processes come later.
+The start of the program. The environment and the current directory come
+later. To start other programs, see proc.
 
 ilaro works only with UTF-8. On Windows, os converts the arguments of
 the program from UTF-16 to UTF-8.

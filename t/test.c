@@ -4,6 +4,8 @@
 #include "bazo/os/os.h"
 #include "test.h"
 
+const char *test_program;
+
 static char **names;	/* test names from the command line */
 static int nnames;
 static int count;	/* tests run */
@@ -50,6 +52,10 @@ void test(const char *name, void (*fn)(void))
 
 int bazo_main(int argc, char **argv)
 {
+	test_program = argv[0];
+	/* The tests of proc start this program again. */
+	if (argc > 1 && !strcmp(argv[1], "--child"))
+		return test_proc_child(argc - 2, argv + 2);
 	names = argv + 1;
 	nnames = argc - 1;
 
@@ -59,6 +65,7 @@ int bazo_main(int argc, char **argv)
 	test_io();
 	test_list();
 	test_path();
+	test_proc();
 	test_sbuf();
 	test_smap();
 	test_svec();

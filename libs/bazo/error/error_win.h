@@ -9,7 +9,7 @@
  * bazo_error_from_win32() - Return the code for a Windows error.
  * @err: The error, for example from GetLastError().
  *
- * io and os use it for the errors of Windows API functions, for example
+ * io and proc use it for the errors of Windows API functions, for example
  * ERROR_FILE_NOT_FOUND gives BAZO_ENOENT and ERROR_SHARING_VIOLATION gives
  * BAZO_EACCES.
  *

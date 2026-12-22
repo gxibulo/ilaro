@@ -64,7 +64,8 @@ bug in io cannot hide a result.
 
 The io tests make the file `test-io.tmp` and the directory `test-io.dir`
 in the current directory, and remove them at the end of each test. The
-arbo tests do the same with `test-arbo.tmp` and `test-arbo.dir`.
+arbo tests do the same with `test-arbo.tmp` and `test-arbo.dir`, and the
+proc tests with `test-proc.tmp` and `test-proc.dir`.
 
 ## Write a test
 
@@ -83,6 +84,17 @@ void test_sbuf(void)
 `test.h` declares `test_sbuf()`, and `bazo_main()` in `test.c` calls it.
 C has no portable way to find the tests, so these lists are written by
 hand.
+
+## Child programs
+
+The proc tests need programs to start, which are the same on every
+system. So they start the test program itself: with `--child` as its first
+argument, it runs no tests, but `test_proc_child()` in `t/proc.c`. For
+example, this prints `[a b][c]`:
+
+```sh
+t/test --child args 'a b' c
+```
 
 ## Out of memory
 
@@ -108,6 +120,5 @@ check(bazo_sbuf_addstr(&sb, "abc") == BAZO_ENOMEM);
 - bazo has no function that makes a link. So no test checks what
   `bazo_stat()`, `bazo_same_file()` and `bazo_remove()` do with one.
 - `bazo_die()`, `BAZO_BUG()` and `wmain()` stop the program, so there
-  are no tests for them yet. They need a runner that starts each test in
-  its own process, with a proc module.
+  are no tests for them yet. They need a child program, as in `t/proc.c`.
 - The build commands above need `ls` and `grep`.

@@ -33,6 +33,9 @@ static void from_errno(void)
 	check(bazo_error_from_errno(ENOSPC) == BAZO_ENOSPC);
 	check(bazo_error_from_errno(EROFS) == BAZO_EROFS);
 	check(bazo_error_from_errno(EXDEV) == BAZO_EXDEV);
+	check(bazo_error_from_errno(E2BIG) == BAZO_E2BIG);
+	check(bazo_error_from_errno(ENOEXEC) == BAZO_ENOEXEC);
+	check(bazo_error_from_errno(EAGAIN) == BAZO_EAGAIN);
 	check(bazo_error_from_errno(EIO) == BAZO_EIO);
 	check(bazo_error_from_errno(0) == BAZO_EIO);
 }

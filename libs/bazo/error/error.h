@@ -19,6 +19,9 @@
  * @BAZO_ENOSPC:       No space left on device.
  * @BAZO_EROFS:        Read-only file system.
  * @BAZO_EXDEV:        Invalid cross-device link.
+ * @BAZO_E2BIG:        Argument list too long.
+ * @BAZO_ENOEXEC:      Exec format error.
+ * @BAZO_EAGAIN:       Resource temporarily unavailable.
  * @BAZO_EIO:          Input/output error, also for a system error that has
  *                    no code of its own.
  *
@@ -40,7 +43,10 @@ enum bazo_error {
 	BAZO_ENOSPC = -12,
 	BAZO_EROFS = -13,
 	BAZO_EXDEV = -14,
-	BAZO_EIO = -15
+	BAZO_E2BIG = -15,
+	BAZO_ENOEXEC = -16,
+	BAZO_EAGAIN = -17,
+	BAZO_EIO = -18
 };
 
 /**
@@ -59,7 +65,7 @@ const char *bazo_strerror(int err);
  * bazo_error_from_errno() - Return the code for an errno value.
  * @errnum: The errno value, for example ENOENT.
  *
- * io and os use it for the errors of C and POSIX functions.
+ * io and proc use it for the errors of C and POSIX functions.
  *
  * Return: the code of the same name, BAZO_EACCES for EPERM and BAZO_EMFILE
  * for ENFILE. BAZO_EIO for any other value, also for 0.

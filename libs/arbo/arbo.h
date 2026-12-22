@@ -28,6 +28,9 @@
  * @ARBO_ENOSPC:       No space left on device.
  * @ARBO_EROFS:        Read-only file system.
  * @ARBO_EXDEV:        Invalid cross-device link.
+ * @ARBO_E2BIG:        Argument list too long.
+ * @ARBO_ENOEXEC:      Exec format error.
+ * @ARBO_EAGAIN:       Resource temporarily unavailable.
  * @ARBO_EIO:          Input/output error.
  * @ARBO_EDATA:        Invalid data: an error in a file or in a value. The
  *                    function that returns it also gives a message.
@@ -56,6 +59,9 @@ enum arbo_error {
 	ARBO_ENOSPC = BAZO_ENOSPC,
 	ARBO_EROFS = BAZO_EROFS,
 	ARBO_EXDEV = BAZO_EXDEV,
+	ARBO_E2BIG = BAZO_E2BIG,
+	ARBO_ENOEXEC = BAZO_ENOEXEC,
+	ARBO_EAGAIN = BAZO_EAGAIN,
 	ARBO_EIO = BAZO_EIO,
 	ARBO_EDATA = -100
 };

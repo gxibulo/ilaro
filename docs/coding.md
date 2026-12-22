@@ -43,7 +43,8 @@ There is no build system yet. The README of each library and
   include it, so on other systems it does not compile.
 - Every `*_posix.c` file defines `_POSIX_C_SOURCE` to `200809L` before
   its first `#include`. With `-std=c99`, glibc declares POSIX functions
-  such as `fileno()` only then.
+  such as `fileno()` only then. `proc_posix.c` defines `_DEFAULT_SOURCE`
+  instead, because it needs one function that is not in this POSIX.
 - An `internal.h` header declares the functions that only the files of
   its directory use.
 
@@ -56,8 +57,8 @@ the same name in capital letters, for example `BAZO_SBUF_INIT`.
 ## Text
 
 - Strings are UTF-8, on every system.
-- Only the io and os modules of bazo call a C function that takes a
-  path or writes text, such as `fopen()` or `printf()`. Other code
+- Only the io, os and proc modules of bazo call a C function that takes
+  a path or writes text, such as `fopen()` or `printf()`. Other code
   calls io. There are two exceptions. The error module of bazo writes
   its messages to stderr itself. The tests print their results with
   `printf()` and remove their files with `remove()`.
