@@ -103,6 +103,10 @@ the same name in capital letters, for example `BAZO_SBUF_INIT`.
   with its own data.
 - A library has no locks. Two threads must not change the same data at
   the same time, for example the same sbuf.
+- The signal module of bazo is the only exception. A signal belongs to
+  the whole program, so the module keeps the functions for it in a global
+  variable. On Windows it has a lock, because Windows runs such a
+  function in its own thread.
 
 ## Documentation
 

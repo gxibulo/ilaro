@@ -14,6 +14,7 @@ its `.c` files and a README.
 | `path` | Functions for paths, which on Windows take `/` and `\` |
 | `proc` | Starts other programs, with files or pipes as their streams |
 | `sbuf` | A string buffer that grows |
+| `signal` | Functions that run when a signal comes, such as Ctrl+C |
 | `smap` | A hash map from a string to a pointer |
 | `svec` | An array of strings that grows |
 | `utf16` | Conversion between UTF-8 and UTF-16 |
@@ -59,8 +60,8 @@ error. bazo does not stop the program. Only `wmain()` in os calls
 
 ## Threads
 
-- bazo keeps no global state that changes. So threads can use it at
-  the same time, each with its own data.
+- bazo keeps no global state that changes, except in signal. So threads
+  can use the other modules at the same time, each with its own data.
 - Two threads must not change the same sbuf, svec, smap or list at the
   same time.
 - `bazo_die()` formats its message on the stack. If two threads call it

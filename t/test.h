@@ -48,6 +48,15 @@ extern const char *test_program;
  */
 int test_proc_child(int argc, char **argv);
 
+/**
+ * test_signal_child() - Be a program that the tests of signal start.
+ * @argc: Number of arguments after "--signal".
+ * @argv: The arguments after "--signal", followed by NULL.
+ *
+ * Return: the exit code of the program.
+ */
+int test_signal_child(int argc, char **argv);
+
 /* The tests of each module of bazo, and of arbo. */
 void test_alloc(void);
 void test_arbo(void);
@@ -57,6 +66,7 @@ void test_list(void);
 void test_path(void);
 void test_proc(void);
 void test_sbuf(void);
+void test_signal(void);
 void test_smap(void);
 void test_svec(void);
 void test_utf16(void);

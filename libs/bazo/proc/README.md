@@ -179,11 +179,13 @@ and without `_np`.
 
 ## Limits
 
-- proc cannot stop a program yet, and it does not handle signals. A
-  program stays in the process group and on the console of the caller. So
-  Ctrl+C on a terminal reaches both.
+- proc cannot stop a program. A program stays in the process group and on
+  the console of the caller. So Ctrl+C on a terminal reaches both, and the
+  caller must wait for the end of the program. See signal.
 - On POSIX, a write to a program that has ended stops the caller with
-  SIGPIPE.
+  SIGPIPE. After `bazo_signal_push(SIGPIPE, SIG_IGN)`, the write returns
+  an error. Call it after the start, because the program would ignore
+  SIGPIPE too. Windows does not have SIGPIPE.
 - The caller must not ignore SIGCHLD, or `bazo_proc_wait()` cannot get the
   status and returns `BAZO_EIO`. `main()` in os sets SIGCHLD to its default
   action.

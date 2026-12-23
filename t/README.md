@@ -96,6 +96,9 @@ example, this prints `[a b][c]`:
 t/test --child args 'a b' c
 ```
 
+The signal tests do the same with `--signal` and `test_signal_child()` in
+`t/signal.c`, because a signal ends the program.
+
 ## Out of memory
 
 `t/heap.c` has the same `bazo_malloc()`, `bazo_calloc()` and
@@ -117,7 +120,10 @@ check(bazo_sbuf_addstr(&sb, "abc") == BAZO_ENOMEM);
   test program uses itself. So they have no tests of their own. What
   `main()` does with SIGCHLD has a test in `t/proc.c`.
 - Code that runs only on Windows has no tests yet: the console output of
-  `print_win.c`, `bazo_error_from_win32()` and `wmain()`.
+  `print_win.c`, `bazo_error_from_win32()`, `wmain()`, and Ctrl+C in
+  `signal_win.c`. Two of the signal tests do not run on Windows.
+- C99 has no function that sends a signal to another program. So no test
+  checks that a read or a wait goes on after a signal.
 - bazo has no function that makes a link. So no test checks what
   `bazo_stat()`, `bazo_same_file()` and `bazo_remove()` do with one.
 - `bazo_die()`, `BAZO_BUG()` and `wmain()` stop the program, so there
