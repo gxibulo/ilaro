@@ -184,8 +184,9 @@ and without `_np`.
   Ctrl+C on a terminal reaches both.
 - On POSIX, a write to a program that has ended stops the caller with
   SIGPIPE.
-- When the caller ignores SIGCHLD, `bazo_proc_wait()` cannot get the
-  status and returns `BAZO_EIO`.
+- The caller must not ignore SIGCHLD, or `bazo_proc_wait()` cannot get the
+  status and returns `BAZO_EIO`. `main()` in os sets SIGCHLD to its default
+  action.
 - When two threads start programs at the same time on POSIX, a program can
   get a pipe of the other one. The pipe then ends only when both programs
   have ended.

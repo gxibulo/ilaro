@@ -118,6 +118,19 @@ int test_proc_child(int argc, char **argv)
 		printf(">");
 		return i;
 	}
+	/* Print the exit code of a child. */
+	if (!strcmp(cmd, "status")) {
+		printf("%d", again(argv + 1, "BAZO_A"));
+		return 0;
+	}
+	/* Ignore SIGCHLD and run a child. Its exit code is lost. */
+	if (!strcmp(cmd, "nochld")) {
+#ifdef SIGCHLD
+		signal(SIGCHLD, SIG_IGN);
+#endif
+		again(argv + 1, "BAZO_A");
+		return 0;
+	}
 	/* Run "both" with stdout and stderr in the wrong places. */
 	if (!strcmp(cmd, "swap")) {
 		proc.argv = both;
@@ -174,6 +187,17 @@ static void status(void)
 	check(run(&proc, max) == 255);
 	/* 128 + SIGTERM. Windows has no signals: raise() exits with 3. */
 	check(run(&proc, sig) == (win() ? 3 : 143));
+}
+
+/* A caller that ignores SIGCHLD starts a program that starts a program. */
+static void sigchld(void)
+{
+	const char *argv[] = CHILD("nochld", "status", "exit", "7");
+	struct bazo_proc proc = BAZO_PROC_INIT;
+	struct bazo_sbuf sb = BAZO_SBUF_INIT;
+
+	check(get(&proc, argv, &sb) == 0 && !strcmp(sb.buf, "7"));
+	bazo_sbuf_release(&sb);
 }
 
 static void errors(void)
@@ -665,6 +689,7 @@ static void nomem(void)
 void test_proc(void)
 {
 	test("proc/status", status);
+	test("proc/sigchld", sigchld);
 	test("proc/errors", errors);
 	test("proc/args", args);
 	test("proc/args_long", args_long);

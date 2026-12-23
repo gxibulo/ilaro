@@ -33,6 +33,11 @@ it. On Windows, os defines `wmain()` instead, which:
 MinGW needs `-municode` to link a program with `wmain()`. MSVC needs
 nothing.
 
+On other systems, `main()` first sets SIGCHLD to its default action.
+Without this, a program ignores SIGCHLD when its caller does. Then the
+system does not keep the exit codes of the programs that it starts, and
+`bazo_proc_wait()` returns `BAZO_EIO`.
+
 ## Files
 
 | File | Contents |

@@ -114,7 +114,8 @@ check(bazo_sbuf_addstr(&sb, "abc") == BAZO_ENOMEM);
 - All tests run in one process. A crash stops the run, and the test
   after the last `ok` line is the one that crashed.
 - compiler has only macros, and os has only `bazo_main()`, which the
-  test program uses itself. So they have no tests of their own.
+  test program uses itself. So they have no tests of their own. What
+  `main()` does with SIGCHLD has a test in `t/proc.c`.
 - Code that runs only on Windows has no tests yet: the console output of
   `print_win.c`, `bazo_error_from_win32()` and `wmain()`.
 - bazo has no function that makes a link. So no test checks what
