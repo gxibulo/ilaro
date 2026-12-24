@@ -126,7 +126,7 @@ check(bazo_sbuf_addstr(&sb, "abc") == BAZO_ENOMEM);
   checks that a read or a wait goes on after a signal.
 - bazo has no function that makes a link. So no test checks what
   `bazo_stat()`, `bazo_same_file()`, `bazo_file_id()` and
-  `bazo_remove()` do with one.
+  `bazo_remove()` do with one, or an `include` with one in its path.
 - `bazo_die()`, `BAZO_BUG()` and `wmain()` stop the program, so there
   are no tests for them yet. They need a child program, as in `t/proc.c`.
 - The build commands above need `ls` and `grep`.

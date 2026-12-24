@@ -213,7 +213,7 @@ int arbo_add_include(struct arbo_item *parent, struct arbo_item *before,
 {
 	struct bazo_sbuf name = BAZO_SBUF_INIT;
 	struct arbo_piece piece;
-	struct arbo_item *file;
+	struct arbo_item *it;
 	int err;
 
 	if (!arbo_place_ok(parent, before) || !*path)
@@ -223,13 +223,12 @@ int arbo_add_include(struct arbo_item *parent, struct arbo_item *before,
 	piece.flags = ARBO_PIECE_WORD;
 	err = arbo_include_name(parent->file, path, &name);
 	if (!err)
-		err = arbo_include_add(parent, before, &piece, name.buf,
-				       &file);
+		err = arbo_include_add(parent, before, &piece, name.buf, &it);
 	bazo_sbuf_release(&name);
 	if (err)
 		return err;
 	if (out)
-		*out = file;
+		*out = arbo_first(it);
 	return 0;
 }
 
@@ -376,7 +375,7 @@ int arbo_remove(struct arbo *t, struct arbo_item *item)
 		;
 	if (node != t->root)
 		return ARBO_EINVAL;
-	/* An include always has its file. */
+	/* The file of an include goes only with its include. */
 	if (item->kind == ARBO_FILE && item->parent)
 		return ARBO_EINVAL;
 	/* An `if` statement always has its `if` line. */

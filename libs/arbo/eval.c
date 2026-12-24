@@ -478,7 +478,8 @@ static int test(struct state *e, struct memo *m,
 }
 
 /*
- * Is the line in a branch that counts, in every `if` around it? The `if`
+ * Is the line in a branch that counts, in every `if` around it? An `if`
+ * around an `include` is also around the lines of its file. The `if`
  * statements are tested from the outer one to the inner one, up to the
  * first one that drops the line.
  */
@@ -757,15 +758,34 @@ static int copy_item(const struct arbo_ctx *ctx, const struct arbo_item *it,
 		     struct arbo_item *dst, struct scratch *tmp,
 		     struct arbo_item **out)
 {
+	struct arbo_item *inc;
 	int err;
 
 	if (it->kind != ARBO_INCLUDE)
 		return copy_line(ctx, it, dst, tmp, out);
 	/* Without a path: the lines of the file are written in its place. */
-	err = arbo_include_add(dst, NULL, NULL, arbo_first(it)->name, out);
-	if (!err)
-		(*out)->parent->lineno = it->lineno;
-	return err;
+	err = arbo_include_add(dst, NULL, NULL, arbo_first(it)->name, &inc);
+	if (err)
+		return err;
+	inc->lineno = it->lineno;
+	*out = arbo_first(inc);
+	return 0;
+}
+
+/*
+ * Does the item count, with the items in it? An include without a file
+ * does not: it has no lines.
+ */
+static int counts(struct state *e, const struct arbo_item *it, int *out)
+{
+	*out = 1;
+	if (it->kind == ARBO_VALUE || it->kind == ARBO_BLOCK)
+		return kept(e, it, out);
+	if (it->kind == ARBO_INCLUDE) {
+		*out = arbo_first(it) != NULL;
+		return *out ? kept(e, it, out) : 0;
+	}
+	return 0;
 }
 
 /* The item in the new tree that gets the items after `it`. */
@@ -793,16 +813,15 @@ static int eval_file(struct state *e, const struct arbo_item *file,
 	if (err)
 		return err;
 	for (;;) {
-		/* The items in `it` count, unless `it` is a dropped line. */
-		in = 1;
-		if (it->kind == ARBO_VALUE || it->kind == ARBO_BLOCK ||
-		    it->kind == ARBO_INCLUDE) {
-			err = kept(e, it, &in);
-			if (!err && in)
-				err = copy_item(e->ctx, it, dst, tmp, &copy);
+		err = counts(e, it, &in);
+		if (err)
+			return err;
+		if (in && (it->kind == ARBO_VALUE || it->kind == ARBO_BLOCK ||
+			   it->kind == ARBO_INCLUDE)) {
+			err = copy_item(e->ctx, it, dst, tmp, &copy);
 			if (err)
 				return err;
-			if (in && it->kind != ARBO_VALUE)
+			if (it->kind != ARBO_VALUE)
 				dst = copy;
 		}
 		x = in ? arbo_first(it) : NULL;

@@ -10,7 +10,9 @@
 #include "bazo/compiler/compiler.h"
 #include "bazo/error/error.h"
 #include "bazo/io/io.h"
+#include "bazo/list/list.h"
 #include "bazo/sbuf/sbuf.h"
+#include "bazo/svec/svec.h"
 
 #define NONE ((size_t)-1)
 
@@ -24,14 +26,27 @@ struct enode {
 	size_t next;		/* the next operand of the same operator */
 };
 
+struct parser;
+
+/* What the parsers of one call share. */
+struct call {
+	const char *const *dirs;	/* where `include` searches */
+	struct bazo_sbuf *msg;
+	struct parser *top;		/* of the file that is read now */
+	/* The ids of the files around the next line. Empty before an `include`. */
+	struct bazo_svec ids;
+};
+
 struct parser {
-	const struct parser *up;	/* of the file with the `include` */
+	struct call *call;
+	struct parser *up;		/* of the file with the `include` */
+	struct bazo_sbuf input;		/* the text of an `include` */
+	const char *s;			/* the text that is left */
+	size_t left;			/* number of bytes at s */
 	const struct arbo_item *file;	/* the file of the text */
-	size_t size;			/* number of bytes of the text */
 	int whole;			/* the text is the whole file */
 	size_t lineno;
 	struct bazo_sbuf *msg;
-	const char *const *dirs;	/* where `include` searches */
 
 	struct arbo_item *base;		/* gets the items of the text */
 	struct arbo_item *before;	/* the item of base after them */
@@ -1096,83 +1111,162 @@ static int include_path(struct parser *p, const char *s, const char *end)
 	return line_ends(p, s, end, "the path of 'include'");
 }
 
-/*
- * Check the files around the line, before it includes the file `name`,
- * which has `size` bytes. A file that includes itself, also through other
- * files, has no end.
- */
-static int check_files(struct parser *p, const char *name, size_t size)
+/* Get the ids of the files around the text of the call. */
+static int get_ids(struct call *c)
 {
-	const struct parser *q = p;	/* has read the file `it`, or NULL */
-	const struct arbo_item *it;
-	int depth = 0;
-	int other;
-	int same;
-	int err;
+	const struct arbo_item *file = c->top->file;
+	struct bazo_sbuf id = BAZO_SBUF_INIT;
+	int err = 0;
 
-	for (it = p->cur; it; it = it->parent) {
-		if (it->kind != ARBO_FILE)
-			continue;
-		if (++depth > ARBO_MAX_DEPTH)
-			return error(p, "more than %d 'include' lines inside "
-				     "each other", ARBO_MAX_DEPTH);
-		/*
-		 * A file with another size is another file. Most files are,
-		 * and a question to the file system takes much longer.
-		 */
-		other = q && q->whole && q->size != size;
-		q = q ? q->up : NULL;
-		if (other)
-			continue;
+	for (; !err && file; file = file->parent ? file->parent->file : NULL) {
+		bazo_sbuf_setlen(&id, 0);
+		err = bazo_file_id(file->name, &id);
+		if (!err)
+			err = bazo_svec_push(&c->ids, id.buf);
 		/* A text from memory can have a name that no file has. */
-		err = bazo_same_file(it->name, name, &same);
-		if (err == ARBO_ENOMEM)
-			return err;
-		if (!err && same)
-			return error(p, "'%s' includes itself", it->name);
+		else if (err != ARBO_ENOMEM)
+			err = 0;
 	}
+	bazo_sbuf_release(&id);
+	return err;
+}
+
+/* Is the next line in the file, also through other files? */
+static int is_inside(const struct call *c, const char *id)
+{
+	size_t i;
+
+	for (i = 0; i < c->ids.nr; i++)
+		if (!strcmp(c->ids.v[i], id))
+			return 1;
 	return 0;
 }
 
-static int parse_text(struct arbo_item *parent, struct arbo_item *before,
-		      const char *buf, size_t len, int whole,
-		      const char *const *dirs, struct bazo_sbuf *msg,
-		      const struct parser *up);
+static void parser_init(struct parser *p)
+{
+	memset(p, 0, sizeof(*p));
+	bazo_sbuf_init(&p->input);
+	bazo_sbuf_init(&p->text);
+}
+
+static void parser_release(struct parser *p)
+{
+	bazo_sbuf_release(&p->input);
+	free(p->opened);
+	free(p->buf);
+	free(p->pieces);
+	free(p->nodes);
+	free(p->expr);
+	bazo_sbuf_release(&p->text);
+}
+
+/*
+ * Start a text: the next line is its first one. Its items go to `parent`,
+ * before the item `before` or at the end. With `whole`, the text is all of
+ * the file `parent`, and each item gets the number of its line.
+ */
+static void enter(struct call *c, struct parser *p, struct arbo_item *parent,
+		  struct arbo_item *before, const char *buf, size_t len,
+		  int whole)
+{
+	const struct arbo_item *it;
+
+	/* A UTF-8 byte order mark at the start is skipped. */
+	if (len >= 3 && !memcmp(buf, "\xEF\xBB\xBF", 3)) {
+		buf += 3;
+		len -= 3;
+	}
+	p->s = buf;
+	p->left = len;
+	p->file = parent->file;
+	p->whole = whole;
+	p->msg = c->msg;
+	p->base = parent;
+	p->before = before;
+	p->cur = parent;
+	for (it = parent; it; it = it->parent)
+		if (it->kind == ARBO_BRANCH)
+			p->depth++;
+	p->call = c;
+	p->up = c->top;
+	c->top = p;
+}
+
+/* End an included file: the next line is the one after its `include`. */
+static void leave(struct call *c)
+{
+	struct parser *p = c->top;
+
+	c->top = p->up;
+	bazo_svec_pop(&c->ids);
+	/* Only an item of a whole file keeps its number. */
+	if (!p->up->whole)
+		p->base->parent->lineno = 0;
+	parser_release(p);
+	free(p);
+}
+
+/* Read an included file and start it. Its items go to `file`. */
+static int include_file(struct parser *p, struct arbo_item *file,
+			const char *id)
+{
+	struct parser *q = bazo_malloc(sizeof(*q));
+	int err;
+
+	if (!q)
+		return ARBO_ENOMEM;
+	parser_init(q);
+	err = bazo_read_file(file->name, &q->input);
+	if (!err)
+		err = bazo_svec_push(&p->call->ids, id);
+	if (err) {
+		parser_release(q);
+		free(q);
+		return err;
+	}
+	/* A message needs the number, also when the item gets none. */
+	file->parent->lineno = p->lineno;
+	enter(p->call, q, file, NULL, q->input.buf, q->input.len, 1);
+	return 0;
+}
 
 /*
  * An `include` line: s points after the keyword. The line holds the file
- * that it names, and the file holds its lines.
+ * that it names, and the file holds its lines. A file is not included in
+ * itself: then the line holds nothing.
  */
 static int include_line(struct parser *p, const char *s, const char *end)
 {
 	struct bazo_sbuf name = BAZO_SBUF_INIT;
-	struct bazo_sbuf text = BAZO_SBUF_INIT;
-	struct arbo_item *file;
+	struct bazo_sbuf id = BAZO_SBUF_INIT;
+	struct call *c = p->call;
+	struct arbo_item *it;
+	int inside = 0;
 	int err;
 
 	err = include_path(p, s, end);
+	if (!err && !c->ids.nr)
+		err = get_ids(c);
 	if (err)
 		return err;
-	err = arbo_include_read(p->file, p->pieces->s, p->dirs, &name, &text);
+	err = arbo_include_find(p->file, p->pieces->s, c->dirs, &name, &id);
+	if (!err) {
+		inside = is_inside(c, id.buf);
+		if (!inside)
+			err = arbo_include_shorten(&name, id.buf);
+	}
+	if (!err)
+		err = arbo_include_add(p->cur, next_item(p), p->pieces,
+				       inside ? NULL : name.buf, &it);
+	if (!err)
+		count_item(p, it);
+	if (!err && !inside)
+		err = include_file(p, arbo_first(it), id.buf);
 	if (err && err != ARBO_ENOMEM)
 		err = error(p, "cannot read '%s': %s", p->pieces->s,
 			    arbo_strerror(err));
-	if (!err)
-		err = check_files(p, name.buf, text.len);
-	if (!err)
-		err = arbo_include_add(p->cur, next_item(p), p->pieces,
-				       name.buf, &file);
-	if (!err) {
-		count_item(p, file->parent);
-		/* A message needs the number, also when the item gets none. */
-		file->parent->lineno = p->lineno;
-		err = parse_text(file, NULL, text.buf, text.len, 1, p->dirs,
-				 p->msg, p);
-		if (!p->whole)
-			file->parent->lineno = 0;
-	}
 	bazo_sbuf_release(&name);
-	bazo_sbuf_release(&text);
+	bazo_sbuf_release(&id);
 	return err;
 }
 
@@ -1245,82 +1339,60 @@ static int finish(struct parser *p)
 						     "'if' without 'endif'");
 }
 
-static void parser_init(struct parser *p)
+/* Parse the next line of the text. */
+static int next_line(struct parser *p)
 {
-	memset(p, 0, sizeof(*p));
-	bazo_sbuf_init(&p->text);
-}
+	const char *s = p->s;
+	const char *nl = memchr(s, '\n', p->left);
+	size_t n = nl ? (size_t)(nl - s) : p->left;
+	size_t used = nl ? n + 1 : n;
 
-static void parser_release(struct parser *p)
-{
-	free(p->opened);
-	free(p->buf);
-	free(p->pieces);
-	free(p->nodes);
-	free(p->expr);
-	bazo_sbuf_release(&p->text);
+	/* A CR before the LF is part of the line end. */
+	if (nl && n && s[n - 1] == '\r')
+		n--;
+	p->s += used;
+	p->left -= used;
+	p->lineno++;
+	return parse_line(p, s, n);
 }
 
 /*
- * Parse text and add its items to `parent`, before the item `before` or
- * at the end. With `whole`, the text is all of the file `parent`, and each
- * item gets the number of its line. `up` is the parser of the `include`
- * line of the file, or NULL.
+ * Parse a text and the files that it includes. The arguments are the ones
+ * of enter().
  */
 static int parse_text(struct arbo_item *parent, struct arbo_item *before,
 		      const char *buf, size_t len, int whole,
-		      const char *const *dirs, struct bazo_sbuf *msg,
-		      const struct parser *up)
+		      const char *const *dirs, struct bazo_sbuf *msg)
 {
-	const struct arbo_item *it;
-	const char *s = buf;
-	const char *nl;
-	struct parser p;
-	size_t used;
-	size_t n;
+	struct call c = { dirs, msg, NULL, BAZO_SVEC_INIT };
+	struct parser first;
+	struct parser *p;
 	int err = 0;
 
-	parser_init(&p);
-	p.up = up;
-	p.file = parent->file;
-	p.size = len;
-	p.whole = whole;
-	p.msg = msg;
-	p.dirs = dirs;
-	p.base = parent;
-	p.before = before;
-	p.cur = parent;
-	for (it = parent; it; it = it->parent)
-		if (it->kind == ARBO_BRANCH)
-			p.depth++;
-
-	/* A UTF-8 byte order mark at the start is skipped. */
-	if (len >= 3 && !memcmp(s, "\xEF\xBB\xBF", 3)) {
-		s += 3;
-		len -= 3;
+	parser_init(&first);
+	enter(&c, &first, parent, before, buf, len, whole);
+	while (!err) {
+		p = c.top;
+		if (p->left) {
+			/* After an `include`, its file is on top. */
+			err = next_line(p);
+			continue;
+		}
+		err = finish(p);
+		if (err || p == &first)
+			break;
+		leave(&c);
 	}
-	/* len is the number of bytes that are left at s. */
-	while (!err && len) {
-		nl = memchr(s, '\n', len);
-		n = nl ? (size_t)(nl - s) : len;
-		used = nl ? n + 1 : n;
-		/* A CR before the LF is part of the line end. */
-		if (nl && n && s[n - 1] == '\r')
-			n--;
-		p.lineno++;
-		err = parse_line(&p, s, n);
-		s += used;
-		len -= used;
-	}
-	if (!err)
-		err = finish(&p);
+	while (c.top != &first)
+		leave(&c);
 	if (err) {
 		/* Remove the new items of the parent, the last one first. */
-		while (p.added--)
+		while (first.added--)
 			arbo_item_remove(before ? arbo_prev(before) :
 					 arbo_last(parent));
 	}
-	parser_release(&p);
+	parser_release(&first);
+	bazo_svec_release(&c.ids);
 	return err;
 }
 
@@ -1333,7 +1405,7 @@ int arbo_parse(struct arbo *t, const char *name, const char *buf,
 	err = arbo_file_add(t, name, &file);
 	if (err)
 		return err;
-	err = parse_text(file, NULL, buf, len, 1, dirs, msg, NULL);
+	err = parse_text(file, NULL, buf, len, 1, dirs, msg);
 	if (err)
 		arbo_file_remove(t, file);
 	return err;
@@ -1345,7 +1417,7 @@ int arbo_parse_items(struct arbo_item *parent, struct arbo_item *before,
 {
 	if (!arbo_place_ok(parent, before))
 		return ARBO_EINVAL;
-	return parse_text(parent, before, buf, len, 0, dirs, msg, NULL);
+	return parse_text(parent, before, buf, len, 0, dirs, msg);
 }
 
 int arbo_scan_name(const char *name, struct arbo_name *out)

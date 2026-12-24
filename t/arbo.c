@@ -393,7 +393,8 @@ static int linked(const struct arbo *t, const struct arbo_item *it)
 			ok = ok && (x->expr || !arbo_next(x));
 	}
 	if (it->kind == ARBO_INCLUDE)
-		ok = ok && it->nr_items == 1;
+		/* No file when the line is in this file itself. */
+		ok = ok && it->nr_items <= 1;
 	if (it->kind == ARBO_VALUE || it->kind == ARBO_COMMENT ||
 	    it->kind == ARBO_BLANK)
 		ok = ok && !it->nr_items;
@@ -5082,10 +5083,10 @@ static void include(void)
 	check(it->lineno == 2 &&
 	      !strcmp(it->file->name, D "parts/blog.arbo") &&
 	      it->file->parent->file == g && it->file->parent->lineno == 5);
-	/* The name of a file is its path in the normal form. */
+	/* The name of a file is its path in the normal form, without "a/..". */
 	it = it_at(f, 3);
 	check(!strcmp(it->words[0], ".//parts/../parts/./end.arbo") &&
-	      !strcmp(it_at(it, 0)->name, D "parts/../parts/end.arbo") &&
+	      !strcmp(it_at(it, 0)->name, D "parts/end.arbo") &&
 	      !it_at(it, 0)->nr_items);
 
 	/* The text of a file has the `include` line, and not its lines. */
@@ -5110,6 +5111,240 @@ static void include(void)
 		     "include.x=[1]\nx.include=[2]\nincluded=[3]\n"));
 	drop(files);
 	bazo_sbuf_release(&msg);
+}
+
+/* Each `include` gives the lines of its file again. */
+static void include_again(void)
+{
+	static const char *const files[] = {
+		D "main.arbo",
+		"x 1\ninclude a.arbo\nx 2\ninclude ./a.arbo\n"
+		"include b.arbo\n",
+		D "a.arbo", "x a\n",
+		/* Two files that include the same file. */
+		D "b.arbo", "include a.arbo\nx b\ninclude c.arbo\n",
+		D "c.arbo", "x c\ninclude a.arbo\n",
+		NULL
+	};
+	struct arbo t = ARBO_INIT(t);
+	struct bazo_sbuf msg = BAZO_SBUF_INIT;
+	struct arbo_item *f;
+	struct arbo_item *a;
+	struct arbo_item *b;
+
+	put(files);
+	check(!arbo_parse_file(&t, D "main.arbo", NULL, &msg));
+	check(said(&msg, "") && sound(&t) &&
+	      same(&t, "x=[1]\nx=[a]\nx=[2]\nx=[a]\nx=[a]\nx=[b]\nx=[c]\n"
+		   "x=[a]\n"));
+	/* Each line has a file of its own, with the same name. */
+	f = file_at(&t, 0);
+	a = it_at(it_at(f, 1), 0);
+	b = it_at(it_at(f, 3), 0);
+	check(a != b && !strcmp(a->name, D "a.arbo") &&
+	      !strcmp(b->name, D "a.arbo"));
+	/* A change in one of them does not change the other ones. */
+	check(!add_lines(a, NULL, "x new\n", &msg) && linked(&t, f));
+	check(writes(a, "x a\nx new\n") && writes(b, "x a\n"));
+	check(same(&t, "x=[1]\nx=[a]\nx=[new]\nx=[2]\nx=[a]\nx=[a]\nx=[b]\n"
+		   "x=[c]\nx=[a]\n"));
+	/* An include goes only with its own file. */
+	check(!arbo_remove(&t, it_at(f, 1)) && sound(&t) &&
+	      same(&t, "x=[1]\nx=[2]\nx=[a]\nx=[a]\nx=[b]\nx=[c]\nx=[a]\n"));
+	/* The next parse reads the files again too. */
+	check(!arbo_parse_file(&t, D "c.arbo", NULL, &msg) && sound(&t) &&
+	      same(&t, "x=[1]\nx=[2]\nx=[a]\nx=[a]\nx=[b]\nx=[c]\nx=[a]\n"
+		   "x=[c]\nx=[a]\n"));
+	arbo_release(&t);
+
+	/* Also after an error. */
+	check(parse_as(&t, D "f", "include a.arbo\ny \"\n", &msg) ==
+	      ARBO_EDATA && !t.nr_files);
+	check(!parse_as(&t, D "f", "include a.arbo\n", NULL) &&
+	      same(&t, "x=[a]\n"));
+	arbo_release(&t);
+	drop(files);
+	bazo_sbuf_release(&msg);
+}
+
+/* A file is not included in itself, also not through other files. */
+static void include_self(void)
+{
+	static const char *const files[] = {
+		D "self.arbo", "x 1\ninclude self.arbo\nx 2\n",
+		/* These two include each other. */
+		D "a.arbo", "include b.arbo\nx a\n",
+		D "b.arbo", "include a.arbo\nx b\n",
+		D "main.arbo", "include a.arbo\ninclude b.arbo\n",
+		/* Through a block, an `if` and another path. */
+		D "deep.arbo",
+		"p {\n\tif 1\n\t\tinclude sub/c.arbo\n\tendif\n}\nx 3\n",
+		D "sub/c.arbo",
+		"x c\ninclude ../sub/../deep.arbo\ninclude a.arbo\n",
+		/* The same text as in a.arbo, but another file. */
+		D "sub/a.arbo", "include b.arbo\nx a\n",
+		D "sub/b.arbo", "x sub\n",
+		D "sub/d.arbo", "x d\ninclude d.arbo\ninclude ../sub/d.arbo\n",
+		NULL
+	};
+	static const char *const dirs[] = { D "sub", NULL };
+	struct arbo t = ARBO_INIT(t);
+	struct bazo_sbuf msg = BAZO_SBUF_INIT;
+	struct bazo_sbuf was = BAZO_SBUF_INIT;
+	struct arbo_item *f;
+	struct arbo_item *a;
+	struct arbo_item *b;
+	const struct arbo_item *it;
+
+	put(files);
+	check(!arbo_parse_file(&t, D "self.arbo", NULL, &msg));
+	check(said(&msg, "") && same(&t, "x=[1]\nx=[2]\n") && sound(&t));
+	/* The line has no file, and it stays in the text. */
+	it = it_at(file_at(&t, 0), 1);
+	check(it->kind == ARBO_INCLUDE && !it->nr_items && !arbo_first(it) &&
+	      it->lineno == 2 && !strcmp(it->words[0], "self.arbo"));
+	check(writes(file_at(&t, 0), "x 1\ninclude self.arbo\nx 2\n"));
+	arbo_release(&t);
+
+	/* a.arbo has b.arbo in it, and b.arbo has a.arbo in it. */
+	check(!arbo_parse_file(&t, D "main.arbo", NULL, &msg));
+	check(same(&t, "x=[b]\nx=[a]\nx=[a]\nx=[b]\n") && sound(&t));
+	f = file_at(&t, 0);
+	a = it_at(it_at(f, 0), 0);
+	b = it_at(it_at(a, 0), 0);
+	check(!strcmp(b->name, D "b.arbo") && !it_at(b, 0)->nr_items &&
+	      writes(b, "include a.arbo\nx b\n"));
+	/* New lines: the files around their place count. */
+	show(&t, &was);
+	check(!add_lines(b, NULL, "include a.arbo\ninclude b.arbo\n",
+			 &msg) && linked(&t, f));
+	it = it_at(b, 2);
+	check(!it->nr_items && !it->lineno && !it_at(b, 3)->nr_items);
+	check(!arbo_remove(&t, it_at(b, 3)) && !arbo_remove(&t, it_at(b, 2)) &&
+	      unchanged(&t, &was));
+	check(!add_lines(a, it_at(a, 0), "include a.arbo\ninclude b.arbo\n",
+			 &msg) && linked(&t, f));
+	check(!it_at(a, 0)->nr_items && it_at(a, 1)->nr_items == 1 &&
+	      same(&t, "x=[b]\nx=[b]\nx=[a]\nx=[a]\nx=[b]\n"));
+	arbo_release(&t);
+
+	check(!arbo_parse_file(&t, D "deep.arbo", NULL, &msg));
+	check(same(&t, "p.x=[c]\np.x=[sub]\np.x=[a]\nx=[3]\n") && sound(&t));
+	arbo_release(&t);
+
+	/* A text from memory with the name of a file is this file. */
+	check(!parse_as(&t, D "a.arbo", "x 7\ninclude b.arbo\n", &msg) &&
+	      same(&t, "x=[7]\nx=[b]\n") && sound(&t));
+	arbo_release(&t);
+	/* The first directory that has the file decides which file it is. */
+	check(!arbo_parse(&t, D "none/f", "include d.arbo\ninclude a.arbo\n",
+			  30, dirs, &msg));
+	check(same(&t, "x=[d]\nx=[sub]\nx=[a]\n") && sound_in(&t, dirs));
+	arbo_release(&t);
+	drop(files);
+	bazo_sbuf_release(&msg);
+	bazo_sbuf_release(&was);
+}
+
+/*
+ * Parse the text as a file next to the files of the test, and evaluate it.
+ * Is `want` the text of the result, or the message of the error?
+ */
+static int becomes(const char *text, const char *want)
+{
+	struct arbo t = ARBO_INIT(t);
+	struct arbo out = ARBO_INIT(out);
+	struct bazo_sbuf msg = BAZO_SBUF_INIT;
+	struct arbo_ctx ctx = ARBO_CTX_INIT(NULL, NULL, &msg);
+	int ok;
+
+	ok = !parse_as(&t, D "f", text, &msg) && sound(&t);
+	if (ok && !arbo_eval_tree(&t, &ctx, &out))
+		ok = linked(&out, file_at(&out, 0)) &&
+		     writes(file_at(&out, 0), want);
+	else
+		ok = said(&msg, want) && ok;
+	arbo_release(&t);
+	arbo_release(&out);
+	bazo_sbuf_release(&msg);
+	return ok;
+}
+
+/* An `include` in an `if`: the condition is around each line of the file. */
+static void include_if(void)
+{
+	static const char *const files[] = {
+		D "de.arbo", "title Willkommen\nif ${big}\n\tsize 3\nendif\n",
+		D "en.arbo", "title Welcome\ninclude more.arbo\n",
+		D "more.arbo",
+		"if ${big}\n\tsize 2\nelse\n\tsize 1\nendif\nnote ${title}\n",
+		/* A name without a value in a condition and in a line. */
+		D "wrong.arbo", "if ${nope}\n\tx 1\nendif\nx ${nope}\n",
+		D "big.arbo", "big 1\n",
+		NULL
+	};
+#define CHOOSE \
+	"if ${language} eq \"de\"\n" \
+	"\tinclude de.arbo\n" \
+	"elif ${language} eq \"en\"\n" \
+	"\tinclude en.arbo\n" \
+	"else\n" \
+	"\tinclude wrong.arbo\n" \
+	"endif\n" \
+	"end 1\n"
+	struct arbo t = ARBO_INIT(t);
+	struct arbo out = ARBO_INIT(out);
+	struct arbo_ctx ctx = ARBO_CTX_INIT(NULL, NULL, NULL);
+	const struct arbo_item *f;
+
+	put(files);
+	/* A condition in the file is tested after the ones around it. */
+	check(becomes("language de\nbig 1\n" CHOOSE,
+		      "language de\nbig 1\ntitle Willkommen\nsize 3\n"
+		      "end 1\n"));
+	check(becomes("language de\nbig 0\n" CHOOSE,
+		      "language de\nbig 0\ntitle Willkommen\nend 1\n"));
+	check(becomes("language en\nbig 1\n" CHOOSE,
+		      "language en\nbig 1\ntitle Welcome\nsize 2\n"
+		      "note Welcome\nend 1\n"));
+	check(becomes("language en\nbig 0\n" CHOOSE,
+		      "language en\nbig 0\ntitle Welcome\nsize 1\n"
+		      "note Welcome\nend 1\n"));
+	/* The lines of a file are evaluated only when they count. */
+	check(becomes("language fr\n" CHOOSE,
+		      D "wrong.arbo:1: unknown name 'nope'\n"
+		      "  included from " D "f:7"));
+	check(becomes("if 1\n\tif 0\n\t\tinclude wrong.arbo\n\tendif\nendif\n",
+		      ""));
+
+	/* In a block: a file that does not count gives no value. */
+	check(becomes("title None\np {\n\tif 0\n\t\tinclude de.arbo\n\tendif\n"
+		      "\tnote ${title}\n}\n",
+		      "title None\np {\n\tnote None\n}\n"));
+	check(becomes("title None\nbig 0\np {\n\tif 1\n\t\tinclude de.arbo\n"
+		      "\tendif\n\tnote ${title}\n}\n",
+		      "title None\nbig 0\np {\n\ttitle Willkommen\n"
+		      "\tnote Willkommen\n}\n"));
+	/* A condition can use a value of a file, but not of its own file. */
+	check(becomes("if ${big}\n\tx 1\nendif\ninclude big.arbo\n",
+		      "x 1\nbig 1\n"));
+	check(becomes("big 0\nif ${big}\n\tinclude big.arbo\nendif\n",
+		      D "f:2: loop: big -> big"));
+	check(becomes("big 0\nif 0\n\tinclude big.arbo\nendif\nx ${big}\n",
+		      "big 0\nx 0\n"));
+
+	/* The result has no file for an include that does not count. */
+	check(!parse_as(&t, D "f", "if 0\n\tinclude de.arbo\nelse\n"
+			"\tinclude big.arbo\nendif\n", NULL));
+	check(!arbo_eval_tree(&t, &ctx, &out));
+	f = file_at(&out, 0);
+	check(f->nr_items == 1 && it_at(f, 0)->kind == ARBO_INCLUDE &&
+	      it_at(f, 0)->lineno == 4 &&
+	      !strcmp(it_at(it_at(f, 0), 0)->name, D "big.arbo"));
+	arbo_release(&t);
+	arbo_release(&out);
+	drop(files);
+#undef CHOOSE
 }
 
 /* Where arbo looks for a file. */
@@ -5283,96 +5518,16 @@ static void include_errors(void)
 	bazo_sbuf_release(&was);
 }
 
-/* A file that includes itself, also through other files. */
-static void include_loops(void)
-{
-	static const char *const files[] = {
-		D "self.arbo", "x 1\ninclude self.arbo\n",
-		D "a.arbo", "include ./b.arbo\n",
-		D "b.arbo", "x 1\ninclude a.arbo\n",
-		D "top.arbo", "include p/x.arbo\n",
-		D "p/x.arbo", "x 1\n\ninclude ../q/y.arbo\n",
-		D "q/y.arbo", "include ../p/x.arbo\n",
-		D "list.arbo", "include far.arbo\n",
-		D "q/far.arbo", "include near.arbo\n",
-		D "q/near.arbo", "\ninclude list.arbo\n",
-		/* Two files that have the same size. */
-		D "size1.arbo", "include size2.arbo\n",
-		D "size2.arbo", "x 1234567890 12345\n",
-		D "r/leaf.arbo", "x 1\n",
-		D "r/ok.arbo", "include leaf.arbo\n",
-		NULL
-	};
-	static const char *const dirs[] = { D "q", D, NULL };
-	struct arbo t = ARBO_INIT(t);
-	struct bazo_sbuf msg = BAZO_SBUF_INIT;
-	struct bazo_sbuf was = BAZO_SBUF_INIT;
-	struct arbo_item *it;
-
-	put(files);
-	check(arbo_parse_file(&t, D "self.arbo", NULL, &msg) == ARBO_EDATA);
-	check(said(&msg, D "self.arbo:2: '" D "self.arbo' includes itself"));
-	bazo_sbuf_setlen(&msg, 0);
-	check(arbo_parse_file(&t, D "a.arbo", NULL, &msg) == ARBO_EDATA);
-	check(said(&msg, D "b.arbo:2: '" D "a.arbo' includes itself\n"
-		   "  included from " D "a.arbo:1"));
-	bazo_sbuf_setlen(&msg, 0);
-	/* With `..`, the path is another text, but it is the same file. */
-	check(arbo_parse_file(&t, D "top.arbo", NULL, &msg) == ARBO_EDATA);
-	check(said(&msg, D "p/../q/y.arbo:1: '" D "p/x.arbo' includes itself\n"
-		   "  included from " D "p/x.arbo:3\n"
-		   "  included from " D "top.arbo:1"));
-	bazo_sbuf_setlen(&msg, 0);
-	check(arbo_parse_file(&t, D "list.arbo", dirs, &msg) == ARBO_EDATA);
-	check(said(&msg, D "q/near.arbo:2: '" D "list.arbo' includes itself\n"
-		   "  included from " D "q/far.arbo:1\n"
-		   "  included from " D "list.arbo:1"));
-	bazo_sbuf_setlen(&msg, 0);
-	/* Two files with the same size are not one file. */
-	check(!t.nr_files && !arbo_parse_file(&t, D "size1.arbo", NULL, &msg));
-	check(same(&t, "x=[1234567890][12345]\n") && sound(&t));
-	arbo_release(&t);
-
-	/*
-	 * The text of a.arbo is from memory, and the file on the disk has
-	 * another size. Then the loop is found one file later.
-	 */
-	check(bad_as(D "a.arbo", "x 1\ninclude b.arbo\n",
-		     D "a.arbo:1: '" D "b.arbo' includes itself\n"
-		     "  included from " D "b.arbo:2\n"
-		     "  included from " D "a.arbo:2"));
-
-	/* A new line of an included file: all files around it are checked. */
-	check(!parse_as(&t, D "top.arbo", "a {\n\tinclude r/ok.arbo\n}\n",
-			&msg));
-	it = value_at(arbo_find(t.root, "a.x"), 0);
-	check(!strcmp(it->file->name, D "r/leaf.arbo"));
-	show(&t, &was);
-	check(add_lines(it->file, it, "y 1\ninclude ../top.arbo\n", &msg) ==
-	      ARBO_EDATA);
-	check(said(&msg, D "r/leaf.arbo:2: '" D "top.arbo' includes itself\n"
-		   "  included from " D "r/ok.arbo:1\n"
-		   "  included from " D "top.arbo:2"));
-	bazo_sbuf_setlen(&msg, 0);
-	check(add_lines(it->file, NULL, "include leaf.arbo\n", &msg) ==
-	      ARBO_EDATA);
-	check(said(&msg, D "r/leaf.arbo:1: '" D "r/leaf.arbo' includes itself"
-		   "\n  included from " D "r/ok.arbo:1\n"
-		   "  included from " D "top.arbo:2"));
-	check(unchanged(&t, &was));
-	arbo_release(&t);
-	drop(files);
-	bazo_sbuf_release(&msg);
-	bazo_sbuf_release(&was);
-}
-
-/* The limit of 64 `include` lines inside each other. */
+/*
+ * A chain of files. arbo has no limit for it, and with the "../" of every
+ * line together, the path of the last file would be too long for a system.
+ */
 static void include_depth(void)
 {
 	static const char want[] =
-		D "n64:1: more than 64 'include' lines inside each other\n"
-		"  included from " D "n63:1\n"
-		"  included from " D "n62:1\n";
+		D "n400:1: 'include' without a path\n"
+		"  included from " D "n399:1\n"
+		"  included from " D "n398:1\n";
 	struct arbo t = ARBO_INIT(t);
 	struct bazo_sbuf msg = BAZO_SBUF_INIT;
 	struct bazo_sbuf path = BAZO_SBUF_INIT;
@@ -5381,27 +5536,28 @@ static void include_depth(void)
 	int lines = 0;
 	int i;
 
-	/* The file n0 includes n1, and so on up to n65. */
+	/* The file n0 includes n1, and so on up to n400. */
 	check(!bazo_mkdirs(D));
-	for (i = 0; i <= 65; i++) {
+	for (i = 0; i <= 400; i++) {
 		bazo_sbuf_setlen(&path, 0);
 		bazo_sbuf_setlen(&text, 0);
 		check(!bazo_sbuf_addf(&path, D "n%d", i) &&
-		      !bazo_sbuf_addf(&text, i < 65 ? "include n%d\n" :
+		      !bazo_sbuf_addf(&text, i < 400 ? "include ../" D "n%d\n" :
 				      "x %d\n", i + 1) &&
 		      !bazo_write_file(path.buf, text.buf, text.len));
 	}
-	check(arbo_parse_file(&t, D "n0", NULL, &msg) == ARBO_EDATA);
+	check(!arbo_parse_file(&t, D "n0", NULL, &msg) &&
+	      same(&t, "x=[401]\n") && sound(&t));
+	arbo_release(&t);
+	/* The message has all the `include` lines. */
+	check(!bazo_write_file(path.buf, "include\n", 8));
+	check(arbo_parse_file(&t, D "n0", NULL, &msg) == ARBO_EDATA &&
+	      !t.nr_files);
 	for (s = msg.buf; *s; s++)
 		lines += *s == '\n';
-	check(lines == 64 && !strncmp(msg.buf, want, sizeof(want) - 1));
+	check(lines == 400 && !strncmp(msg.buf, want, sizeof(want) - 1));
 	check(!strcmp(strrchr(msg.buf, '\n'), "\n  included from " D "n0:1"));
-	bazo_sbuf_setlen(&msg, 0);
-	/* n1 has 64 lines under it. */
-	check(!arbo_parse_file(&t, D "n1", NULL, &msg) &&
-	      same(&t, "x=[66]\n") && sound(&t));
-	arbo_release(&t);
-	for (i = 0; i <= 65; i++) {
+	for (i = 0; i <= 400; i++) {
 		bazo_sbuf_setlen(&path, 0);
 		check(!bazo_sbuf_addf(&path, D "n%d", i) &&
 		      !bazo_remove(path.buf));
@@ -5409,6 +5565,65 @@ static void include_depth(void)
 	check(!bazo_remove(D));
 	bazo_sbuf_release(&msg);
 	bazo_sbuf_release(&path);
+	bazo_sbuf_release(&text);
+}
+
+/* The limit of 64 `if` statements holds through the files. */
+static void include_ifs(void)
+{
+	static const char *const files[] = {
+		D "one.arbo", "if 1\n\tx 1\nendif\n",
+		D "two.arbo", "if 1\nif 1\nendif\nendif\n",
+		NULL
+	};
+	struct arbo t = ARBO_INIT(t);
+	struct bazo_sbuf msg = BAZO_SBUF_INIT;
+	struct bazo_sbuf open = BAZO_SBUF_INIT;
+	struct bazo_sbuf close = BAZO_SBUF_INIT;
+	struct bazo_sbuf text = BAZO_SBUF_INIT;
+	struct arbo_item *inc;
+	struct arbo_item *br;
+	struct arbo_item *f;
+	int i;
+
+	put(files);
+	for (i = 0; i < 63; i++)
+		check(!bazo_sbuf_addstr(&open, "if 1\n") &&
+		      !bazo_sbuf_addstr(&close, "endif\n"));
+	/* 63 around the line, and one in the file. */
+	check(!bazo_sbuf_addf(&text, "%sinclude one.arbo\n%s", open.buf,
+			      close.buf));
+	check(!parse_as(&t, D "f", text.buf, &msg) && sound(&t) &&
+	      gives(&t, vars, "x", "[1]\n"));
+	br = value_at(arbo_find(t.root, "x"), 0)->parent;
+	check(arbo_add_if(br, NULL, "1", NULL) == ARBO_EINVAL);
+	check(add_lines(br, NULL, "if 1\nendif\n", &msg) == ARBO_EDATA);
+	check(said(&msg, D "one.arbo:1: more than 64 'if' statements inside "
+		   "each other\n  included from " D "f:64") && sound(&t));
+	arbo_release(&t);
+	bazo_sbuf_setlen(&text, 0);
+	check(!bazo_sbuf_addf(&text, "%sinclude two.arbo\n%s", open.buf,
+			      close.buf));
+	check(bad_as(D "f", text.buf,
+		     D "two.arbo:2: more than 64 'if' statements inside each "
+		     "other\n  included from " D "f:64"));
+
+	/* After a move too: 63 around the place, and one or two in the file. */
+	bazo_sbuf_setlen(&text, 0);
+	check(!bazo_sbuf_addf(&text, "%s%sinclude one.arbo\n"
+			      "include two.arbo\n", open.buf, close.buf));
+	check(!parse_as(&t, D "f", text.buf, NULL));
+	f = file_at(&t, 0);
+	for (br = it_at(f, 0); br->nr_items; br = it_at(br, 0))
+		;
+	inc = it_at(f, 2);
+	check(arbo_move(inc, br, NULL) == ARBO_EINVAL && inc->parent == f);
+	check(!arbo_move(it_at(f, 1), br, NULL) && sound(&t));
+	arbo_release(&t);
+	drop(files);
+	bazo_sbuf_release(&msg);
+	bazo_sbuf_release(&open);
+	bazo_sbuf_release(&close);
 	bazo_sbuf_release(&text);
 }
 
@@ -5555,6 +5770,157 @@ static void include_eval(void)
 	bazo_svec_release(&words);
 	arbo_values_release(&vals);
 	bazo_sbuf_release(&msg);
+}
+
+/* Includes move between files that are inside each other. */
+static void include_move(void)
+{
+	static const char *const files[] = {
+		D "main.arbo", "v 1\ninclude a.arbo\nv 5\ninclude c.arbo\nv 9\n",
+		D "a.arbo", "v 2\ninclude b.arbo\nv 4\n",
+		D "b.arbo", "v 3\n",
+		D "c.arbo", "v 6\ninclude d.arbo\nv 8\n",
+		D "d.arbo", "v 7\n",
+		NULL
+	};
+	struct arbo t = ARBO_INIT(t);
+	struct arbo_item *f;
+	struct arbo_item *a;
+	struct arbo_item *b;
+	struct arbo_item *c;
+	struct arbo_item *d;
+
+	put(files);
+	check(!arbo_parse_file(&t, D "main.arbo", NULL, NULL));
+	f = file_at(&t, 0);
+	a = arbo_first(it_at(f, 1));
+	b = arbo_first(it_at(a, 1));
+	c = arbo_first(it_at(f, 3));
+	d = arbo_first(it_at(c, 1));
+	check(sound(&t));
+
+	/* Two levels down. The files on the disk get the same lines. */
+	check(!arbo_move(c->parent, b, it_at(b, 0)));
+	check(!arbo_write_file(f, f->name) && !arbo_write_file(b, b->name));
+	check(same(&t, "v=[1]\nv=[2]\nv=[6]\nv=[7]\nv=[8]\nv=[3]\nv=[4]\n"
+		   "v=[5]\nv=[9]\n") && sound(&t));
+	/* A new line, and a line that moves, find their places there. */
+	check(!add_lines(d, NULL, "v 7.5\n", NULL) &&
+	      !arbo_move(it_at(a, 0), c, it_at(c, 1)));
+	check(same(&t, "v=[1]\nv=[6]\nv=[2]\nv=[7]\nv=[7.5]\nv=[8]\nv=[3]\n"
+		   "v=[4]\nv=[5]\nv=[9]\n") && linked(&t, f));
+
+	/* One level up, and then to the end of the first file. */
+	check(!arbo_move(d->parent, b, NULL) && linked(&t, f));
+	check(same(&t, "v=[1]\nv=[6]\nv=[2]\nv=[8]\nv=[3]\nv=[7]\nv=[7.5]\n"
+		   "v=[4]\nv=[5]\nv=[9]\n"));
+	check(!arbo_move(b->parent, f, NULL) && linked(&t, f));
+	check(!add_lines(d, it_at(d, 0), "v 6.5\n", NULL));
+	check(same(&t, "v=[1]\nv=[4]\nv=[5]\nv=[9]\nv=[6]\nv=[2]\nv=[8]\n"
+		   "v=[3]\nv=[6.5]\nv=[7]\nv=[7.5]\n") && linked(&t, f));
+	arbo_release(&t);
+	drop(files);
+}
+
+/* A place for an item: before an item of the parent, or at the end. */
+struct spot {
+	struct arbo_item *parent;
+	struct arbo_item *before;
+};
+
+/* Add the places in an item to v, but not the ones in included files. */
+static size_t spots(struct arbo_item *parent, struct spot *v, size_t n)
+{
+	int holds = parent->kind != ARBO_IF;
+	struct arbo_item *it;
+
+	ARBO_FOR_EACH_ITEM(it, parent) {
+		if (holds) {
+			v[n].parent = parent;
+			v[n++].before = it;
+		}
+		if (it->kind == ARBO_BLOCK || it->kind == ARBO_IF ||
+		    it->kind == ARBO_BRANCH)
+			n = spots(it, v, n);
+	}
+	if (holds) {
+		v[n].parent = parent;
+		v[n++].before = NULL;
+	}
+	return n;
+}
+
+/* The node that the names at a place start from. */
+static const struct arbo_node *base_of(const struct spot *s)
+{
+	return s->parent->kind == ARBO_BLOCK ? s->parent->node :
+					       s->parent->block;
+}
+
+/* An include at each place of a file, and from there to each other place. */
+static void include_places(void)
+{
+	static const char *const files[] = {
+		D "a.arbo",
+		"v a1\nif 1\n\tv a2\nendif\np.w a\ninclude b.arbo\n",
+		D "b.arbo", "v b\np {\n\tw b\n}\n",
+		NULL
+	};
+	static const char text[] =
+		"v 1\n"
+		"include a.arbo\n"
+		"if 1\n"
+		"\tv 2\n"
+		"\tif 0\n"
+		"\telse\n"
+		"\t\tv 3\n"
+		"\t\tinclude b.arbo\n"
+		"\tendif\n"
+		"endif\n"
+		"p {\n"
+		"\tw 1\n"
+		"\tinclude b.arbo\n"
+		"\tv 1\n"
+		"}\n"
+		"p.w 2\n"
+		"v 4\n";
+	struct arbo t = ARBO_INIT(t);
+	struct bazo_sbuf was = BAZO_SBUF_INIT;
+	struct arbo_item *inc;
+	struct spot v[32];
+	size_t moved = 0;
+	size_t i;
+	size_t j;
+
+	put(files);
+	check(!parse_as(&t, D "f", text, NULL) && sound(&t));
+	show(&t, &was);
+	check(spots(file_at(&t, 0), v, 0) == 18);
+	for (i = 0; i < 18; i++) {
+		check(!add_lines(v[i].parent, v[i].before,
+				 "include a.arbo\n", NULL) && sound(&t));
+		inc = v[i].before ? arbo_prev(v[i].before) :
+				    arbo_last(v[i].parent);
+		for (j = 0; j < 18; j++) {
+			/* The names of the lines cannot change. */
+			if (base_of(&v[i]) != base_of(&v[j])) {
+				check(arbo_move(inc, v[j].parent,
+						v[j].before) == ARBO_EINVAL);
+				continue;
+			}
+			check(!arbo_move(inc, v[j].parent, v[j].before) &&
+			      sound(&t));
+			check(!arbo_move(inc, v[i].parent, v[i].before));
+			moved++;
+		}
+		check(sound(&t) && !arbo_remove(&t, inc) &&
+		      unchanged(&t, &was));
+	}
+	/* 14 places are outside of the block `p`, and 4 are in it. */
+	check(moved == 14 * 14 + 4 * 4);
+	arbo_release(&t);
+	drop(files);
+	bazo_sbuf_release(&was);
 }
 
 /* A program makes the files. */
@@ -5761,19 +6127,72 @@ static void include_edit(void)
 	bazo_sbuf_release(&was);
 }
 
+/* arbo_simplify() moves includes, but it changes only one file. */
+static void include_simplify(void)
+{
+	static const char *const files[] = {
+		D "sub/part.arbo",
+		"p {\n\tz 1\n}\np {\n\tz 2\n}\nif ${A}\n\tz 3\nendif\n",
+		NULL
+	};
+	static const char part[] =
+		"p {\n\tz 1\n\tz 2\n}\nif ${A}\n\tz 3\nendif\n";
+	struct arbo t = ARBO_INIT(t);
+	struct arbo_item *f;
+	struct arbo_item *g;
+
+	put(files);
+	check(!parse_as(&t, D "f",
+			"p {\n\tz 8\n}\n"
+			"p {\n\tinclude sub/part.arbo\n}\n"
+			"if ${A}\n\tinclude sub/part.arbo\nendif\n"
+			"if ${A}\n\tz 9\nendif\n", NULL));
+	f = file_at(&t, 0);
+	g = it_at(it_at(it_at(it_at(f, 2), 0), 0), 0);
+	arbo_simplify(f);
+	check(writes(f, "p {\n\tz 8\n\tinclude sub/part.arbo\n}\n"
+		     "if ${A}\n\tinclude sub/part.arbo\n\tz 9\nendif\n") &&
+	      writes(g, files[1]) && sound(&t));
+	check(same(&t, "p.z=[8]\np.z=[3]\np.z=[1]\np.z=[2]\np.p.z=[1]\n"
+		   "p.p.z=[2]\nz=[3]\nz=[9]\n"));
+	/*
+	 * The `if` of the file stays, also under the same condition: the
+	 * file can have another `include`.
+	 */
+	arbo_simplify(g);
+	check(writes(g, part) && linked(&t, f));
+	arbo_release(&t);
+
+	/* Two statements with more branches: the lines change places. */
+	check(!parse_as(&t, D "f",
+			"if ${A}\n\tinclude sub/part.arbo\nelse\n\tz 5\nendif\n"
+			"if ${A}\n\tz 6\nelse\n\tinclude sub/part.arbo\n"
+			"endif\n", NULL));
+	f = file_at(&t, 0);
+	check(same(&t, "p.z=[1]\np.z=[2]\np.z=[1]\np.z=[2]\nz=[3]\nz=[5]\n"
+		   "z=[6]\nz=[3]\n"));
+	arbo_simplify(f);
+	check(writes(f, "if ${A}\n\tinclude sub/part.arbo\n\tz 6\nelse\n"
+		     "\tz 5\n\tinclude sub/part.arbo\nendif\n") && sound(&t));
+	check(same(&t, "p.z=[1]\np.z=[2]\np.z=[1]\np.z=[2]\nz=[3]\nz=[6]\n"
+		   "z=[5]\nz=[3]\n"));
+	arbo_release(&t);
+	drop(files);
+}
+
 static void nomem_include(void)
 {
 	static const char *const files[] = {
 		D "main.arbo",
 		"x 1\na.b {\n\tinclude part.arbo\n}\ninclude \"b/c d.arbo\"\n",
-		D "sub/part.arbo", "include same.arbo\ny ${A}\n",
-		/* The same size as part.arbo: the system is asked. */
-		D "sub/same.arbo", "z 1234567 1234567 12345\n",
+		/* These two include each other. */
+		D "sub/part.arbo", "include ../sub/more.arbo\ny ${A}\n",
+		D "sub/more.arbo", "z 1 2\ninclude part.arbo\n",
 		D "b/c d.arbo", "if ${A}\n\tw 1\nelse\n\tw 2\nendif\n",
 		D "bad.arbo", "x 1\ninclude bad2.arbo\n",
 		D "bad2.arbo", "include bad3.arbo\n",
 		D "bad3.arbo", "w 1\nw \"\n",
-		D "loop.arbo", "include loop.arbo\n",
+		D "gone.arbo", "include gone2.arbo\n",
 		NULL
 	};
 	static const char *const dirs[] = { D "missing", D "sub", NULL };
@@ -5783,8 +6202,9 @@ static void nomem_include(void)
 		  D "bad3.arbo:2: '\"' without the closing '\"'\n"
 		  "  included from " D "bad2.arbo:1\n"
 		  "  included from " D "bad.arbo:2" },
-		{ D "loop.arbo",
-		  D "loop.arbo:1: '" D "loop.arbo' includes itself" }
+		{ D "gone.arbo",
+		  D "gone.arbo:1: cannot read 'gone2.arbo': "
+		  "No such file or directory" }
 	};
 	struct arbo t = ARBO_INIT(t);
 	struct arbo out = ARBO_INIT(out);
@@ -5808,8 +6228,7 @@ static void nomem_include(void)
 		      t.root == &arbo_empty);
 	}
 	check(n > 30 && n < 1000 && sound_in(&t, dirs));
-	check(same(&t, "x=[1]\na.b.z=[1234567][1234567][12345]\na.b.y=?\n"
-		   "w=[1]\nw=[2]\n"));
+	check(same(&t, "x=[1]\na.b.z=[1][2]\na.b.y=?\nw=[1]\nw=[2]\n"));
 
 	/* New lines in a tree with nodes. */
 	f = file_at(&t, 0);
@@ -5854,9 +6273,8 @@ static void nomem_include(void)
 		      out.root == &arbo_empty);
 	}
 	check(n > 30 && n < 1000 && linked(&out, file_at(&out, 0)) &&
-	      same(&out, "x=[1]\nu=[1]\n"
-		   "z=[1234567][1234567][12345]\ny=[1]\n"
-		   "a.b.z=[1234567][1234567][12345]\na.b.y=[1]\nw=[1]\n"));
+	      same(&out, "x=[1]\nu=[1]\nz=[1][2]\ny=[1]\na.b.z=[1][2]\n"
+		   "a.b.y=[1]\nw=[1]\n"));
 
 	/* An include that a program adds. */
 	bazo_sbuf_setlen(&was, 0);
@@ -5921,12 +6339,18 @@ void test_arbo(void)
 	test("arbo/nomem_edit", nomem_edit);
 	test("arbo/file", file);
 	test("arbo/include", include);
+	test("arbo/include_again", include_again);
+	test("arbo/include_self", include_self);
+	test("arbo/include_if", include_if);
 	test("arbo/include_dirs", include_dirs);
 	test("arbo/include_errors", include_errors);
-	test("arbo/include_loops", include_loops);
 	test("arbo/include_depth", include_depth);
+	test("arbo/include_ifs", include_ifs);
 	test("arbo/include_eval", include_eval);
+	test("arbo/include_move", include_move);
+	test("arbo/include_places", include_places);
 	test("arbo/include_build", include_build);
 	test("arbo/include_edit", include_edit);
+	test("arbo/include_simplify", include_simplify);
 	test("arbo/nomem_include", nomem_include);
 }

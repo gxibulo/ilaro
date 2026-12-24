@@ -296,7 +296,9 @@ site.shop {
 ```
 
 Both files are in the same directory. For a file in another directory,
-write its path, as in `include sites/shop.arbo`.
+write its path, as in `include sites/shop.arbo`. An `include` can also be
+in an `if`. Then the lines of the file count only when the condition is
+true.
 
 ### What the names mean
 
@@ -662,7 +664,8 @@ site {
 `#endif` in C. Only the lines of the first true branch count. When no
 branch is true, the lines after `else` count.
 
-- A branch can have values, blocks and other conditions in it.
+- A branch can have values, blocks, `include` lines and other conditions
+  in it.
 - A condition adds no level to a name.
 - An `if` and its `endif` are in the same block.
 - `else if` is an error. Write `elif`.
@@ -737,18 +740,33 @@ site.shop {
   it is.
 - A file that is included two times gives its lines two times.
 - A block and an `if` end in the file where they start.
-- A file cannot include itself, also not through other files.
+- A file is not included in itself. An `include` of a file that the line is
+  in, also through other files, adds nothing. So two files can include
+  each other. A link to a file is the same file.
 
-arbo reads all files before it tests a condition or does a lookup. So a
-file must exist, also when its `include` is in a false branch. And the
-path cannot have a lookup, but there can be an `if` around the line:
+An `include` can be in an `if`. Then every line of the file counts only
+when this branch counts:
 
 ```
 if ${language} eq "de"
 	include german.arbo
+else
+	include english.arbo
 endif
+```
+
+arbo reads all files before it tests a condition or does a lookup. So a
+file must exist, also when its `include` is in a false branch. The path
+cannot have a lookup. And a file cannot change the condition around its
+`include`:
+
+```
 # error: a path cannot have `${}`
 include ${language}.arbo
+# error when `debug.arbo` has the line `debug 1`: `loop: debug -> debug`
+if ${debug}
+	include debug.arbo
+endif
 ```
 
 ### The tree
@@ -768,7 +786,8 @@ node.
 1. **Parse.** arbo reads the lines of all files and checks their syntax,
    also in false branches. It tests no condition and does no lookup.
 2. **Evaluate.** For each line that the program asks for, arbo tests the
-   conditions around it. When the line counts, arbo does its lookups.
+   conditions around it, also the ones around the `include` of its file.
+   When the line counts, arbo does its lookups.
 
 So a syntax error is always found. Other errors, such as an unknown
 name, are found only in the lines and conditions that arbo evaluates.
@@ -1045,6 +1064,15 @@ file        server.arbo
 
 - `line->file->name` and `line->lineno` are the place of a line. The
   name of an included file is its path, so a program can open it.
+- This path has no `a/..`: when `shop/shop.arbo` includes
+  `../base/base.arbo`, the name is `base/base.arbo`. But when `shop` is a
+  symbolic link, this can be another file. Then the name stays
+  `shop/../base/base.arbo`.
+- When two `include` lines name the same file, the tree has this file two
+  times. A change in one of them does not change the other one. So to
+  change a file that others include, parse only this file, and write it.
+- An `include` of a file that the line is in holds nothing: `arbo_first()`
+  returns NULL for it.
 - `t.files` has only the files that the program has parsed. An included
   file is in its `include`.
 - `arbo_write()` writes the lines of one file. An `include` stays an
@@ -1115,8 +1143,13 @@ function must follow this rule.
 
 ### Limits
 
-- 64 `if` statements can be inside each other, 64 `include` lines, and
-  64 `(` and `!` in one expression (`ARBO_MAX_DEPTH`).
+- 64 `if` statements can be inside each other, and 64 `(` and `!` in one
+  expression (`ARBO_MAX_DEPTH`). An `if` around an `include` counts for the
+  lines of its file too.
+- There is no limit for files that include files. arbo reads a file for
+  each `include`, so many files that include each other make a large tree.
+  When each of 10 files includes the 9 other files, arbo reads 986,410
+  files.
 - 100 lookups can wait for each other (`ARBO_MAX_LOOKUPS`). They need
   about 200 KB of stack, or up to 2 MB with many parentheses.
 - arbo keeps no lookup values. When each name uses the name before it

@@ -77,12 +77,11 @@ enum arbo_error {
 const char *arbo_strerror(int err);
 
 /**
- * define ARBO_MAX_DEPTH - Limit for the nesting of `if` and `include`.
+ * define ARBO_MAX_DEPTH - Limit for the nesting of `if` and of `(`.
  *
- * At most this many `if` statements can be inside each other, and at most
- * this many `include` lines: a file includes a file that includes a file,
- * and so on. The same limit holds for `(` and `!` inside each other in one
- * expression.
+ * At most this many `if` statements can be inside each other, also when
+ * some of them are around an `include` line. The same limit holds for `(`
+ * and `!` inside each other in one expression.
  */
 #define ARBO_MAX_DEPTH 64
 
@@ -108,6 +107,7 @@ struct arbo_piece;
  *                branches.
  * @ARBO_BRANCH:  An `if`, `elif` or `else` line, with the items after it.
  * @ARBO_INCLUDE: An `include` line. Its one item is the file that it names.
+ *                It has no item when the line is in this file itself.
  * @ARBO_COMMENT: A comment line.
  * @ARBO_BLANK:   An empty line, or a row of empty lines.
  */
@@ -131,7 +131,7 @@ enum arbo_kind {
  *               the tree.
  * @items:       The list of the items in a file, a block or a branch, in
  *               the order of the lines. In an `if`: its branches. In an
- *               include: its file. Empty in the other items.
+ *               include: its file, or nothing. Empty in the other items.
  * @nr_items:    Number of items in @items.
  * @file:        The file that the item is in. In a file: the file itself.
  * @block:       The node of the block that the item is in, or the root.
@@ -441,7 +441,9 @@ static inline struct arbo_item *arbo_prev(const struct arbo_item *item)
  *
  * Checks the syntax of every line, also in branches that are false later.
  * It does not test conditions and does not look up names. So it reads the
- * file of every `include`, and it is an error when one cannot be read.
+ * file of every `include`, and it is an error when one cannot be read. A
+ * file is not included in itself, also not through other files: such a line
+ * adds nothing.
  *
  * The new file is the last one of @t->files: arbo_last_file() gives it. The
  * included files are not in this list: each one is in its include. A

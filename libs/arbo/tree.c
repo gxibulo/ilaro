@@ -726,13 +726,15 @@ int arbo_include_add(struct arbo_item *parent, struct arbo_item *before,
 		     const struct arbo_piece *path, const char *name,
 		     struct arbo_item **out)
 {
-	struct arbo_item *file;
+	struct arbo_item *file = NULL;
 	struct arbo_item *it;
 	int err;
 
-	file = new_file(name, base_node(parent));
-	if (!file)
-		return ARBO_ENOMEM;
+	if (name) {
+		file = new_file(name, base_node(parent));
+		if (!file)
+			return ARBO_ENOMEM;
+	}
 	err = arbo_item_add(parent, before, ARBO_INCLUDE, NULL, 0, &it);
 	if (!err && path) {
 		err = arbo_item_set_pieces(it, path, 1);
@@ -740,11 +742,13 @@ int arbo_include_add(struct arbo_item *parent, struct arbo_item *before,
 			arbo_item_remove(it);
 	}
 	if (err) {
-		free_item(file);
+		if (file)
+			free_item(file);
 		return err;
 	}
-	insert_item(it, NULL, file);
-	*out = file;
+	if (file)
+		insert_item(it, NULL, file);
+	*out = it;
 	return 0;
 }
 

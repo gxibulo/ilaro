@@ -27,23 +27,48 @@ int arbo_include_name(const struct arbo_item *file, const char *path,
 			 name);
 }
 
-int arbo_include_read(const struct arbo_item *file, const char *path,
+int arbo_include_find(const struct arbo_item *file, const char *path,
 		      const char *const *dirs, struct bazo_sbuf *name,
-		      struct bazo_sbuf *text)
+		      struct bazo_sbuf *id)
 {
 	int err;
 
+	bazo_sbuf_setlen(id, 0);
 	err = arbo_include_name(file, path, name);
 	if (!err)
-		err = bazo_read_file(name->buf, text);
+		err = bazo_file_id(name->buf, id);
 	/* The next directory, when this one does not have the file. */
 	for (; dirs && *dirs && (err == ARBO_ENOENT || err == ARBO_ENOTDIR);
 	     dirs++) {
 		err = path_from(*dirs, strlen(*dirs), path, name);
 		if (!err)
-			err = bazo_read_file(name->buf, text);
+			err = bazo_file_id(name->buf, id);
 	}
 	return err;
+}
+
+int arbo_include_shorten(struct bazo_sbuf *name, const char *id)
+{
+	struct bazo_sbuf path = BAZO_SBUF_INIT;
+	struct bazo_sbuf path_id = BAZO_SBUF_INIT;
+	int err;
+
+	/* Most names have no ".." after another name. */
+	if (!strstr(name->buf, "/.."))
+		return 0;
+	err = bazo_sbuf_add(&path, name->buf, name->len);
+	if (!err) {
+		bazo_path_shorten(&path);
+		err = bazo_file_id(path.buf, &path_id);
+	}
+	/* After a symbolic link, it can be another file, or no file. */
+	if (!err && !strcmp(path_id.buf, id)) {
+		bazo_sbuf_setlen(name, 0);
+		err = bazo_sbuf_add(name, path.buf, path.len);
+	}
+	bazo_sbuf_release(&path);
+	bazo_sbuf_release(&path_id);
+	return err == ARBO_ENOMEM ? err : 0;
 }
 
 int arbo_parse_file(struct arbo *t, const char *path,
