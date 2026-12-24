@@ -80,6 +80,9 @@ normal form:
   compare two paths, and a path can be the key of a map.
 - `..` stays. When `a` is a symbolic link, `a/../b` can be another file
   than `b`.
+- `bazo_path_shorten()` also removes `a/..`, so `a/../b` becomes `b`. The
+  caller must test that both paths are the same file, for example with
+  `bazo_same_file()` of `io`.
 - The names do not change, so `a.c` and `A.c` are two paths, also on
   Windows. Whether they are the same file depends on their directory,
   not on the system: Windows and Linux can set it for one directory.
@@ -116,6 +119,7 @@ See `path.h`:
 - `bazo_path_dir_len()`
 - `bazo_path_join()`
 - `bazo_path_normalize()`
+- `bazo_path_shorten()`
 
 ## Uses
 

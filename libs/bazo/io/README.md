@@ -74,6 +74,8 @@ program exits.
   file system, so it is also right for a symbolic link and for a path
   with `..`. The normal form of the path module is only text: there,
   `a/../b.c` and `b.c` are two paths.
+- `bazo_file_id()` gives a text that is the same for every path of a
+  file. It is the key for a map, to find one file among many.
 - `bazo_mkdir()` makes a directory. Its parent must exist.
 - `bazo_mkdirs()` makes a directory and its missing parents. It is not an
   error when the directory exists, so more than one program can make the
@@ -150,6 +152,7 @@ See `io.h`:
 - `bazo_write_file()`
 - `bazo_stat()`
 - `bazo_same_file()`
+- `bazo_file_id()`
 - `bazo_mkdir()`
 - `bazo_mkdirs()`
 - `bazo_remove()`

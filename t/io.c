@@ -165,6 +165,53 @@ static void same_file(void)
 	remove("test-io.tmp");
 }
 
+static void file_id(void)
+{
+	struct bazo_sbuf a = BAZO_SBUF_INIT;
+	struct bazo_sbuf b = BAZO_SBUF_INIT;
+	int err = 0;
+	int n;
+
+	make("abc");
+	check(!bazo_mkdir("test-io.dir"));
+	check(!bazo_write_file("test-io.dir/f", "abc", 3));
+	/* The text is added at the end. */
+	check(!bazo_sbuf_addstr(&a, "id "));
+	check(!bazo_file_id("test-io.tmp", &a));
+	check(a.len > 3 && !strncmp(a.buf, "id ", 3));
+	/* Another path of the same file. */
+	check(!bazo_file_id("test-io.dir/..//test-io.tmp", &b));
+	check(!strcmp(a.buf + 3, b.buf));
+	/* Another file with the same content, and a directory. */
+	bazo_sbuf_setlen(&b, 0);
+	check(!bazo_file_id("test-io.dir/f", &b) && b.len);
+	check(strcmp(a.buf + 3, b.buf));
+	bazo_sbuf_setlen(&a, 0);
+	check(!bazo_file_id("test-io.dir", &a) && strcmp(a.buf, b.buf));
+	bazo_sbuf_setlen(&b, 0);
+	check(!bazo_file_id("test-io.dir/../test-io.dir/", &b));
+	check(!strcmp(a.buf, b.buf));
+	/* On an error, the buffer does not change. */
+	check(bazo_file_id("test-io.missing", &a) == BAZO_ENOENT);
+	check(!strcmp(a.buf, b.buf));
+	/* Windows also needs memory for the path. */
+	bazo_sbuf_release(&a);
+	for (n = 1; n < 10; n++) {
+		test_fail_alloc(n);
+		err = bazo_file_id("test-io.dir", &a);
+		test_fail_alloc(0);
+		if (!err)
+			break;
+		check(err == BAZO_ENOMEM && !a.len);
+	}
+	check(n > 1 && !err && !strcmp(a.buf, b.buf));
+	check(!bazo_remove("test-io.dir/f"));
+	check(!bazo_remove("test-io.dir"));
+	bazo_sbuf_release(&a);
+	bazo_sbuf_release(&b);
+	remove("test-io.tmp");
+}
+
 static int is_dir(const char *path)
 {
 	struct bazo_stat st;
@@ -236,6 +283,7 @@ void test_io(void)
 	test("io/write_file", write_file);
 	test("io/stat_file", stat_file);
 	test("io/same_file", same_file);
+	test("io/file_id", file_id);
 	test("io/mkdir", make_dir);
 	test("io/mkdirs", make_dirs);
 	test("io/remove", remove_path);

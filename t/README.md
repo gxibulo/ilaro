@@ -125,7 +125,8 @@ check(bazo_sbuf_addstr(&sb, "abc") == BAZO_ENOMEM);
 - C99 has no function that sends a signal to another program. So no test
   checks that a read or a wait goes on after a signal.
 - bazo has no function that makes a link. So no test checks what
-  `bazo_stat()`, `bazo_same_file()` and `bazo_remove()` do with one.
+  `bazo_stat()`, `bazo_same_file()`, `bazo_file_id()` and
+  `bazo_remove()` do with one.
 - `bazo_die()`, `BAZO_BUG()` and `wmain()` stop the program, so there
   are no tests for them yet. They need a child program, as in `t/proc.c`.
 - The build commands above need `ls` and `grep`.

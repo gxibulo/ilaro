@@ -9,12 +9,14 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <inttypes.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <sys/stat.h>
 
 #include "bazo/error/error.h"
 #include "bazo/io/io.h"
+#include "bazo/sbuf/sbuf.h"
 
 int bazo_fopen(FILE **fp, const char *path, const char *mode)
 {
@@ -62,6 +64,16 @@ int bazo_same_file(const char *a, const char *b, int *same)
 		return bazo_error_from_errno(errno);
 	*same = sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino;
 	return 0;
+}
+
+int bazo_file_id(const char *path, struct bazo_sbuf *sb)
+{
+	struct stat s;
+
+	if (stat(path, &s))
+		return bazo_error_from_errno(errno);
+	return bazo_sbuf_addf(sb, "%" PRIxMAX ":%" PRIxMAX,
+			      (uintmax_t)s.st_dev, (uintmax_t)s.st_ino);
 }
 
 int bazo_mkdir(const char *path)

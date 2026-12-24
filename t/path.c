@@ -170,6 +170,20 @@ static const char *normal(const char *path)
 	return text;
 }
 
+/* The path without "a/..". It is valid until the next call. */
+static const char *shorter(const char *path)
+{
+	static char text[64];
+	struct bazo_sbuf sb = BAZO_SBUF_INIT;
+
+	check(!bazo_sbuf_addstr(&sb, path));
+	bazo_path_shorten(&sb);
+	check(sb.len == strlen(sb.buf) && sb.len <= strlen(path));
+	snprintf(text, sizeof(text), "%s", sb.buf);
+	bazo_sbuf_release(&sb);
+	return text;
+}
+
 static void normalize(void)
 {
 	struct bazo_sbuf sb = BAZO_SBUF_INIT;
@@ -239,6 +253,59 @@ static void normalize_win(void)
 	check(!strcmp(normal("////a//b"), win() ? "///a/b" : "/a/b"));
 }
 
+static void shorten(void)
+{
+	struct bazo_sbuf sb = BAZO_SBUF_INIT;
+
+	/* A name goes away with the ".." after it. */
+	check(!strcmp(shorter("a/../b/c.o"), "b/c.o"));
+	check(!strcmp(shorter("a/b/../c"), "a/c"));
+	check(!strcmp(shorter("a/b/../../c"), "c"));
+	check(!strcmp(shorter("a/../b/../c"), "c"));
+	check(!strcmp(shorter("ab/cd/ef/../../gh"), "ab/gh"));
+	/* Also in a path that is not in its normal form. */
+	check(!strcmp(shorter(".//a/.//..//./b/"), "b"));
+	/* A ".." without a name before it stays. */
+	check(!strcmp(shorter("../a"), "../a"));
+	check(!strcmp(shorter("../a/../../b"), "../../b"));
+	check(!strcmp(shorter("a/../../b"), "../b"));
+	/* The path does not become empty. */
+	check(!strcmp(shorter("a/.."), "."));
+	check(!strcmp(shorter("a/../"), "."));
+	check(!strcmp(shorter("a/b/.."), "a"));
+	check(!strcmp(shorter(".."), ".."));
+	check(!strcmp(shorter(""), ""));
+	/* The root stays. */
+	check(!strcmp(shorter("/a/../b"), "/b"));
+	check(!strcmp(shorter("/a/.."), "/"));
+	check(!strcmp(shorter("/../a"), "/../a"));
+	/* Names that only start or end with "." are names. */
+	check(!strcmp(shorter("..a/../b../../.../../c"), "c"));
+	check(!strcmp(shorter("a/..b/.c"), "a/..b/.c"));
+
+	/* The bytes of an empty buffer are shared, so nothing is written. */
+	bazo_path_shorten(&sb);
+	check(sb.buf == bazo_sbuf_empty && !sb.len && !sb.buf[0]);
+}
+
+static void shorten_win(void)
+{
+	check(!strcmp(shorter("a\\..\\b"), win() ? "b" : "a\\..\\b"));
+	/* The root stays. */
+	check(!strcmp(shorter("C:/a/../b"), "C:/b"));
+	check(!strcmp(shorter("C:/a/.."), win() ? "C:/" : "C:"));
+	check(!strcmp(shorter("C:a/../b"), win() ? "C:b" : "b"));
+	check(!strcmp(shorter("//server/share/a/../b"),
+		      win() ? "//server/share/b" : "/server/share/b"));
+	check(!strcmp(shorter("//server/share/a/.."),
+		      win() ? "//server/share/" : "/server/share"));
+	/* "C:b" is on a drive, but "a/../C:b" is not. */
+	check(!strcmp(shorter("a/../C:b"), win() ? "./C:b" : "C:b"));
+	check(!strcmp(shorter("./C:a/../b"), "b"));
+	check(!strcmp(shorter("./C:a/../../b"), "../b"));
+	check(!strcmp(shorter("./C:a/../C:b"), win() ? "./C:b" : "C:b"));
+}
+
 void test_path(void)
 {
 	test("path/is_abs", is_abs);
@@ -249,4 +316,6 @@ void test_path(void)
 	test("path/join_nomem", join_nomem);
 	test("path/normalize", normalize);
 	test("path/normalize_win", normalize_win);
+	test("path/shorten", shorten);
+	test("path/shorten_win", shorten_win);
 }

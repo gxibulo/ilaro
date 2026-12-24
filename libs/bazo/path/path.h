@@ -64,4 +64,18 @@ int bazo_path_join(struct bazo_sbuf *sb, const char *path) BAZO_MUST_CHECK;
  */
 void bazo_path_normalize(struct bazo_sbuf *sb);
 
+/**
+ * bazo_path_shorten() - Write a path without "a/..".
+ * @sb: The path. It changes in place and never gets longer.
+ *
+ * Writes the normal form, and removes each ".." with the name before it:
+ * "a/../b/c.o" becomes "b/c.o", and "a/.." becomes ".". A ".." without a
+ * name before it stays: "../a/../b" becomes "../b".
+ *
+ * When "a" is a symbolic link, the new path can be another file. So compare
+ * the two paths with bazo_same_file() or bazo_file_id() before you use the
+ * new one.
+ */
+void bazo_path_shorten(struct bazo_sbuf *sb);
+
 #endif

@@ -45,11 +45,34 @@ int bazo_path_join(struct bazo_sbuf *sb, const char *path)
 	return 0;
 }
 
-void bazo_path_normalize(struct bazo_sbuf *sb)
+/* Is the name of n bytes at p "." or ".."? */
+static int is_dots(const char *p, size_t n)
+{
+	return (n == 1 || n == 2) && p[0] == '.' && p[n - 1] == '.';
+}
+
+/*
+ * The length of the path without its last name. It is len when there is no
+ * name after the root, or when the name is "." or "..".
+ */
+static size_t cut_name(const char *p, size_t root, size_t len)
+{
+	size_t at = len;
+
+	while (at > root && p[at - 1] != '/')
+		at--;
+	if (at == len || is_dots(p + at, len - at))
+		return len;
+	return at > root ? at - 1 : at;
+}
+
+/* Write a path in its normal form. With `up`, "a/.." goes away too. */
+static void normalize(struct bazo_sbuf *sb, int up)
 {
 	char *p = sb->buf;
 	size_t root = bazo_path_root_len(p);
 	size_t len = 0;
+	size_t cut;
 	size_t i;
 	size_t n;
 
@@ -77,6 +100,13 @@ void bazo_path_normalize(struct bazo_sbuf *sb)
 			i++;
 			continue;
 		}
+		cut = up && n == 2 && is_dots(p + i, n) ?
+			cut_name(p, root, len) : len;
+		if (cut < len) {
+			len = cut;
+			i += n;
+			continue;
+		}
 		/* "./C:a" must not become "C:a", which is on a drive. */
 		if (!len && bazo_path_is_abs(p + i))
 			p[len++] = '.';
@@ -90,4 +120,16 @@ void bazo_path_normalize(struct bazo_sbuf *sb)
 	if (!len && i)
 		p[len++] = '.';
 	bazo_sbuf_setlen(sb, len);
+}
+
+void bazo_path_normalize(struct bazo_sbuf *sb)
+{
+	normalize(sb, 0);
+}
+
+void bazo_path_shorten(struct bazo_sbuf *sb)
+{
+	normalize(sb, 1);
+	/* On Windows, "./c:a/../b" is "./b" now. */
+	normalize(sb, 0);
 }

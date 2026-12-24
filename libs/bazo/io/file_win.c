@@ -10,6 +10,7 @@
 #include "bazo/error/error.h"
 #include "bazo/error/error_win.h"
 #include "bazo/io/io.h"
+#include "bazo/sbuf/sbuf.h"
 #include "bazo/utf16/utf16.h"
 
 /* Return s in UTF-16, with a 0 at the end, or NULL. Free it with free(). */
@@ -167,6 +168,25 @@ int bazo_same_file(const char *a, const char *b, int *same)
 		CloseHandle(fa);
 	if (fb != INVALID_HANDLE_VALUE)
 		CloseHandle(fb);
+	return err;
+}
+
+int bazo_file_id(const char *path, struct bazo_sbuf *sb)
+{
+	HANDLE fh = INVALID_HANDLE_VALUE;
+	size_t len = sb->len;
+	FILE_ID_INFO id;
+	size_t i;
+	int err;
+
+	err = open_id(path, &fh, &id);
+	if (fh != INVALID_HANDLE_VALUE)
+		CloseHandle(fh);
+	for (i = 0; !err && i < sizeof(id); i++)
+		err = bazo_sbuf_addf(sb, "%02x",
+				     (unsigned)((unsigned char *)&id)[i]);
+	if (err)
+		bazo_sbuf_setlen(sb, len);
 	return err;
 }
 

@@ -174,6 +174,22 @@ int bazo_stat(const char *path, struct bazo_stat *st) BAZO_MUST_CHECK;
 int bazo_same_file(const char *a, const char *b, int *same) BAZO_MUST_CHECK;
 
 /**
+ * bazo_file_id() - Get a text that is the same for every path of a file.
+ * @path: Path in UTF-8.
+ * @sb:   Gets the text at its end. On an error, it does not change.
+ *
+ * Two files have different texts. So the text can be the key of a map that
+ * finds a file by any of its paths. What is the same file and what is not,
+ * is as in bazo_same_file().
+ *
+ * The text is for one run of a program: after a file is removed, a new
+ * file can get its text.
+ *
+ * Return: 0, or a BAZO_E* code. BAZO_ENOENT when @path does not exist.
+ */
+int bazo_file_id(const char *path, struct bazo_sbuf *sb) BAZO_MUST_CHECK;
+
+/**
  * bazo_mkdir() - Make a directory.
  * @path: Path in UTF-8. Its parent must exist.
  *
