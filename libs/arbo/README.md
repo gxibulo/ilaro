@@ -943,6 +943,34 @@ of it:
 err = arbo_lookup(&ctx, site, "base", ARBO_TEXT, &value);
 ```
 
+### One block for several others
+
+```
+base /srv
+# The log file of a site.
+log {
+	file ${dir}/log.txt
+}
+site {
+	blog.dir ${base}/blog
+	shop.dir ${base}/shop
+}
+```
+
+`log` needs a `dir`, and each site has its own. A program can evaluate
+`log` for one of the sites. It sets two fields of the context:
+
+```c
+ctx.node = arbo_find(t.root, "log");
+ctx.parent = arbo_find(t.root, "site.blog");
+err = arbo_eval_one(arbo_find(t.root, "log.file"), &ctx, &words, NULL);
+```
+
+The value is `/srv/blog/log.txt`, as if the block `log` were in the block
+`site.blog`. arbo looks for `dir` in `log`, `site.blog`, `site` and the
+root. The tree does not change, and the message of an error has the line
+in `log`.
+
 ### Change
 
 This code makes a new file:

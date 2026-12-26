@@ -148,6 +148,16 @@ static int loop(const struct arbo_ctx *ctx,
 }
 
 /*
+ * The node where a search goes on after a node. The context can have
+ * another node above one of the nodes.
+ */
+static const struct arbo_node *above(const struct arbo_ctx *ctx,
+				     const struct arbo_node *node)
+{
+	return node == ctx->node ? ctx->parent : node->parent;
+}
+
+/*
  * Give the value of a name, which is written at a place as `written`:
  * ask the lookup function of the context, or search the tree when the
  * context has none. The words of the value are added to `value`.
@@ -169,16 +179,18 @@ static int lookup(const struct arbo_ctx *ctx, const struct place *pl,
 		name++;
 	}
 	for (; *name == '^'; name++)
-		from = from ? from->parent : NULL;
+		from = from ? above(ctx, from) : NULL;
 
 	/*
-	 * The same name from the same node, asked with the same function and
-	 * data: the value of the name needs itself. A lookup was asked with
-	 * the function and the data of the context above it.
+	 * The same name from the same node, asked with the same function,
+	 * data and place: the value of the name needs itself. A lookup was
+	 * asked with the function, the data and the place of the context
+	 * above it.
 	 */
 	for (c = ctx; c; c = c->up)
 		if (c->name && c->up && c->from == from &&
 		    c->up->lookup == ctx->lookup && c->up->data == ctx->data &&
+		    c->up->node == ctx->node && c->up->parent == ctx->parent &&
 		    !strcmp(c->name, name))
 			return loop(ctx, c, pl, name);
 	if (ctx->depth >= ARBO_MAX_LOOKUPS)
@@ -525,7 +537,7 @@ static int kept(struct state *e, const struct arbo_item *item, int *out)
 static int add_words(const struct arbo_ctx *ctx, const struct arbo_item *line,
 		     struct bazo_svec *words)
 {
-	struct place pl = { line->node->parent, line->file, line->lineno };
+	struct place pl = { above(ctx, line->node), line->file, line->lineno };
 	const struct arbo_piece *pc = line->pieces;
 	struct bazo_sbuf sb = BAZO_SBUF_INIT;
 	size_t i;
@@ -680,7 +692,8 @@ int arbo_lookup_default(const struct arbo_ctx *ctx, const char *name,
 	int err = 0;
 
 	/* The node under `from`, then under each node above it. */
-	for (from = ctx->from; from && !found && !err; from = from->parent) {
+	for (from = ctx->from; from && !found && !err;
+	     from = above(ctx, from)) {
 		node = arbo_find(from, name);
 		if (node)
 			err = node_words(node, ctx, value, &found);

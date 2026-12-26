@@ -1944,6 +1944,172 @@ static void instances(void)
 	bazo_sbuf_release(&msg);
 }
 
+/*
+ * Evaluate the value of `name`, as if the node `node` were in the node
+ * `parent`. Is `want` its words with one space between them, or the message
+ * of the error?
+ */
+static int in_parent(const char *text, const char *node, const char *parent,
+		     const char *name, const char *want)
+{
+	struct arbo t = ARBO_INIT(t);
+	struct bazo_sbuf msg = BAZO_SBUF_INIT;
+	struct bazo_sbuf sb = BAZO_SBUF_INIT;
+	struct arbo_ctx ctx = ARBO_CTX_INIT(NULL, NULL, &msg);
+	struct bazo_svec words = BAZO_SVEC_INIT;
+	size_t i;
+	int ok;
+
+	ok = !parse(&t, text, &msg);
+	ctx.node = arbo_find(t.root, node);
+	ctx.parent = arbo_find(t.root, parent);
+	ok = ok && ctx.node && ctx.parent;
+	if (ok && arbo_eval_one(arbo_find(t.root, name), &ctx, &words, NULL)) {
+		ok = said(&msg, want) && !words.nr;
+	} else if (ok) {
+		for (i = 0; i < words.nr; i++)
+			check(!bazo_sbuf_addf(&sb, "%s%s", i ? " " : "",
+					      words.v[i]));
+		ok = said(&msg, "") && !strcmp(sb.buf, want);
+	}
+	bazo_svec_release(&words);
+	bazo_sbuf_release(&sb);
+	arbo_release(&t);
+	bazo_sbuf_release(&msg);
+	return ok;
+}
+
+/*
+ * `${sub}` is the value of `tool.names`, as if `tool` were in the block `sub`
+ * of the block where it is now.
+ */
+static int sub(const struct arbo_ctx *ctx, const char *name,
+	       struct bazo_svec *value, void *data)
+{
+	const struct arbo *t = data;
+	struct arbo_ctx next = *ctx;
+
+	if (strcmp(name, "sub"))
+		return arbo_lookup_default(ctx, name, value);
+	next.parent = arbo_child(ctx->parent, "sub");
+	if (!next.parent)
+		return 0;
+	return arbo_eval_one(arbo_find(t->root, "tool.names"), &next, value,
+			     NULL);
+}
+
+/* The context can evaluate a node as if it were in another node. */
+static void parents(void)
+{
+	static const char text[] =
+		"flags -O2\n"
+		"tool {\n"
+		"\town ${flags} -c\n"
+		"\trun cc ${own} ${inc}\n"
+		"\tpath cc ${tool.own}\n"
+		"\tup ${^flags}\n"
+		"\tup2 ${^^flags}\n"
+		"\ttop ${.flags}\n"
+		"\tif ${fast}\n"
+		"\t\tmode fast\n"
+		"\telse\n"
+		"\t\tmode slow\n"
+		"\tendif\n"
+		"\tin {\n"
+		"\t\trun ld ${own} ${inc}\n"
+		"\t}\n"
+		"}\n"
+		"link ld ${flags}\n"
+		"app {\n"
+		"\tflags -O1\n"
+		"\tinc -Iapp\n"
+		"\tfast 1\n"
+		"\tlib {\n"
+		"\t\tflags -O0\n"
+		"\t\tinc -Ilib\n"
+		"\t\tfast 0\n"
+		"\t}\n"
+		"}\n"
+		"bad {\n"
+		"\tfast yes\n"
+		"}\n";
+	static const char loops[] =
+		"tool {\n"
+		"\tx ${y}\n"
+		"}\n"
+		"app {\n"
+		"\ty ${tool.x}\n"
+		"}\n";
+	struct arbo t = ARBO_INIT(t);
+	struct arbo out = ARBO_INIT(out);
+	struct bazo_sbuf msg = BAZO_SBUF_INIT;
+	struct arbo_ctx ctx = ARBO_CTX_INIT(NULL, NULL, &msg);
+	struct bazo_svec words = BAZO_SVEC_INIT;
+
+	/* The search goes from `tool` to `app.lib`, `app` and the root. */
+	check(in_parent(text, "tool", "app.lib", "tool.own", "-O0 -c"));
+	check(in_parent(text, "tool", "app", "tool.own", "-O1 -c"));
+	/* A value in the block is evaluated in the same place. */
+	check(in_parent(text, "tool", "app.lib", "tool.run",
+			"cc -O0 -c -Ilib"));
+	check(in_parent(text, "tool", "app", "tool.run", "cc -O1 -c -Iapp"));
+	check(in_parent(text, "tool", "app.lib", "tool.path", "cc -O0 -c"));
+	check(in_parent(text, "tool", "app.lib", "tool.in.run",
+			"ld -O0 -c -Ilib"));
+	/* `^` is the node above in this place. `.` is the root. */
+	check(in_parent(text, "tool", "app.lib", "tool.up", "-O0"));
+	check(in_parent(text, "tool", "app.lib", "tool.up2", "-O1"));
+	check(in_parent(text, "tool", "app", "tool.up2", "-O2"));
+	check(in_parent(text, "tool", "app.lib", "tool.top", "-O2"));
+	/* A condition in the block. */
+	check(in_parent(text, "tool", "app.lib", "tool.mode", "slow"));
+	check(in_parent(text, "tool", "app", "tool.mode", "fast"));
+	/* The node can also be a value. */
+	check(in_parent(text, "link", "app", "link", "ld -O1"));
+	/* The other nodes stay where they are. */
+	check(in_parent(text, "tool", "app.lib", "link", "ld -O2"));
+	check(in_parent(text, "tool", "app.lib", "app.flags", "-O1"));
+
+	/* A message has the line of the block. */
+	check(in_parent(text, "tool", "bad", "tool.run",
+			"f:4: unknown name 'inc'"));
+	check(in_parent(text, "tool", "bad", "tool.mode",
+			"f:9: ${fast} is 'yes', which is not a number"));
+	check(in_parent(loops, "tool", "app", "tool.x",
+			"f:2: loop: y -> tool.x -> y"));
+
+	/* A lookup of the program, and the whole tree. */
+	check(!parse(&t, "a 1\ntool.x ${a}\nb.a 2\n", &msg));
+	ctx.node = arbo_find(t.root, "tool");
+	ctx.parent = arbo_find(t.root, "b");
+	check(!arbo_lookup(&ctx, ctx.node, "a", ARBO_TEXT, &words));
+	check(words.nr == 1 && !strcmp(words.v[0], "2"));
+	check(!arbo_eval_tree(&t, &ctx, &out) &&
+	      same(&out, "a=[1]\ntool.x=[2]\nb.a=[2]\n"));
+	bazo_svec_release(&words);
+	arbo_release(&out);
+	arbo_release(&t);
+
+	/* The same lookup in another place is not a loop. */
+	check(!parse(&t,
+		     "tool.names ${name} ${sub}\n"
+		     "a {\n"
+		     "\tname A\n"
+		     "\tsub.name B\n"
+		     "}\n", &msg));
+	ctx.lookup = sub;
+	ctx.data = &t;
+	ctx.node = arbo_find(t.root, "tool");
+	ctx.parent = arbo_find(t.root, "a");
+	check(!arbo_eval_one(arbo_find(t.root, "tool.names"), &ctx, &words,
+			     NULL));
+	check(words.nr == 2 && !strcmp(words.v[0], "A") &&
+	      !strcmp(words.v[1], "B") && said(&msg, ""));
+	bazo_svec_release(&words);
+	arbo_release(&t);
+	bazo_sbuf_release(&msg);
+}
+
 /* Without a lookup function, arbo searches the tree for a name. */
 static void default_lookup(void)
 {
@@ -6318,6 +6484,7 @@ void test_arbo(void)
 	test("arbo/prefixes", prefixes);
 	test("arbo/own_lookup", own_lookup);
 	test("arbo/instances", instances);
+	test("arbo/parents", parents);
 	test("arbo/asks", asks);
 	test("arbo/eval_node", eval_node);
 	test("arbo/eval_tree", eval_tree);

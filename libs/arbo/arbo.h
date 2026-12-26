@@ -914,6 +914,11 @@ typedef int arbo_lookup_fn(const struct arbo_ctx *ctx,
  * @lineno: The line where `${name}` is written. 0 when the program asked
  *          for @name, or added the line.
  * @depth:  Number of lookups in the context.
+ * @node:   NULL, or a node that arbo evaluates as if it were in the node
+ *          @parent: a search goes on from @node to @parent, and not to the
+ *          node above @node.
+ * @parent: The node above @node in this context, from the same tree. It
+ *          must not be @node or a node in it: the search would not end.
  *
  * The program makes a context with ARBO_CTX_INIT and passes it to an
  * evaluation. For each lookup, arbo makes a new context under it and
@@ -921,12 +926,13 @@ typedef int arbo_lookup_fn(const struct arbo_ctx *ctx,
  * wait for it.
  *
  * A lookup is a loop when one of these lookups has the same @name and the
- * same @from, and was asked with the same @lookup and the same @data:
- * then the value of @name needs itself. arbo reports a loop as an error.
+ * same @from, and was asked with the same @lookup, @data, @node and
+ * @parent: then the value of @name needs itself. arbo reports a loop as an
+ * error.
  *
- * A lookup function can pass on a copy of its context with another @lookup
- * or @data, for example to evaluate a node with other values. It must not
- * change the other fields.
+ * A lookup function can pass on a copy of its context with another @lookup,
+ * @data, @node or @parent, for example to evaluate a node with other
+ * values. It must not change the other fields.
  */
 struct arbo_ctx {
 	arbo_lookup_fn *lookup;
@@ -939,6 +945,8 @@ struct arbo_ctx {
 	const struct arbo_item *file;
 	size_t lineno;
 	size_t depth;
+	const struct arbo_node *node;
+	const struct arbo_node *parent;
 };
 
 /**
