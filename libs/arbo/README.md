@@ -333,7 +333,7 @@ the names `port`, `allow` and `site.NAME.dir`:
 /* Print the words of all lines with one name. */
 static void print(const char *title, const struct arbo_node *node)
 {
-	const struct arbo_item *line;
+	const struct arbo_line *line;
 	size_t i;
 
 	if (!node)
@@ -347,34 +347,38 @@ static void print(const char *title, const struct arbo_node *node)
 
 int bazo_main(int argc, char **argv)
 {
-	struct arbo file = ARBO_INIT(file);
-	struct arbo values = ARBO_INIT(values);
 	struct bazo_sbuf msg = BAZO_SBUF_INIT;
 	struct arbo_ctx ctx = ARBO_CTX_INIT(NULL, NULL, &msg);
+	struct arbo_item *file = NULL;
+	struct arbo_node *nodes = NULL;
+	struct arbo_node *values = NULL;
 	const struct arbo_node *sites;
 	const struct arbo_node *site;
 	int err;
 
 	if (argc != 2)
 		bazo_die("usage: %s FILE", argv[0]);
-	err = arbo_parse_file(&file, argv[1], NULL, &msg);
+	err = arbo_parse_file(argv[1], &file, &msg);
 	if (!err)
-		err = arbo_eval_tree(&file, &ctx, &values);
+		err = arbo_expand_items(file, NULL, &nodes, &msg);
+	if (!err)
+		err = arbo_eval_nodes(nodes, &ctx, &values);
 	if (err == ARBO_EDATA)
 		bazo_die("%s", msg.buf);
 	if (err)
 		bazo_die("%s: %s", argv[1], arbo_strerror(err));
 
-	print("port", arbo_find(values.root, "port"));
-	print("allow", arbo_find(values.root, "allow"));
-	sites = arbo_find(values.root, "site");
+	print("port", arbo_find(values, "port"));
+	print("allow", arbo_find(values, "allow"));
+	sites = arbo_find(values, "site");
 	if (sites) {
 		ARBO_FOR_EACH_CHILD(site, sites)
 			print(site->name, arbo_find(site, "dir"));
 	}
 
-	arbo_release(&values);
-	arbo_release(&file);
+	arbo_free_nodes(values);
+	arbo_free_nodes(nodes);
+	arbo_free_items(file);
 	bazo_sbuf_release(&msg);
 	return 0;
 }
@@ -389,13 +393,16 @@ blog: /srv/blog
 shop: /srv/shop
 ```
 
-1. `arbo_parse_file()` reads the lines of the file, and of the files
-   that it includes. The NULL is for a list of directories, see
-   [Included files](#included-files).
-2. `arbo_eval_tree()` makes the plain list of names and words, as at the
-   end of the tutorial. The list is a second tree.
-3. `arbo_find()` finds a name, and the program uses its words. This is
+1. `arbo_parse_file()` reads the file and parses its lines.
+2. `arbo_expand_items()` puts the lines of the included files in their
+   places, and makes a tree of the names in all lines. The NULL is for a
+   list of directories, see [Included files](#included-files).
+3. `arbo_eval_nodes()` makes a second tree: the plain list of names and
+   words, as at the end of the tutorial.
+4. `arbo_find()` finds a name, and the program uses its words. This is
    how the program gives the name its meaning.
+
+[Three trees](#three-trees) tells more about these steps.
 
 [Build](#build) has the compiler command.
 
@@ -412,9 +419,9 @@ them to the users. The format stays the same. Decide these things:
 - **Names that the user chooses**, such as `NAME` in `site.NAME.dir`.
   Use them when there can be many things of one kind. The program has no
   names of its own at this level.
-- **Values from the program.** `arbo_parse()` reads lines from memory. A
-  program that parses the text `language de` in this way gives
-  `${language}` a value in the files of its users.
+- **Values from the program.** A program can add a line to the lines of a
+  file, for example with `arbo_add_value()`. A program that adds
+  `language de` gives `${language}` a value in the files of its users.
 - **A rule of its own for `${}`**, when the search of arbo is not
   enough. See [The lookup function](#the-lookup-function).
 - **Directories for `include`.** arbo looks next to the file with the
@@ -428,19 +435,19 @@ lines and the conditions of the file stay:
 
 ```c
 static const char *const address[] = { "10.0.0.3" };
-struct arbo t = ARBO_INIT(t);
+struct arbo_item *file;
 int err;
 
-if ((err = arbo_parse_file(&t, "server.arbo", NULL, NULL)) ||
-    (err = arbo_add_value(arbo_first_file(&t), NULL, "allow", address, 1,
-			  NULL)) ||
-    (err = arbo_write_file(arbo_first_file(&t), "server.arbo")))
+if ((err = arbo_parse_file("server.arbo", &file, NULL)) ||
+    (err = arbo_add_value(file, NULL, "allow", address, 1, NULL)) ||
+    (err = arbo_write_file(file, "server.arbo")))
 	bazo_die("server.arbo: %s", arbo_strerror(err));
-arbo_release(&t);
+arbo_free_items(file);
 ```
 
-[Change](#change) tells how to add a line at another place, and how to
-make a new file.
+arbo reads and writes only this one file, and not the files that it
+includes. [Change](#change) tells how to add a line at another place, and
+how to make a new file.
 
 ## Format
 
@@ -717,7 +724,7 @@ index index.html
 dir ${base}/www
 ```
 
-This file includes it two times:
+This file includes it in two blocks:
 
 ```
 base /srv
@@ -738,11 +745,17 @@ site.shop {
   `include` line. When it is not there, arbo looks in the directories
   that the program gives, in their order. An absolute path is used as
   it is.
-- A file that is included two times gives its lines two times.
 - A block and an `if` end in the file where they start.
-- A file is not included in itself. An `include` of a file that the line is
-  in, also through other files, adds nothing. So two files can include
-  each other. A link to a file is the same file.
+- A block has the lines of a file one time. A second `include` of the same
+  file in the same block adds nothing, also when it is in another file. So
+  every file can include all files that it needs. Blocks with the same
+  name are one block, and the lines outside of all blocks are one block
+  too.
+- In one block, a file is not included in itself. An `include` of a file
+  that the line is in adds nothing, also when there are other files between
+  them. So two files can include each other, see
+  [Files that need each other](#files-that-need-each-other).
+- A link to a file is the same file.
 
 An `include` can be in an `if`. Then every line of the file counts only
 when this branch counts:
@@ -769,17 +782,90 @@ if ${debug}
 endif
 ```
 
+#### The same file in two `if`s
+
+A second `include` adds nothing only when it is in the same `if` as the
+first one. In another `if`, or outside of the `if`, it adds the lines of
+the file again. When `${debug}` is true, this file has the lines of
+`log.arbo` two times:
+
+```
+if ${debug}
+	include log.arbo
+endif
+include log.arbo
+```
+
+The two `include` lines can also be in different files. Here, `blog.arbo`
+and `shop.arbo` include `log.arbo`, each one in an `if` of its own:
+
+```
+# blog.arbo
+if ${blog_log}
+	include log.arbo
+endif
+```
+
+```
+# shop.arbo
+if ${shop_log}
+	include log.arbo
+endif
+```
+
+A file that includes both has the lines of `log.arbo` two times when both
+conditions are true. Two `if`s are never the same one, also when they have
+the same expression.
+
+So write the `include` of a file that others include too without an `if`.
+Put the `if` around the lines that use it, or in the file, around its own
+lines.
+
+#### Files that need each other
+
+Here, the log needs the mail server, and the mail server has a log of its
+own:
+
+```
+# log.arbo
+include mail.arbo
+log {
+	file ${dir}/log.txt
+}
+```
+
+```
+# mail.arbo
+mail {
+	dir /srv/mail
+	include log.arbo
+}
+```
+
+This file has two logs. `log.file` is `/srv/log.txt`, and `mail.log.file`
+is `/srv/mail/log.txt`:
+
+```
+dir /srv
+include log.arbo
+```
+
+`log.arbo` is included in the block `mail` too, because this is another
+block. There, it includes `mail.arbo` again. A block is not put into itself,
+so this adds the other lines of `mail.arbo`, but not the block `mail`: there
+is no `mail.mail`.
+
 ### The tree
 
-All files that a program reads are one tree. Each level of a name is a
-node.
+A file and all files that it includes are one tree. Each level of a name
+is a node.
 
 - Lines with the same name are at the same node, also from different
   blocks and files.
 - A node can have values and other nodes under it: `log 1` and
   `log.level 3` give `log` both.
-- A node keeps all its values, in the order of the files and lines, each
-  with its file and line number.
+- A node keeps all its values, in the order of the lines, each with its
+  file and line number.
 
 ### Evaluation
 
@@ -813,13 +899,20 @@ cc -std=c99 -Ilibs -o prog prog.c libs/arbo/*.c \
 The unit tests are in `t/arbo.c`. The rules for the code are in
 [docs/coding.md](../../docs/coding.md).
 
-### Items and nodes
+### Three trees
 
-A `struct arbo` has the same data in two forms. The **items** are the
-lines, as they are in the files. The **nodes** are the names. For
-example, this file has two lines for one name:
+A program reads a file in three steps. Each step makes a tree:
+
+| Tree | Made by | Content |
+|---|---|---|
+| Items | `arbo_parse_file()`, `arbo_parse_text()` | The lines of one file, as they are written |
+| Nodes | `arbo_expand_items()` | The names with their lines, also the lines of the included files |
+| Final nodes | `arbo_eval_nodes()` | The names with the lines that count, and their words after the lookups |
+
+For example, this file has two lines for one name:
 
 ```
+debug 0
 # The log of the server.
 log {
 	level 1
@@ -830,63 +923,63 @@ endif
 ```
 
 ```text
-items                                nodes
+items                               nodes
 
-file        server.arbo              (root)
-  comment     The log of the server.   log        blocks: `log {`
-  block       log                        level    values: `level 1`
-    value       level 1                           `log.level 3`
+file        server.arbo             (root)
+  value       debug 0                 debug      values: `debug 0`
+  comment     The log of the ...      log        blocks: `log {`
+  block       log                       level    values: `level 1`
+    value       level 1                                  `log.level 3`
   if
-    branch      ${debug}
+    branch      ${debug}            final nodes
       value       log.level 3
+                                    (root)
+                                      debug      values: `debug 0`
+                                      log        blocks: `log {`
+                                        level    values: `level 1`
 ```
 
-- The items are the data. A node has no data of its own: its lists point
-  to the items. A change of an item updates the nodes in the same call.
-- `arbo_find(t.root, "log.level")` finds a node by its name, and
+- The trees have nothing in common. A change of the items does not change
+  the nodes: a program that needs them makes them again. Two calls with
+  the same items make two trees. Each tree can be freed when the program
+  does not need it, also before the other ones.
+- A program that only changes a file, for example to add a line, needs
+  only the items. An `include` is one item. arbo does not read its file for
+  the items.
+- `arbo_find(root, "log.level")` finds a node by its name, and
   `arbo_child(node, "level")` finds a node one level down. They return
   NULL when there is no such node.
-- A node exists when a line has its name, also in a false branch.
-- Each parse adds one file at the end of the tree. `arbo_last_file(&t)`
-  gives it.
-- Read the fields of the structs, but change them only with the
-  functions of arbo.
-- An item and a node stay at their addresses until they are removed.
-- A `struct arbo` with files must stay at its address too. Do not copy
-  it.
-- The first file gives the tree a new root. So read `t.root` again after
-  it.
+- A node exists when a line has its name, also in a false branch. A final
+  node exists when one of its lines counts, or a line of a node under it.
+- Read the fields of the structs, but change items only with the
+  functions of arbo. An item stays at its address until it is removed.
 
 | List | Loop | Count |
 |---|---|---|
-| The files of a tree | `ARBO_FOR_EACH_FILE(file, &t)` | `t.nr_files` |
 | The items in an item | `ARBO_FOR_EACH_ITEM(item, parent)` | `parent->nr_items` |
-| The value lines of a node | `ARBO_FOR_EACH_VALUE(item, node)` | `node->nr_values` |
-| The blocks of a node | `ARBO_FOR_EACH_BLOCK(item, node)` | `node->nr_blocks` |
+| The value lines of a node | `ARBO_FOR_EACH_VALUE(line, node)` | `node->nr_values` |
+| The blocks of a node | `ARBO_FOR_EACH_BLOCK(line, node)` | `node->nr_blocks` |
 | The nodes under a node | `ARBO_FOR_EACH_CHILD(child, node)` | `node->nr_children` |
 
-The body of a loop must not remove or move the current item. To do this,
-write a loop that reads `arbo_next(item)` first. The body of
-`ARBO_FOR_EACH_CHILD()` must not add, remove or move any item.
+The body of `ARBO_FOR_EACH_ITEM()` must not remove or move the current
+item. To do this, write a loop that reads `arbo_next(item)` first.
 
 ### Read the values
 
 | Function | Result |
 |---|---|
-| `arbo_eval_tree()` | A second tree, with all lines that count |
+| `arbo_eval_nodes()` | The final tree, with all lines that count |
 | `arbo_eval()` | The values of one node |
 | `arbo_eval_one()` | The value of a node that can have only one |
 
-- The second tree has no conditions, no lookups and no comments. Each
-  value line has its words in `line->words`, and `arbo_write()` gives
-  its text.
-- In the first tree, `line->words` is NULL when a word has a lookup. A
-  loop over the nodes of the first tree also finds the nodes of false
-  branches.
-- `arbo_eval()` tests only the conditions around the lines of its node.
-  It is for a program that needs a few names of a large file, or that
-  evaluates a node again with other values.
-- In one call, an `if` is tested only once.
+- The final tree has no conditions, no lookups and no comments. Each
+  value line has its words in `line->words`, and `arbo_write_nodes()`
+  gives the text of the tree.
+- In the node tree, `line->words` is NULL when a word has a lookup. A
+  loop over this tree also finds the nodes of false branches.
+- `arbo_eval()` tests only the conditions around the lines of its node,
+  each `if` once. It is for a program that needs a few names of a large
+  file, or that evaluates a node again with other values.
 - The node can be NULL. Then there are no values. So
   `arbo_eval(arbo_find(...), ...)` needs no check between the calls.
 
@@ -961,9 +1054,9 @@ site {
 `log` for one of the sites. It sets two fields of the context:
 
 ```c
-ctx.node = arbo_find(t.root, "log");
-ctx.parent = arbo_find(t.root, "site.blog");
-err = arbo_eval_one(arbo_find(t.root, "log.file"), &ctx, &words, NULL);
+ctx.node = arbo_find(nodes, "log");
+ctx.parent = arbo_find(nodes, "site.blog");
+err = arbo_eval_one(arbo_find(nodes, "log.file"), &ctx, &words, NULL);
 ```
 
 The value is `/srv/blog/log.txt`, as if the block `log` were in the block
@@ -979,13 +1072,12 @@ This code makes a new file:
 static const char *const port[] = { "8080" };
 static const char *const high[] = { "3" };
 static const char *const low[] = { "1" };
-struct arbo t = ARBO_INIT(t);
 struct arbo_item *file;
 struct arbo_item *block;
 struct arbo_item *branch;
 int err;
 
-if ((err = arbo_add_file(&t, "server.arbo", &file)) ||
+if ((err = arbo_new_items("server.arbo", &file)) ||
     (err = arbo_add_comment(file, NULL, "My web server.", NULL)) ||
     (err = arbo_add_value(file, NULL, "port", port, 1, NULL)) ||
     (err = arbo_add_block(file, NULL, "log", &block)) ||
@@ -1013,17 +1105,18 @@ log {
   before the item `before`, or to the end when `before` is NULL.
 - Names and expressions are written as in a file. A word is plain text:
   arbo writes the quotes that it needs, and `"${x}"` is not a lookup.
-- `arbo_parse_items()` adds lines of arbo text at a place. This is the
+- `arbo_add_items()` adds lines of arbo text at a place. This is the
   way to add a word with a lookup. `arbo_quote()` writes text in quotes
   for such a line and for an expression.
-- `arbo_move()` moves an item into a branch, out of a branch, or to
-  another place in its block. The names of its lines do not change, so
-  it cannot move an item into another block.
+- `arbo_add_include()` adds an `include` line. It does not make or read
+  the file.
+- `arbo_move()` moves an item to another place, also into another block
+  or into another file.
 - No function changes a name or the path of an `include`. Remove the
   item and add a new one.
 - An added line has the `lineno` 0. A message about it has only the name
   of the file.
-- On an error, the tree does not change. `ARBO_EINVAL` tells that an
+- On an error, the items do not change. `ARBO_EINVAL` tells that an
   argument is wrong, for example a name with a `-`.
 
 ### Write
@@ -1066,63 +1159,50 @@ site.blog {
 - A parse of the written text gives the same values, and a second write
   gives the same text.
 
+`arbo_write_nodes()` writes the text of a final tree. Each line has the
+whole name, as the last list in [The whole file](#the-whole-file). The
+lines are in the order of the nodes: all values of a name are next to each
+other.
+
 ### Included files
 
-The parse functions take a list of directories for `include`, with NULL
+`arbo_expand_items()` takes a list of directories for `include`, with NULL
 at the end. The list can also be NULL:
 
 ```c
 static const char *const dirs[] = { "/etc/server", "/usr/share/server",
 				    NULL };
 
-err = arbo_parse_file(&t, "server.arbo", dirs, &msg);
+err = arbo_expand_items(file, dirs, &nodes, &msg);
 ```
 
-An `include` is an item. It holds the file, and the file holds its
-lines:
-
-```text
-file        server.arbo
-  block       site.blog
-    include     site.arbo
-      file        site.arbo
-        value       index index.html
-        value       dir ${base}/www
-```
-
-- `line->file->name` and `line->lineno` are the place of a line. The
-  name of an included file is its path, so a program can open it.
-- This path has no `a/..`: when `shop/shop.arbo` includes
+- `line->file->name` and `line->lineno` are the place of a line. In an
+  included file, `line->file->from->name` and `line->file->lineno` are the
+  place of the `include` line.
+- The name of an included file is its path, so a program can open it.
+  This path has no `a/..`: when `shop/shop.arbo` includes
   `../base/base.arbo`, the name is `base/base.arbo`. But when `shop` is a
   symbolic link, this can be another file. Then the name stays
   `shop/../base/base.arbo`.
-- When two `include` lines name the same file, the tree has this file two
-  times. A change in one of them does not change the other one. So to
-  change a file that others include, parse only this file, and write it.
-- An `include` of a file that the line is in holds nothing: `arbo_first()`
-  returns NULL for it.
-- `t.files` has only the files that the program has parsed. An included
-  file is in its `include`.
-- `arbo_write()` writes the lines of one file. An `include` stays an
-  `include`. To write a change in an included file, call
-  `arbo_write_file()` with that file.
-- The lines of the second tree, from `arbo_eval_tree()`, are in their
-  files too, so they keep their places. But the text of this tree has
-  the lines of all files, without `include`.
-- `arbo_add_include()` adds an `include` line and a new file, for a
-  program that makes both.
+- One call reads each file one time, also when several files include it.
+- To change an included file, read this file with `arbo_parse_file()`,
+  change its items and write it.
+- A node tree has one first file. A program with two files makes a file
+  with two `include` lines, for example with `arbo_new_items()` and
+  `arbo_add_include()`. The file does not have to be on the disk.
 
-This function prints the names of all files that a file includes:
+An `include` is an item with one word, the path. This function prints the
+paths in a file:
 
 ```c
-static void print_files(const struct arbo_item *parent)
+static void print_includes(const struct arbo_item *parent)
 {
 	const struct arbo_item *item;
 
 	ARBO_FOR_EACH_ITEM(item, parent) {
-		if (item->kind == ARBO_FILE)
-			bazo_printf("%s\n", item->name);
-		print_files(item);
+		if (item->kind == ARBO_INCLUDE)
+			bazo_printf("%s\n", item->words[0]);
+		print_includes(item);
 	}
 }
 ```
@@ -1132,8 +1212,7 @@ static void print_files(const struct arbo_item *parent)
 `arbo_simplify()` is for a program that adds each line with a condition
 of its own. It joins `if` statements in a row that have the same
 expressions, and blocks in a row that have the same name. It also
-removes an `if` that is in a branch with the same expression. It changes
-one file, and not the files that it includes.
+removes an `if` that is in a branch with the same expression.
 
 An evaluation gives the same values before and after. This is true only
 when a name has the same value at every line of one block. A lookup
@@ -1165,7 +1244,8 @@ function must follow this rule.
   and a lookup function can return the code of a bazo function as it is.
 - `arbo_parse_file()` gives no message when it cannot read the file. The
   code tells the reason, for example `ARBO_ENOENT`. For an included file
-  that it cannot read, it gives `ARBO_EDATA` and a message.
+  that it cannot read, `arbo_expand_items()` gives `ARBO_EDATA` and a
+  message.
 - GCC and Clang warn when a caller ignores the result
   (`BAZO_MUST_CHECK`).
 
@@ -1174,10 +1254,13 @@ function must follow this rule.
 - 64 `if` statements can be inside each other, and 64 `(` and `!` in one
   expression (`ARBO_MAX_DEPTH`). An `if` around an `include` counts for the
   lines of its file too.
-- There is no limit for files that include files. arbo reads a file for
-  each `include`, so many files that include each other make a large tree.
-  When each of 10 files includes the 9 other files, arbo reads 986,410
-  files.
+- There is no limit for the size of a tree. Files that include each other
+  in `if`s or in blocks can make a very large one. When each of 8 files
+  includes the 7 other files, the tree has the lines of 8 files. With each
+  `include` in an `if`, it has the lines of 13,700 files, see
+  [The same file in two `if`s](#the-same-file-in-two-ifs). With the
+  `include` lines of each file in a block, it has the lines of 95,901 files,
+  see [Files that need each other](#files-that-need-each-other).
 - 100 lookups can wait for each other (`ARBO_MAX_LOOKUPS`). They need
   about 200 KB of stack, or up to 2 MB with many parentheses.
 - arbo keeps no lookup values. When each name uses the name before it
@@ -1189,16 +1272,20 @@ function must follow this rule.
 
 ### Speed
 
-A call that adds, moves or removes one line takes about one microsecond
-or less, also in the middle of a file with 1,000,000 lines. One case
-takes some milliseconds: a node has hundreds of thousands of lines, and
-the new line is far from all of them.
+- A call that adds, moves or removes one item takes less than one
+  microsecond, also in the middle of a file with 1,000,000 lines.
+- For a file with 1,000,000 lines, `arbo_parse_text()` takes about 110
+  ms, `arbo_expand_items()` 60 ms and `arbo_eval_nodes()` 120 ms, on a
+  laptop with an AMD Ryzen 7 PRO 6850U.
+- For 100 files with 4,000 lines, `arbo_expand_items()` takes about 2 ms,
+  with the time to read the files.
 
 ### Threads
 
-An evaluation and `arbo_write()` do not change the tree. So threads can
-use the same tree at the same time, each with its own context and
-output. All functions that parse, change or simplify do change the tree.
+`arbo_expand_items()`, an evaluation and the functions that write do not
+change the tree that they read. So threads can use the same tree at the
+same time, each with its own context and output. All functions that add,
+set, move, remove or simplify items change them.
 
 ## Grammar
 
@@ -1283,28 +1370,29 @@ item       ::= value-line text-line*
 
 See `arbo.h`:
 
-- Tree: `struct arbo`, `struct arbo_item`, `struct arbo_node`,
-  `enum arbo_kind`, `ARBO_INIT()`, `arbo_init()`, `arbo_release()`
-- Parse: `arbo_parse()`, `arbo_parse_file()`, `arbo_parse_items()`
-- Find a node: `arbo_find()`, `arbo_child()`, `arbo_path()`
-- Loops: `ARBO_FOR_EACH_FILE()`, `ARBO_FOR_EACH_ITEM()`,
-  `ARBO_FOR_EACH_VALUE()`, `ARBO_FOR_EACH_BLOCK()`,
-  `ARBO_FOR_EACH_CHILD()`
-- One item: `arbo_first_file()`, `arbo_last_file()`, `arbo_first()`,
-  `arbo_last()`, `arbo_next()`, `arbo_prev()`
-- Evaluate: `arbo_eval_tree()`, `arbo_eval()`, `arbo_eval_one()`,
+- Items: `struct arbo_item`, `enum arbo_kind`, `arbo_parse_text()`,
+  `arbo_parse_file()`, `arbo_new_items()`, `arbo_free_items()`,
+  `ARBO_FOR_EACH_ITEM()`, `arbo_first()`, `arbo_last()`, `arbo_next()`,
+  `arbo_prev()`
+- Nodes: `struct arbo_node`, `struct arbo_line`, `struct arbo_file`,
+  `arbo_expand_items()`, `arbo_free_nodes()`, `arbo_find()`,
+  `arbo_child()`, `arbo_path()`, `ARBO_FOR_EACH_VALUE()`,
+  `ARBO_FOR_EACH_BLOCK()`, `ARBO_FOR_EACH_CHILD()`
+- Evaluate: `arbo_eval_nodes()`, `arbo_eval()`, `arbo_eval_one()`,
   `struct arbo_values`, `struct arbo_value`, `ARBO_VALUES_INIT`,
   `arbo_values_init()`, `arbo_values_release()`
 - Lookups: `struct arbo_ctx`, `ARBO_CTX_INIT()`, `arbo_ctx_init()`,
   `arbo_lookup_fn`, `enum arbo_use`, `arbo_lookup()`,
   `arbo_lookup_default()`, `arbo_error()`
-- Add: `arbo_add_file()`, `arbo_add_value()`, `arbo_add_text()`,
+- Add items: `arbo_add_items()`, `arbo_add_value()`, `arbo_add_text()`,
   `arbo_add_block()`, `arbo_add_if()`, `arbo_add_elif()`,
   `arbo_add_else()`, `arbo_add_include()`, `arbo_add_comment()`,
   `arbo_add_blank()`
-- Change: `arbo_set_words()`, `arbo_set_expr()`, `arbo_set_comment()`,
-  `arbo_move()`, `arbo_remove()`, `arbo_simplify()`
-- Write: `arbo_write()`, `arbo_write_file()`, `arbo_quote()`
+- Change items: `arbo_set_words()`, `arbo_set_expr()`,
+  `arbo_set_comment()`, `arbo_move()`, `arbo_remove()`,
+  `arbo_simplify()`
+- Write: `arbo_write()`, `arbo_write_file()`, `arbo_write_nodes()`,
+  `arbo_quote()`
 - Errors: `enum arbo_error`, `arbo_strerror()`
 - Limits: `ARBO_MAX_DEPTH`, `ARBO_MAX_LOOKUPS`
 

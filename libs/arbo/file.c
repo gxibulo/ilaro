@@ -20,21 +20,14 @@ static int path_from(const char *dir, size_t len, const char *path,
 	return 0;
 }
 
-int arbo_include_name(const struct arbo_item *file, const char *path,
-		      struct bazo_sbuf *name)
-{
-	return path_from(file->name, bazo_path_dir_len(file->name), path,
-			 name);
-}
-
-int arbo_include_find(const struct arbo_item *file, const char *path,
+int arbo_include_find(const char *file, const char *path,
 		      const char *const *dirs, struct bazo_sbuf *name,
 		      struct bazo_sbuf *id)
 {
 	int err;
 
 	bazo_sbuf_setlen(id, 0);
-	err = arbo_include_name(file, path, name);
+	err = path_from(file, bazo_path_dir_len(file), path, name);
 	if (!err)
 		err = bazo_file_id(name->buf, id);
 	/* The next directory, when this one does not have the file. */
@@ -71,15 +64,15 @@ int arbo_include_shorten(struct bazo_sbuf *name, const char *id)
 	return err == ARBO_ENOMEM ? err : 0;
 }
 
-int arbo_parse_file(struct arbo *t, const char *path,
-		    const char *const *dirs, struct bazo_sbuf *msg)
+int arbo_parse_file(const char *path, struct arbo_item **out,
+		    struct bazo_sbuf *msg)
 {
 	struct bazo_sbuf sb = BAZO_SBUF_INIT;
 	int err;
 
 	err = bazo_read_file(path, &sb);
 	if (!err)
-		err = arbo_parse(t, path, sb.buf, sb.len, dirs, msg);
+		err = arbo_parse_text(path, sb.buf, sb.len, out, msg);
 	bazo_sbuf_release(&sb);
 	return err;
 }

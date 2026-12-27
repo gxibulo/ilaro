@@ -5,20 +5,6 @@
 #include "arbo/arbo.h"
 #include "arbo/internal.h"
 #include "bazo/alloc/alloc.h"
-#include "bazo/sbuf/sbuf.h"
-
-int arbo_add_file(struct arbo *t, const char *name, struct arbo_item **out)
-{
-	struct arbo_item *file;
-	int err;
-
-	err = arbo_file_add(t, name, &file);
-	if (err)
-		return err;
-	if (out)
-		*out = file;
-	return 0;
-}
 
 /* Add a value or a block with a name, as it is written in a file. */
 static int add_named(struct arbo_item *parent, struct arbo_item *before,
@@ -211,24 +197,22 @@ int arbo_add_else(struct arbo_item *cond, struct arbo_item **out)
 int arbo_add_include(struct arbo_item *parent, struct arbo_item *before,
 		     const char *path, struct arbo_item **out)
 {
-	struct bazo_sbuf name = BAZO_SBUF_INIT;
-	struct arbo_piece piece;
+	struct arbo_piece piece = { path, strlen(path), ARBO_PIECE_WORD };
 	struct arbo_item *it;
 	int err;
 
 	if (!arbo_place_ok(parent, before) || !*path)
 		return ARBO_EINVAL;
-	piece.s = path;
-	piece.len = strlen(path);
-	piece.flags = ARBO_PIECE_WORD;
-	err = arbo_include_name(parent->file, path, &name);
-	if (!err)
-		err = arbo_include_add(parent, before, &piece, name.buf, &it);
-	bazo_sbuf_release(&name);
+	err = arbo_item_add(parent, before, ARBO_INCLUDE, NULL, 0, &it);
 	if (err)
 		return err;
+	err = arbo_item_set_pieces(it, &piece, 1);
+	if (err) {
+		arbo_item_remove(it);
+		return err;
+	}
 	if (out)
-		*out = arbo_first(it);
+		*out = it;
 	return 0;
 }
 
@@ -342,15 +326,10 @@ int arbo_move(struct arbo_item *item, struct arbo_item *parent,
 	      struct arbo_item *before)
 {
 	const struct arbo_item *up;
-	const struct arbo_node *base;
 	size_t depth = 0;
 
 	if (!item || item->kind == ARBO_FILE || item->kind == ARBO_BRANCH ||
 	    !arbo_place_ok(parent, before))
-		return ARBO_EINVAL;
-	/* The lines keep their nodes: the names start from the same node. */
-	base = parent->kind == ARBO_BLOCK ? parent->node : parent->block;
-	if (base != item->block)
 		return ARBO_EINVAL;
 	for (up = parent; up; up = up->parent) {
 		if (up == item)
@@ -364,26 +343,12 @@ int arbo_move(struct arbo_item *item, struct arbo_item *parent,
 	return 0;
 }
 
-int arbo_remove(struct arbo *t, struct arbo_item *item)
+int arbo_remove(struct arbo_item *item)
 {
-	const struct arbo_node *node;
-
-	if (!item)
-		return ARBO_EINVAL;
-	/* The nodes around an item lead to the root of its tree. */
-	for (node = item->block; node->parent; node = node->parent)
-		;
-	if (node != t->root)
-		return ARBO_EINVAL;
-	/* The file of an include goes only with its include. */
-	if (item->kind == ARBO_FILE && item->parent)
-		return ARBO_EINVAL;
 	/* An `if` statement always has its `if` line. */
-	if (item->kind == ARBO_BRANCH && !arbo_prev(item))
+	if (!item || item->kind == ARBO_FILE ||
+	    (item->kind == ARBO_BRANCH && !arbo_prev(item)))
 		return ARBO_EINVAL;
-	if (item->kind == ARBO_FILE)
-		arbo_file_remove(t, item);
-	else
-		arbo_item_remove(item);
+	arbo_item_remove(item);
 	return 0;
 }

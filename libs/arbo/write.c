@@ -3,6 +3,7 @@
 
 #include "arbo/arbo.h"
 #include "arbo/internal.h"
+#include "bazo/list/list.h"
 #include "bazo/sbuf/sbuf.h"
 
 /* Write one tab for each block and each branch around a line. */
@@ -170,14 +171,13 @@ static int put_word(struct bazo_sbuf *sb, const struct arbo_piece *pc,
  * lines, or when its one word has a newline. A text line cannot end with
  * a carriage return, so such a word is written in quotes.
  */
-static int has_text_lines(const struct arbo_item *it)
+static int has_text_lines(const struct arbo_piece *pc, size_t nr, int is_text)
 {
-	const struct arbo_piece *pc = it->pieces;
 	size_t i;
 
-	if (it->nr_pieces != 1 || (pc->flags & ARBO_PIECE_LOOKUP))
+	if (nr != 1 || (pc->flags & ARBO_PIECE_LOOKUP))
 		return 0;
-	if (!it->is_text && !memchr(pc->s, '\n', pc->len))
+	if (!is_text && !memchr(pc->s, '\n', pc->len))
 		return 0;
 	for (i = 0; i < pc->len; i++)
 		if (pc->s[i] == '\r' &&
@@ -210,46 +210,49 @@ static int put_text(struct bazo_sbuf *sb, const struct arbo_piece *pc,
 }
 
 /*
- * Is the value the one word `{`? Then the word needs quotes: `name {` is
- * the start of a block.
+ * Write a value line, with its text lines. When its one word is `{`, the
+ * word needs quotes: `name {` is the start of a block.
  */
-static int is_brace(const struct arbo_item *it)
-{
-	const struct arbo_piece *pc = it->pieces;
-
-	/* The name of a lookup has no `{`, so the piece is text. */
-	return it->nr_pieces == 1 && pc->len == 1 && pc->s[0] == '{';
-}
-
-/* Write a value line, with its text lines. */
-static int put_value(struct bazo_sbuf *sb, const struct arbo_item *it,
+static int put_value(struct bazo_sbuf *sb, const char *name,
+		     const struct arbo_piece *pc, size_t nr, int is_text,
 		     size_t depth)
 {
-	const struct arbo_piece *pc = it->pieces;
-	int quotes = is_brace(it);
+	/* The name of a lookup has no `{`, so the piece is text. */
+	int quotes = nr == 1 && pc->len == 1 && pc->s[0] == '{';
 	size_t i;
 	size_t n;
 	int err;
 
-	err = bazo_sbuf_addstr(sb, it->name);
-	if (err)
+	if ((err = put_indent(sb, depth)) ||
+	    (err = bazo_sbuf_addstr(sb, name)))
 		return err;
-	if (has_text_lines(it)) {
+	if (has_text_lines(pc, nr, is_text)) {
 		err = bazo_sbuf_addch(sb, '\n');
 		if (!err)
 			err = put_text(sb, pc, depth + 1);
 		return err;
 	}
-	for (i = 0; i < it->nr_pieces; i += n) {
+	for (i = 0; i < nr; i += n) {
 		/* The n pieces of one word. */
-		for (n = 1; i + n < it->nr_pieces &&
-			    !(pc[i + n].flags & ARBO_PIECE_WORD); n++)
+		for (n = 1; i + n < nr && !(pc[i + n].flags & ARBO_PIECE_WORD);
+		     n++)
 			;
 		if ((err = bazo_sbuf_addch(sb, ' ')) ||
 		    (err = put_word(sb, pc + i, n, quotes)))
 			return err;
 	}
 	return bazo_sbuf_addch(sb, '\n');
+}
+
+/* Write the first line of a block. */
+static int put_block(struct bazo_sbuf *sb, const char *name, size_t depth)
+{
+	int err;
+
+	if ((err = put_indent(sb, depth)) ||
+	    (err = bazo_sbuf_addstr(sb, name)))
+		return err;
+	return bazo_sbuf_addstr(sb, " {\n");
 }
 
 /*
@@ -268,23 +271,12 @@ static int is_shown(const struct arbo_item *it)
 	return 0;
 }
 
-/*
- * Is it an include of an evaluated tree? It has no path. The lines of its
- * file are written in its place.
- */
-static int is_inline(const struct arbo_item *it)
-{
-	return it->kind == ARBO_INCLUDE && !it->nr_pieces;
-}
-
 /* Write the first line of an item: all its lines, when it holds no items. */
 static int put_open(struct bazo_sbuf *sb, const struct arbo_item *it,
 		    const struct arbo_item *top, size_t depth)
 {
 	int err;
 
-	if (is_inline(it))
-		return 0;
 	switch (it->kind) {
 	case ARBO_FILE:
 	case ARBO_IF:
@@ -293,6 +285,11 @@ static int put_open(struct bazo_sbuf *sb, const struct arbo_item *it,
 		if (it != top && !is_shown(it))
 			return 0;
 		return bazo_sbuf_addch(sb, '\n');
+	case ARBO_VALUE:
+		return put_value(sb, it->name, it->pieces, it->nr_pieces,
+				 it->is_text, depth);
+	case ARBO_BLOCK:
+		return put_block(sb, it->name, depth);
 	default:
 		break;
 	}
@@ -300,18 +297,11 @@ static int put_open(struct bazo_sbuf *sb, const struct arbo_item *it,
 	if (err)
 		return err;
 	switch (it->kind) {
-	case ARBO_VALUE:
-		return put_value(sb, it, depth);
 	case ARBO_COMMENT:
 		return put_comment(sb, it);
 	case ARBO_INCLUDE:
 		if ((err = bazo_sbuf_addstr(sb, "include ")) ||
 		    (err = put_word(sb, it->pieces, it->nr_pieces, 0)))
-			return err;
-		break;
-	case ARBO_BLOCK:
-		if ((err = bazo_sbuf_addstr(sb, it->name)) ||
-		    (err = bazo_sbuf_addstr(sb, " {")))
 			return err;
 		break;
 	default:
@@ -362,7 +352,7 @@ int arbo_write(const struct arbo_item *item, struct bazo_sbuf *sb)
 	while (!err) {
 		if (down) {
 			err = put_open(sb, it, item, depth);
-			x = is_inline(it) ? arbo_first(it) : arbo_first_own(it);
+			x = arbo_first(it);
 			if (!err && x) {
 				depth += (size_t)is_deeper(it);
 				it = x;
@@ -384,5 +374,59 @@ int arbo_write(const struct arbo_item *item, struct bazo_sbuf *sb)
 	}
 	if (err)
 		bazo_sbuf_setlen(sb, len);
+	return err;
+}
+
+/* Write the lines of one node, each one with the whole path of the node. */
+static int put_node(struct bazo_sbuf *sb, const struct arbo_node *node,
+		    struct bazo_sbuf *path)
+{
+	const struct arbo_line *line;
+	int err;
+
+	bazo_sbuf_setlen(path, 0);
+	err = arbo_path(node, path);
+	if (err)
+		return err;
+	ARBO_FOR_EACH_VALUE(line, node) {
+		if (line->branch)
+			return ARBO_EINVAL;
+		err = put_value(sb, path->buf, line->pieces, line->nr_pieces,
+				line->is_text, 0);
+		if (err)
+			return err;
+	}
+	ARBO_FOR_EACH_BLOCK(line, node)
+		if (line->branch)
+			return ARBO_EINVAL;
+	/* A block without lines. */
+	if (!node->nr_blocks || node->nr_children)
+		return 0;
+	err = put_block(sb, path->buf, 0);
+	return err ? err : bazo_sbuf_addstr(sb, "}\n");
+}
+
+int arbo_write_nodes(const struct arbo_node *top, struct bazo_sbuf *sb)
+{
+	struct bazo_sbuf path = BAZO_SBUF_INIT;
+	const struct arbo_node *node = top;
+	const struct arbo_node *x;
+	size_t len = sb->len;
+	int err = 0;
+
+	while (node && !(err = put_node(sb, node, &path))) {
+		x = BAZO_LIST_FIRST_ENTRY(&node->children, struct arbo_node,
+					  link);
+		while (!x && node != top) {
+			x = BAZO_LIST_NEXT_ENTRY(node, &node->parent->children,
+						 struct arbo_node, link);
+			if (!x)
+				node = node->parent;
+		}
+		node = x;
+	}
+	if (err)
+		bazo_sbuf_setlen(sb, len);
+	bazo_sbuf_release(&path);
 	return err;
 }
