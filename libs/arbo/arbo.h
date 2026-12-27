@@ -370,6 +370,8 @@ static inline struct arbo_item *arbo_prev(const struct arbo_item *item)
  * @name: Name of the file, for the messages. The items have a copy.
  * @buf:  The text. It may be NULL when @len is 0.
  * @len:  Number of bytes in @buf.
+ * @node: Path of a node, as "site.blog": the result has only the lines in
+ *        this node, as if they were the whole file. NULL for all lines.
  * @out:  Set to the file: the top item. Free it with arbo_free_items().
  * @msg:  Gets "name:line: message" at its end when the result is
  *        ARBO_EDATA. It may be NULL.
@@ -378,15 +380,21 @@ static inline struct arbo_item *arbo_prev(const struct arbo_item *item)
  * It does not test conditions, does not look up names and does not read the
  * file of an `include`.
  *
+ * The lines in a node are the lines in all its blocks, and also a line such
+ * as `site.blog.dir /srv`, which gets the name `dir`. The `if` statements
+ * around them stay. The result has no items when the text has no such line.
+ * To change a file, parse it with NULL: the result has no other lines.
+ *
  * Return: 0, ARBO_EDATA for an error in the text, or ARBO_ENOMEM.
  */
 int arbo_parse_text(const char *name, const char *buf, size_t len,
-		    struct arbo_item **out, struct bazo_sbuf *msg)
-	BAZO_MUST_CHECK;
+		    const char *node, struct arbo_item **out,
+		    struct bazo_sbuf *msg) BAZO_MUST_CHECK;
 
 /**
  * arbo_parse_file() - Read an arbo file and parse it into items.
  * @path: Path of the file. It is also the name of the file.
+ * @node: Path of a node, or NULL for all lines, as in arbo_parse_text().
  * @out:  Set to the file, as in arbo_parse_text().
  * @msg:  Gets the message when the result is ARBO_EDATA, as in
  *        arbo_parse_text(). It may be NULL.
@@ -394,8 +402,9 @@ int arbo_parse_text(const char *name, const char *buf, size_t len,
  * Return: 0, ARBO_EDATA or ARBO_ENOMEM as in arbo_parse_text(), or the code
  * of the error when the file cannot be read, for example ARBO_ENOENT.
  */
-int arbo_parse_file(const char *path, struct arbo_item **out,
-		    struct bazo_sbuf *msg) BAZO_MUST_CHECK;
+int arbo_parse_file(const char *path, const char *node,
+		    struct arbo_item **out, struct bazo_sbuf *msg)
+	BAZO_MUST_CHECK;
 
 /**
  * arbo_new_items() - Make a file without lines.

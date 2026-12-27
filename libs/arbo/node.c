@@ -346,7 +346,7 @@ static int read_source(struct build *b, const struct arbo_item *it,
 	struct arbo_item *items;
 	int err;
 
-	err = arbo_parse_file(name, &items, b->msg);
+	err = arbo_parse_file(name, NULL, &items, b->msg);
 	if (!err) {
 		*src = add_source(b, id, name, items);
 		return *src ? 0 : ARBO_ENOMEM;

@@ -430,6 +430,16 @@ typedef int arbo_same_fn(const struct arbo_item *prev,
 			 const struct arbo_item *item);
 
 /**
+ * arbo_items_pick() - Keep only the lines of a node.
+ * @parent: The item with the lines: a file, a block or a branch.
+ * @node:   Path of the node from @parent, as "site.blog".
+ *
+ * The lines in a block of the node take the place of the block. The other
+ * lines go away. An `if` statement stays when it still has a line.
+ */
+void arbo_items_pick(struct arbo_item *parent, const char *node);
+
+/**
  * arbo_items_merge() - Join items of a list with the item before them.
  * @parent: A file, a block or a branch.
  * @same:   Called for each two items in a row that can be joined.

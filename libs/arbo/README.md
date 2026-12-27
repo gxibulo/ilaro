@@ -358,7 +358,7 @@ int bazo_main(int argc, char **argv)
 
 	if (argc != 2)
 		bazo_die("usage: %s FILE", argv[0]);
-	err = arbo_parse_file(argv[1], &file, &msg);
+	err = arbo_parse_file(argv[1], NULL, &file, &msg);
 	if (!err)
 		err = arbo_expand_items(file, NULL, &nodes, &msg);
 	if (!err)
@@ -393,7 +393,9 @@ blog: /srv/blog
 shop: /srv/shop
 ```
 
-1. `arbo_parse_file()` reads the file and parses its lines.
+1. `arbo_parse_file()` reads the file and parses its lines. The NULL means
+   all lines, see
+   [One file for several programs](#one-file-for-several-programs).
 2. `arbo_expand_items()` puts the lines of the included files in their
    places, and makes a tree of the names in all lines. The NULL is for a
    list of directories, see [Included files](#included-files).
@@ -438,7 +440,7 @@ static const char *const address[] = { "10.0.0.3" };
 struct arbo_item *file;
 int err;
 
-if ((err = arbo_parse_file("server.arbo", &file, NULL)) ||
+if ((err = arbo_parse_file("server.arbo", NULL, &file, NULL)) ||
     (err = arbo_add_value(file, NULL, "allow", address, 1, NULL)) ||
     (err = arbo_write_file(file, "server.arbo")))
 	bazo_die("server.arbo: %s", arbo_strerror(err));
@@ -963,6 +965,52 @@ file        server.arbo             (root)
 
 The body of `ARBO_FOR_EACH_ITEM()` must not remove or move the current
 item. To do this, write a loop that reads `arbo_next(item)` first.
+
+### One file for several programs
+
+Several programs can have their lines in one file, each program in its
+own block:
+
+```
+web {
+	port 8080
+	log.file /var/log/web.log
+}
+backup {
+	base /srv
+	dir ${base}/blog
+	dir ${base}/shop
+}
+```
+
+The second argument of `arbo_parse_file()` is the path of a node. The
+backup program reads only the lines in `backup`:
+
+```c
+err = arbo_parse_file("host.arbo", "backup", &file, &msg);
+```
+
+It gets these lines, as if they were the whole file:
+
+```
+base /srv
+dir ${base}/blog
+dir ${base}/shop
+```
+
+- The path can have more levels, as `host.backup`.
+- The lines come from all blocks of the node, and also from a line such as
+  `backup.dir /srv/mail`. The `if`s around them stay.
+- All other lines are not there. So a lookup does not find a name outside
+  of the node, `${.base}` is the name in the node, and arbo does not read
+  a file that only another program includes.
+- arbo checks the syntax of all lines of the file, also of the lines of
+  the other programs.
+- arbo does not look for the node in the included files. When the file
+  itself does not have it, the result is a file without items, and no
+  error.
+- To change the file, read all its lines, with NULL. When a program
+  writes only the lines of its node, the file loses all other lines.
 
 ### Read the values
 

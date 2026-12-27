@@ -150,6 +150,19 @@ static void take_items(struct arbo_item *to, struct arbo_item *from)
 	from->nr_items = 0;
 }
 
+/* Put the items in `from` in the place of `it`. It is `it`, or in it. */
+static void replace_item(struct arbo_item *it, struct arbo_item *from)
+{
+	struct arbo_item *x;
+
+	ARBO_FOR_EACH_ITEM(x, from)
+		x->parent = it->parent;
+	it->parent->nr_items += from->nr_items;
+	bazo_list_splice_tail(&from->items, &it->link);
+	from->nr_items = 0;
+	arbo_item_remove(it);
+}
+
 /* Does an `if` statement give its place to its lines? */
 static int is_picked(const struct arbo_item *it, arbo_pick_fn *pick)
 {
@@ -161,7 +174,6 @@ void arbo_items_expand(struct arbo_item *parent, arbo_pick_fn *pick)
 	struct arbo_item *it;
 	struct arbo_item *next;
 	struct arbo_item *branch;
-	struct arbo_item *x;
 
 	for (it = arbo_first(parent); it; it = next) {
 		next = arbo_next(it);
@@ -169,15 +181,86 @@ void arbo_items_expand(struct arbo_item *parent, arbo_pick_fn *pick)
 			continue;
 		/* The lines of the branch take the place of the statement. */
 		branch = arbo_first(it);
-		ARBO_FOR_EACH_ITEM(x, branch)
-			x->parent = parent;
 		/* The statements among them are checked too. */
 		if (branch->nr_items)
 			next = arbo_first(branch);
-		parent->nr_items += branch->nr_items;
-		bazo_list_splice_tail(&branch->items, &it->link);
-		remove_item(it);
-		free_items(it);
+		replace_item(it, branch);
+	}
+}
+
+/*
+ * The part of a name after the path of a node: "dir" for `site.blog.dir`
+ * and `site.blog`. It is "" when the two are the same, and NULL when the
+ * name is not in the node. `site.` is not a name.
+ */
+static const char *name_in(const char *name, const char *node)
+{
+	size_t len = strlen(node);
+
+	if (strncmp(name, node, len))
+		return NULL;
+	if (!name[len])
+		return name + len;
+	return name[len] == '.' && name[len + 1] ? name + len + 1 : NULL;
+}
+
+/* Number of levels in a name. */
+static size_t count_levels(const char *name)
+{
+	size_t nr = 1;
+
+	for (; *name; name++)
+		if (*name == '.')
+			nr++;
+	return nr;
+}
+
+/* Keep only the lines of a node in a value or a block. */
+static void pick_named(struct arbo_item *it, const char *node)
+{
+	const char *name = name_in(it->name, node);
+	const char *path = name_in(node, it->name);
+
+	if (name && *name) {
+		/* It is in the node. Its name starts there now. */
+		it->name = name;
+		it->nr_levels -= count_levels(node);
+	} else if (path && it->kind == ARBO_BLOCK) {
+		/* A block of the node, or a block around it. */
+		if (*path)
+			arbo_items_pick(it, path);
+		replace_item(it, it);
+	} else {
+		arbo_item_remove(it);
+	}
+}
+
+/*
+ * An `if` in an `if` has a limit, and each block takes a level of the path.
+ * So the calls have a limit too.
+ */
+void arbo_items_pick(struct arbo_item *parent, const char *node)
+{
+	struct arbo_item *branch;
+	struct arbo_item *next;
+	struct arbo_item *it;
+	size_t nr;
+
+	for (it = arbo_first(parent); it; it = next) {
+		next = arbo_next(it);
+		if (it->kind == ARBO_VALUE || it->kind == ARBO_BLOCK) {
+			pick_named(it, node);
+			continue;
+		}
+		nr = 0;
+		if (it->kind == ARBO_IF) {
+			ARBO_FOR_EACH_ITEM(branch, it) {
+				arbo_items_pick(branch, node);
+				nr += branch->nr_items;
+			}
+		}
+		if (!nr)
+			arbo_item_remove(it);
 	}
 }
 

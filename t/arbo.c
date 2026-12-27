@@ -170,22 +170,30 @@ static int add_nodes(struct tree *t, int err, const char *const *dirs,
 static int parse_in(struct tree *t, const char *name, const char *buf,
 		    size_t len, const char *const *dirs, struct bazo_sbuf *msg)
 {
-	return add_nodes(t, arbo_parse_text(name, buf, len, &t->items, msg),
-			 dirs, msg);
+	return add_nodes(t, arbo_parse_text(name, buf, len, NULL, &t->items,
+					    msg), dirs, msg);
 }
 
 /* Read a file and parse it. The tree is empty before. */
 static int parse_file(struct tree *t, const char *path,
 		      const char *const *dirs, struct bazo_sbuf *msg)
 {
-	return add_nodes(t, arbo_parse_file(path, &t->items, msg), dirs, msg);
+	return add_nodes(t, arbo_parse_file(path, NULL, &t->items, msg), dirs,
+			 msg);
+}
+
+/* Parse only the lines in a node of a text, as the file "f". */
+static int scan_node(const char *text, const char *node, struct arbo_item **out,
+		     struct bazo_sbuf *msg)
+{
+	return arbo_parse_text("f", text, strlen(text), node, out, msg);
 }
 
 /* Parse text as the file `name`, only into items. */
 static int scan(const char *name, const char *text, struct arbo_item **out,
 		struct bazo_sbuf *msg)
 {
-	return arbo_parse_text(name, text, strlen(text), out, msg);
+	return arbo_parse_text(name, text, strlen(text), NULL, out, msg);
 }
 
 /* Parse text as the file `name`. */
@@ -5131,6 +5139,108 @@ static void include_depth(void)
 	bazo_sbuf_release(&text);
 }
 
+/* Is `want` the text of the lines in a node of a text? */
+static int picks(const char *text, const char *node, const char *want)
+{
+	struct tree t = TREE_INIT;
+	int ok;
+
+	ok = !scan_node(text, node, &t.items, NULL) && writes(t.items, want) &&
+	     nodes(&t) && sound(&t);
+	release(&t);
+	return ok;
+}
+
+/* A program reads only the lines in one node of a file. */
+static void one_node(void)
+{
+	static const char text[] =
+		"port 1\n"
+		"a {\n"
+		"\tx 1\n"
+		"\t# in a\n"
+		"\tif ${x}\n"
+		"\t\ty 2\n"
+		"\tendif\n"
+		"}\n"
+		"# not in a\n"
+		"a 3\n"
+		"if ${port}\n"
+		"\tport 4\n"
+		"\ta.x 5\n"
+		"elif ${x}\n"
+		"\tport 6\n"
+		"else\n"
+		"\ta {\n"
+		"\t\tb.c {\n"
+		"\t\t\td 7\n"
+		"\t\t}\n"
+		"\t}\n"
+		"endif\n"
+		"\n"
+		"a.b {\n"
+		"\tc.d 8\n"
+		"\te 9\n"
+		"}\n"
+		"if 1\n"
+		"\tab.x 10\n"
+		"endif\n"
+		"a.b.c.d 11\n";
+	static const char *const none[] = { "port", "b", "a.b.e", "a.x", "a.",
+					    ".a", "", "a.b.c.d.e", NULL };
+	static const char *const files[] = {
+		D "f.arbo", "a {\n\tinclude x.arbo\n\ty ${x} ${.x}\n}\n"
+			    "b {\n\tinclude none.arbo\n}\n"
+			    "x 2\n",
+		D "x.arbo", "x 1\na.x 3\n",
+		NULL
+	};
+	struct tree t = TREE_INIT;
+	struct bazo_sbuf msg = BAZO_SBUF_INIT;
+	struct arbo_ctx ctx = ARBO_CTX_INIT(NULL, NULL, &msg);
+	struct arbo_node *out = NULL;
+	size_t i;
+
+	check(picks(text, NULL, text));
+	check(picks(text, "a", "x 1\n# in a\nif ${x}\n\ty 2\nendif\n"
+			       "if ${port}\n\tx 5\nelif ${x}\nelse\n"
+			       "\tb.c {\n\t\td 7\n\t}\nendif\n"
+			       "b {\n\tc.d 8\n\te 9\n}\nb.c.d 11\n"));
+	check(picks(text, "a.b", "if ${port}\nelif ${x}\nelse\n"
+				 "\tc {\n\t\td 7\n\t}\nendif\n"
+				 "c.d 8\ne 9\nc.d 11\n"));
+	check(picks(text, "a.b.c", "if ${port}\nelif ${x}\nelse\n"
+				   "\td 7\nendif\nd 8\nd 11\n"));
+	check(picks(text, "ab", "if 1\n\tx 10\nendif\n"));
+	for (i = 0; none[i]; i++)
+		check(picks(text, none[i], ""));
+
+	/* The lines keep their numbers, and other names are not known. */
+	check(!scan_node("x 1\na.b {\n\ty 1\n\tz ${x}\n}\n", "a", &t.items,
+			 &msg));
+	check(it_at(t.items, 0)->nr_levels == 1 &&
+	      it_at(it_at(t.items, 0), 1)->lineno == 4 &&
+	      arbo_eval_nodes(nodes(&t), &ctx, &out) == ARBO_EDATA && !out &&
+	      said(&msg, "f:4: unknown name 'x'"));
+	release(&t);
+
+	/* The syntax of all lines is checked. */
+	bazo_sbuf_setlen(&msg, 0);
+	check(scan_node("a {\n\tx 1\n}\nb {\n", "a", &t.items, &msg) ==
+	      ARBO_EDATA && !t.items && said(&msg, "f:4: '{' without '}'"));
+
+	/* Only the files in the node are read. They have all their lines. */
+	put(files);
+	bazo_sbuf_setlen(&msg, 0);
+	check(!arbo_parse_file(D "f.arbo", "a", &t.items, &msg) &&
+	      !arbo_eval_nodes(nodes(&t), &ctx, &out) &&
+	      prints(out, "x 1\na.x 3\ny 1 1\n") && said(&msg, ""));
+	arbo_free_nodes(out);
+	release(&t);
+	drop(files);
+	bazo_sbuf_release(&msg);
+}
+
 /*
  * Parse the text as a file next to the files of the test, and evaluate it.
  * Is `want` the text of the result, or the message of the error?
@@ -5185,9 +5295,10 @@ static void include(void)
 
 	/* For the items, no other file is read. */
 	put(files);
-	check(arbo_parse_file(D "none.arbo", &f, &msg) == ARBO_ENOENT && !f &&
-	      !msg.len);
-	check(!arbo_parse_file(D "main.arbo", &f, &msg) && said(&msg, ""));
+	check(arbo_parse_file(D "none.arbo", NULL, &f, &msg) == ARBO_ENOENT &&
+	      !f && !msg.len);
+	check(!arbo_parse_file(D "main.arbo", NULL, &f, &msg) &&
+	      said(&msg, ""));
 	it = it_at(it_at(f, 1), 0);
 	check(it->kind == ARBO_INCLUDE && it->nr_words == 1 &&
 	      !strcmp(it->words[0], "parts/site.arbo") && it->lineno == 3 &&
@@ -5563,7 +5674,7 @@ static void include_edit(void)
 	check(!parse_file(&t, D "main.arbo", NULL, NULL));
 	check(same(&t, "a.v=[1]\nb.v=[1]\n"));
 	/* An included file is changed on its own. */
-	check(!arbo_parse_file(D "x.arbo", &x, NULL) &&
+	check(!arbo_parse_file(D "x.arbo", NULL, &x, NULL) &&
 	      !add_lines(x, NULL, "w 3\n", NULL) &&
 	      !arbo_write_file(x, x->name));
 	arbo_free_items(x);
@@ -5679,7 +5790,7 @@ static void expand(struct expand *e, const struct arbo_item *parent,
 			k->branch = branch;
 			bazo_sbuf_setlen(&path, 0);
 			check(!bazo_sbuf_addf(&path, D "%s", name) &&
-			      !arbo_parse_file(path.buf, &file, NULL));
+			      !arbo_parse_file(path.buf, NULL, &file, NULL));
 			/* A string that stays when `it` is freed. */
 			k->file = name[0] == 'a' ? "a.arbo" :
 				  name[0] == 'b' ? "b.arbo" :
@@ -5887,6 +5998,7 @@ void test_arbo(void)
 	test("arbo/nomem_eval", nomem_eval);
 	test("arbo/nomem_edit", nomem_edit);
 	test("arbo/file", file);
+	test("arbo/one_node", one_node);
 	test("arbo/include_errors", include_errors);
 	test("arbo/include_depth", include_depth);
 	test("arbo/include", include);

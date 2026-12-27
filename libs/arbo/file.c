@@ -64,15 +64,15 @@ int arbo_include_shorten(struct bazo_sbuf *name, const char *id)
 	return err == ARBO_ENOMEM ? err : 0;
 }
 
-int arbo_parse_file(const char *path, struct arbo_item **out,
-		    struct bazo_sbuf *msg)
+int arbo_parse_file(const char *path, const char *node,
+		    struct arbo_item **out, struct bazo_sbuf *msg)
 {
 	struct bazo_sbuf sb = BAZO_SBUF_INIT;
 	int err;
 
 	err = bazo_read_file(path, &sb);
 	if (!err)
-		err = arbo_parse_text(path, sb.buf, sb.len, out, msg);
+		err = arbo_parse_text(path, sb.buf, sb.len, node, out, msg);
 	bazo_sbuf_release(&sb);
 	return err;
 }

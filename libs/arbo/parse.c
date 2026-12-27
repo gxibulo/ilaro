@@ -1258,7 +1258,8 @@ static int parse_text(struct arbo_item *parent, struct arbo_item *before,
 }
 
 int arbo_parse_text(const char *name, const char *buf, size_t len,
-		    struct arbo_item **out, struct bazo_sbuf *msg)
+		    const char *node, struct arbo_item **out,
+		    struct bazo_sbuf *msg)
 {
 	struct arbo_item *file;
 	int err;
@@ -1267,11 +1268,14 @@ int arbo_parse_text(const char *name, const char *buf, size_t len,
 	if (err)
 		return err;
 	err = parse_text(file, NULL, buf, len, 1, msg);
-	if (err)
+	if (err) {
 		arbo_free_items(file);
-	else
-		*out = file;
-	return err;
+		return err;
+	}
+	if (node)
+		arbo_items_pick(file, node);
+	*out = file;
+	return 0;
 }
 
 int arbo_add_items(struct arbo_item *parent, struct arbo_item *before,
