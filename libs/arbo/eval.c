@@ -40,6 +40,27 @@ struct state {
 	size_t nr;
 };
 
+/* The value lines that a node has in the final tree. */
+struct lines {
+	struct bazo_list own;	/* the lines, until the node has its place */
+	struct bazo_list *list;	/* where the lines are, NULL: not made yet */
+	size_t nr;
+};
+
+/*
+ * What one arbo_eval_nodes() works with. It makes the lines of each node
+ * only once: when a lookup needs them, or when the node gets its place in
+ * the final tree.
+ */
+struct arbo_final {
+	struct state e;
+	const struct arbo_node *root;	/* of the node tree */
+	struct arbo_tree *t;		/* the final tree */
+	struct lines *lines;		/* by the number of the node */
+	struct arbo_piece *pieces;	/* memory for the words of one line */
+	size_t alloc;
+};
+
 static void start(struct state *e, const struct arbo_ctx *ctx)
 {
 	e->ctx = ctx;
@@ -633,6 +654,75 @@ int arbo_eval_one(const struct arbo_node *node,
 	return err;
 }
 
+/* Add a line of the node tree to the final tree, with these words. */
+static int add_line(struct arbo_final *f, struct lines *l,
+		    const struct arbo_line *line,
+		    const struct bazo_svec *words)
+{
+	struct arbo_line *copy;
+	size_t i;
+
+	if (BAZO_ALLOC_GROW(f->pieces, words->nr, f->alloc))
+		return ARBO_ENOMEM;
+	for (i = 0; i < words->nr; i++) {
+		f->pieces[i].s = words->v[i];
+		f->pieces[i].len = strlen(words->v[i]);
+		f->pieces[i].flags = ARBO_PIECE_WORD;
+	}
+	copy = arbo_tree_line(f->t, &l->own, &l->nr,
+			      f->t->files[line->file->nr], line->lineno);
+	if (!copy || arbo_tree_words(f->t, copy, f->pieces, words->nr))
+		return ARBO_ENOMEM;
+	copy->is_text = line->is_text;
+	return 0;
+}
+
+/*
+ * Give the value lines that a node has in the final tree. The first call
+ * makes them. *out is NULL when there is no final tree, for a node of
+ * another tree, and in a context with another lookup function or data,
+ * because it can give other values.
+ */
+static int final_lines(struct state *e, const struct arbo_node *node,
+		       struct lines **out)
+{
+	struct arbo_final *f = e->ctx->final;
+	struct bazo_svec words = BAZO_SVEC_INIT;
+	const struct arbo_node *root = node;
+	const struct arbo_line *line;
+	struct lines *l;
+	int keep;
+	int err = 0;
+
+	*out = NULL;
+	if (!f || e->ctx->lookup != f->e.ctx->lookup ||
+	    e->ctx->data != f->e.ctx->data)
+		return 0;
+	while (root->parent)
+		root = root->parent;
+	if (root != f->root)
+		return 0;
+	*out = l = &f->lines[node->nr];
+	if (l->list)
+		return 0;
+	bazo_list_init(&l->own);
+	l->nr = 0;
+	ARBO_FOR_EACH_VALUE(line, node) {
+		cut_words(&words, 0);
+		err = is_kept(e, line, &keep);
+		if (!err && keep)
+			err = add_words(e->ctx, line, node, &words);
+		if (!err && keep)
+			err = add_line(f, l, line, &words);
+		if (err)
+			break;
+	}
+	if (!err)
+		l->list = &l->own;
+	bazo_svec_release(&words);
+	return err;
+}
+
 /*
  * Add the words of all kept value lines of a node to `words`. *any tells
  * if a line was kept.
@@ -642,12 +732,24 @@ static int node_words(const struct arbo_node *node,
 		      int *any)
 {
 	const struct arbo_line *line;
+	struct lines *l;
 	struct state e;
+	size_t i;
 	int keep;
-	int err = 0;
+	int err;
 
 	start(&e, ctx);
 	*any = 0;
+	err = final_lines(&e, node, &l);
+	if (err)
+		return err;
+	if (l) {
+		*any = l->nr > 0;
+		BAZO_LIST_FOR_EACH_ENTRY(line, l->list, struct arbo_line, link)
+			for (i = 0; !err && i < line->nr_words; i++)
+				err = bazo_svec_push(words, line->words[i]);
+		return err;
+	}
 	ARBO_FOR_EACH_VALUE(line, node) {
 		err = is_kept(&e, line, &keep);
 		if (!err && keep) {
@@ -682,17 +784,8 @@ int arbo_lookup_default(const struct arbo_ctx *ctx, const char *name,
 	return err;
 }
 
-/* What the functions of one arbo_eval_nodes() share. */
-struct final {
-	struct state e;
-	struct arbo_tree *t;		/* the final tree */
-	struct bazo_svec words;		/* memory for the words of one line */
-	struct arbo_piece *pieces;
-	size_t alloc;
-};
-
 /* Copy the files. Each one is after the file with its `include` line. */
-static int copy_files(struct final *f, const struct arbo_tree *from)
+static int copy_files(struct arbo_final *f, const struct arbo_tree *from)
 {
 	const struct arbo_file *file;
 	const char *name;
@@ -709,43 +802,23 @@ static int copy_files(struct final *f, const struct arbo_tree *from)
 	return 0;
 }
 
-/* Add the kept value lines of a node to the node of the final tree. */
-static int copy_values(struct final *f, const struct arbo_node *node,
+/* Move the value lines of a node to its place in the final tree. */
+static int copy_values(struct arbo_final *f, const struct arbo_node *node,
 		       struct arbo_node *to)
 {
-	const struct arbo_line *line;
-	struct arbo_line *copy;
-	size_t i;
-	int keep;
-	int err;
+	struct lines *l;
+	int err = final_lines(&f->e, node, &l);
 
-	ARBO_FOR_EACH_VALUE(line, node) {
-		err = is_kept(&f->e, line, &keep);
-		if (!err && !keep)
-			continue;
-		cut_words(&f->words, 0);
-		if (err ||
-		    (err = add_words(f->e.ctx, line, node, &f->words)) ||
-		    (err = BAZO_ALLOC_GROW(f->pieces, f->words.nr, f->alloc)))
-			return err;
-		for (i = 0; i < f->words.nr; i++) {
-			f->pieces[i].s = f->words.v[i];
-			f->pieces[i].len = strlen(f->words.v[i]);
-			f->pieces[i].flags = ARBO_PIECE_WORD;
-		}
-		copy = arbo_tree_line(f->t, &to->values, &to->nr_values,
-				      f->t->files[line->file->nr],
-				      line->lineno);
-		if (!copy || arbo_tree_words(f->t, copy, f->pieces,
-					     f->words.nr))
-			return ARBO_ENOMEM;
-		copy->is_text = line->is_text;
-	}
+	if (err)
+		return err;
+	bazo_list_splice_tail(&l->own, &to->values);
+	to->nr_values = l->nr;
+	l->list = &to->values;
 	return 0;
 }
 
 /* Add the kept blocks of a node to the node of the final tree. */
-static int copy_blocks(struct final *f, const struct arbo_node *node,
+static int copy_blocks(struct arbo_final *f, const struct arbo_node *node,
 		       struct arbo_node *to)
 {
 	const struct arbo_line *line;
@@ -775,7 +848,7 @@ static struct arbo_node *leave(struct arbo_node *node)
 }
 
 /* Add the kept lines of all nodes to the final tree. */
-static int copy_nodes(struct final *f, const struct arbo_node *root)
+static int copy_nodes(struct arbo_final *f, const struct arbo_node *root)
 {
 	struct arbo_node *to = &f->t->root;	/* the node for `node` */
 	const struct arbo_node *node = root;
@@ -806,26 +879,27 @@ static int copy_nodes(struct final *f, const struct arbo_node *root)
 int arbo_eval_nodes(const struct arbo_node *root, const struct arbo_ctx *ctx,
 		    struct arbo_node **out)
 {
-	struct final f;
-	int err;
+	const struct arbo_tree *tree = (const struct arbo_tree *)root;
+	struct arbo_final f = { 0 };
+	struct arbo_ctx own = *ctx;
+	int err = ARBO_ENOMEM;
 
 	if (root->parent)
 		return ARBO_EINVAL;
-	start(&f.e, ctx);
-	bazo_svec_init(&f.words);
-	f.pieces = NULL;
-	f.alloc = 0;
+	own.final = &f;
+	start(&f.e, &own);
+	f.root = root;
 	f.t = arbo_tree_new();
-	if (!f.t)
-		return ARBO_ENOMEM;
-	err = copy_files(&f, (const struct arbo_tree *)root);
+	f.lines = bazo_calloc(tree->nr_nodes + 1, sizeof(*f.lines));
+	if (f.t && f.lines)
+		err = copy_files(&f, tree);
 	if (!err)
 		err = copy_nodes(&f, root);
-	bazo_svec_release(&f.words);
+	free(f.lines);
 	free(f.pieces);
-	if (err)
-		arbo_free_nodes(&f.t->root);
-	else
+	if (!err)
 		*out = &f.t->root;
+	else if (f.t)
+		arbo_free_nodes(&f.t->root);
 	return err;
 }

@@ -248,6 +248,7 @@ struct arbo_line {
  * @nr_blocks:   Number of lines in @blocks.
  * @index:       For arbo: the children by name.
  * @included:    For arbo: the files that are included in the node.
+ * @nr:          For arbo: the number of the node in its tree.
  *
  * A node tree has all lines, also the ones in a branch that is false:
  * arbo_eval() tells which value lines count. In a final tree of
@@ -265,6 +266,7 @@ struct arbo_node {
 	size_t nr_blocks;
 	struct bazo_smap index;
 	struct arbo_included *included;
+	size_t nr;
 };
 
 /**
@@ -921,6 +923,10 @@ enum arbo_use {
  * The function can call arbo_lookup_default() for a name that it does not
  * handle itself.
  *
+ * The value can depend on @name, and on @use, @from, @file and @lineno of
+ * the context. It must not depend on @up or @depth, because
+ * arbo_eval_nodes() evaluates each node only once.
+ *
  * Return: 0, ARBO_ENOENT when it does not know @name, ARBO_EDATA when it
  * has written a message with arbo_error(), or another ARBO_E* code.
  */
@@ -949,6 +955,7 @@ typedef int arbo_lookup_fn(const struct arbo_ctx *ctx,
  * @lineno: The line where `${name}` is written. 0 when the program asked
  *          for @name, or added the line.
  * @depth:  Number of lookups in the context.
+ * @final:  For arbo: the final tree that arbo_eval_nodes() makes, or NULL.
  *
  * The program makes a context with ARBO_CTX_INIT and passes it to an
  * evaluation. For each lookup, arbo makes a new context under it and
@@ -974,6 +981,7 @@ struct arbo_ctx {
 	const struct arbo_file *file;
 	size_t lineno;
 	size_t depth;
+	struct arbo_final *final;
 };
 
 /**
@@ -1084,6 +1092,8 @@ int arbo_eval_one(const struct arbo_node *node,
  * node of @root without a kept line is in it only when a node under it has
  * one. The nodes have the same order as in @root, and each line has the
  * place of its line in the files.
+ *
+ * Each node is evaluated only once, also when many lines use its value.
  *
  * Return: 0, ARBO_EDATA with a message in @msg of the context, ARBO_ENOMEM,
  * ARBO_EINVAL when @root is not a root, or the code of the lookup function.

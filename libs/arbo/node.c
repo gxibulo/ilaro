@@ -160,6 +160,7 @@ static struct arbo_node *new_node(struct arbo_tree *t,
 	memcpy(node + 1, name, len);
 	init_node(node, (const char *)(node + 1));
 	node->parent = parent;
+	node->nr = ++t->nr_nodes;
 	if (bazo_smap_put(&parent->index, node->name, node, NULL))
 		return NULL;
 	bazo_list_add_tail(&node->link, &parent->children);

@@ -186,6 +186,7 @@ struct arbo_tree {
 	struct arbo_file **files;
 	size_t nr_files;
 	size_t alloc;
+	size_t nr_nodes;	/* nodes made so far, also removed ones */
 };
 
 /**

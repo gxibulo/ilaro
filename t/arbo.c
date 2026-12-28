@@ -2992,11 +2992,8 @@ static void own_lookup(void)
 			 "flags=[-O2][-Dlinux]\n"
 			 "program.flags=[-O2][-Dlinux][-g]\n"
 			 "program.run=[cc][-O2][-Dlinux][-g][linux]\n"));
-	/*
-	 * Line 2: os. Line 4: debug. Line 5: flags, os. Line 7: flags,
-	 * debug, flags, os, and then os.
-	 */
-	check(nlookups == 9);
+	/* Line 2: os. Line 4: debug. Line 5: flags. Line 7: flags, os. */
+	check(nlookups == 5);
 	/*
 	 * arbo does not search the tree after the function: a name that the
 	 * function does not know is unknown, also when a node has the name.
@@ -3012,6 +3009,91 @@ static void own_lookup(void)
 			 "f:2: unknown name 'nope'"));
 	check(fails_with(partly, NULL, "flags ${flags} -D${os}\n",
 			 "f:1: loop: flags -> flags"));
+}
+
+/* The data of kinds(). */
+struct kind {
+	const char *name;
+	const struct arbo_node *other;	/* the root of another tree */
+};
+
+/*
+ * A lookup function that knows `kind` from its data. It looks for the name
+ * after `other.` in another tree, for the one after `partly.` with another
+ * function, and for the one after `plain.` with other data.
+ */
+static int kinds(const struct arbo_ctx *ctx, const char *name,
+		 struct bazo_svec *value, void *data)
+{
+	static struct kind plain = { "plain", NULL };
+	const struct kind *kind = data;
+	struct arbo_ctx copy = *ctx;
+
+	if (!strcmp(name, "kind"))
+		return bazo_svec_push(value, kind->name);
+	if (!strncmp(name, "other.", 6))
+		return arbo_lookup(ctx, kind->other, name + 6, ctx->use, value);
+	if (!strncmp(name, "partly.", 7)) {
+		copy.lookup = partly;
+		return arbo_lookup(&copy, ctx->from, name + 7, ctx->use, value);
+	}
+	if (!strncmp(name, "plain.", 6)) {
+		copy.data = &plain;
+		return arbo_lookup(&copy, ctx->from, name + 6, ctx->use, value);
+	}
+	return arbo_lookup_default(ctx, name, value);
+}
+
+/* arbo_eval_nodes() evaluates each node only once. */
+static void once(void)
+{
+	struct tree t = TREE_INIT;
+	struct kind kind = { "first", NULL };
+	struct bazo_sbuf text = BAZO_SBUF_INIT;
+	struct bazo_sbuf want = BAZO_SBUF_INIT;
+	int i;
+
+	/* Line 1: a, os (for a), a. Line 2: a, b. Line 3: nothing new. */
+	nlookups = 0;
+	check(evals_with(partly, NULL,
+			 "b ${a} ${a}\n"
+			 "c ${a} ${b}\n"
+			 "a ${os}\n",
+			 "b=[linux][linux]\n"
+			 "c=[linux][linux][linux]\n"
+			 "a=[linux]\n"));
+	check(nlookups == 5);
+	/*
+	 * Each name uses the next one two times. If arbo evaluated a node
+	 * for each lookup, this test would never end.
+	 */
+	for (i = 0; i < 90; i++) {
+		check(!bazo_sbuf_addf(&text, "n%d 1\nif ${n%d} == ${n%d}\n"
+				      "\tn%d\nendif\n", i, i + 1, i + 1, i));
+		check(!bazo_sbuf_addf(&want, "n%d=[1]\nn%d=\n", i, i));
+	}
+	check(!bazo_sbuf_addstr(&text, "n90 1\n"));
+	check(!bazo_sbuf_addstr(&want, "n90=[1]\n"));
+	check(finds(text.buf, want.buf));
+	bazo_sbuf_release(&text);
+	bazo_sbuf_release(&want);
+	/*
+	 * The value of a node of another tree, and the value with another
+	 * function or other data, is not the value for the final tree. The
+	 * first nodes of both trees have the same place in their trees.
+	 */
+	check(!parse(&t, "x 1\na ${kind} other\ny 2\n", NULL));
+	kind.other = t.root;
+	check(evals_with(kinds, &kind,
+			 "b ${other.a} ${plain.a} ${partly.c} ${a} ${c}\n"
+			 "a ${kind} a\n"
+			 "c ${os}\n"
+			 "os none\n",
+			 "b=[first][other][plain][a][linux][first][a][none]\n"
+			 "a=[first][a]\n"
+			 "c=[none]\n"
+			 "os=[none]\n"));
+	release(&t);
 }
 
 /* The value of "n<i>" is the value of "n<i+1>". "n<last>" is 1. */
@@ -6347,6 +6429,7 @@ void test_arbo(void)
 	test("arbo/default_lookup", default_lookup);
 	test("arbo/prefixes", prefixes);
 	test("arbo/own_lookup", own_lookup);
+	test("arbo/once", once);
 	test("arbo/instances", instances);
 	test("arbo/copies", copies);
 	test("arbo/copy_ifs", copy_ifs);

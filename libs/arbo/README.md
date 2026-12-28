@@ -1074,8 +1074,10 @@ struct arbo_ctx ctx = ARBO_CTX_INIT(lookup, NULL, &msg);
 - `ctx->use` is `ARBO_NUMBER` when arbo needs a number, as in
   `if ${debug}`, and `ARBO_TEXT` when not. So a function can give `1`
   for a condition and `yes` for a word.
-- arbo keeps no values. It calls the function for each `${name}` that it
-  meets.
+- `arbo_eval_nodes()` evaluates each node only once, also when many lines
+  use its value. So the function must give the same value each time for a
+  `${name}` on one line. The value must not depend on `ctx->up` or
+  `ctx->depth`.
 
 `arbo_lookup()` asks for a value in the same way as `${name}`. This call
 gives the `base` of a site or, when the site has none, the `base` outside
@@ -1350,11 +1352,15 @@ function must follow this rule.
   `include` lines of each file in a block, it has the lines of 95,901 files,
   see [Files that need each other](#files-that-need-each-other).
 - 100 lookups can wait for each other (`ARBO_MAX_LOOKUPS`). They need
-  about 200 KB of stack, or up to 2 MB with many parentheses.
-- arbo keeps no lookup values. When each name uses the name before it
-  twice, the work doubles with each name. 20 such names need 2,000,000
-  lookups. So a program that reads files from an unknown source needs a
-  time limit.
+  about 300 KB of stack, or up to 2 MB with many parentheses.
+- A value can be very large. When each name has the value of the name before
+  it twice, as in `b ${a} ${a}`, the number of words doubles with each name.
+  20 such names have 2,000,000 words. So a program that reads files from an
+  unknown source needs a limit for time and memory.
+- `arbo_eval()`, `arbo_eval_one()` and `arbo_lookup()` keep no values. When
+  each name uses the name before it twice, their work doubles with each name,
+  also when the values are small. For 20 such names, `arbo_eval()` needs
+  2,000,000 lookups, and `arbo_eval_nodes()` 40.
 - `arbo_write_file()` writes into the file itself. When the write fails,
   the file can have only a part of the text.
 
@@ -1363,7 +1369,7 @@ function must follow this rule.
 - A call that adds, moves or removes one item takes less than one
   microsecond, also in the middle of a file with 1,000,000 lines.
 - For a file with 1,000,000 lines, `arbo_parse_text()` takes about 110
-  ms, `arbo_expand_items()` 60 ms and `arbo_eval_nodes()` 120 ms, on a
+  ms, `arbo_expand_items()` 60 ms and `arbo_eval_nodes()` 130 ms, on a
   laptop with an AMD Ryzen 7 PRO 6850U.
 - For 100 files with 4,000 lines, `arbo_expand_items()` takes about 2 ms,
   with the time to read the files.
