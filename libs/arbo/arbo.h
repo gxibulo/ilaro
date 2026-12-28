@@ -192,7 +192,8 @@ struct arbo_item {
 /**
  * struct arbo_file - A file of a node tree. It is the place of its lines.
  * @name:   Name of the file.
- * @from:   The file with the `include` line, or NULL in the first file.
+ * @from:   The file with the `include` line, or NULL when no `include` line
+ *          gave the file: the first file, and the @file of arbo_set_value().
  * @lineno: Number of the `include` line in @from. 0 when a program added
  *          this line.
  * @nr:     For arbo: its number in the tree, counted from 0.
@@ -495,6 +496,88 @@ struct arbo_node *arbo_find(const struct arbo_node *from, const char *path);
  * Return: 0, or ARBO_ENOMEM.
  */
 int arbo_path(const struct arbo_node *node, struct bazo_sbuf *sb)
+	BAZO_MUST_CHECK;
+
+/**
+ * arbo_in_same_if() - Is a line in the `if`s of another line?
+ * @line:  A line of a node tree.
+ * @other: Another line of the same tree.
+ *
+ * Return: 1 when each `if` around @line is also around @other, in the same
+ * branch, or when @line is in no `if`. So @line counts each time when @other
+ * counts. Else 0.
+ */
+int arbo_in_same_if(const struct arbo_line *line,
+		    const struct arbo_line *other);
+
+/**
+ * arbo_copy_node() - Copy a node into another node of its tree.
+ * @node:   The node. It does not change.
+ * @parent: The node that gets the copy.
+ * @name:   The name of the copy: one level, without a dot. @parent has no
+ *          node with this name.
+ * @line:   A line of the tree: the copy is in the same `if`s. NULL: it is in
+ *          no `if`.
+ * @out:    Set to the copy. It may be NULL.
+ *
+ * The copy has all lines of @node and of the nodes under it, and their
+ * `if`s. A name in it is searched from the copy, as if the lines were in
+ * @parent in the file. Each line has the place of its line in the files, for
+ * the messages.
+ *
+ * Return: 0, ARBO_ENOMEM, or ARBO_EINVAL when @name is not a valid name or
+ * @parent has it already, when the nodes are not in the same tree, when the
+ * copy would be inside @node, or when more than ARBO_MAX_DEPTH `if`s would be
+ * inside each other.
+ */
+int arbo_copy_node(const struct arbo_node *node, struct arbo_node *parent,
+		   const char *name, const struct arbo_line *line,
+		   struct arbo_node **out) BAZO_MUST_CHECK;
+
+/**
+ * arbo_remove_node() - Remove a node from its tree.
+ * @node: The node. It is not the root.
+ *
+ * All its lines and the nodes under it are removed too. The memory is freed
+ * with the tree.
+ */
+void arbo_remove_node(struct arbo_node *node);
+
+/**
+ * arbo_set_value() - Give a node of a node tree one value.
+ * @parent: The node where the path @name starts, for example the root.
+ * @name:   The name, as it is written in a file, for example "flags" or
+ *          "cc.flags". A node that is not in the tree is added.
+ * @text:   The value, as it is written in a file after the name. It can have
+ *          several words, quotes and lookups.
+ * @file:   The place of the value in the messages, for example the name of a
+ *          file or "the command line".
+ * @lineno: Number of the line in @file, or 0 for a place without lines.
+ *
+ * The value takes the place of all value lines of the node, also of the ones
+ * in an `if`. The nodes under it stay.
+ *
+ * Return: 0, ARBO_EINVAL when @name or @text is not valid, or ARBO_ENOMEM.
+ * On an error, the values do not change.
+ */
+int arbo_set_value(struct arbo_node *parent, const char *name,
+		   const char *text, const char *file, size_t lineno)
+	BAZO_MUST_CHECK;
+
+/**
+ * arbo_get_words() - Get the words of a value line as they are written.
+ * @line:  The value line.
+ * @words: Gets the words at its end. On an error, it does not change.
+ *
+ * A word has its lookups in it, as `${dir}/log.txt`. So a program can read a
+ * line of a node tree before the evaluation. A word is written as between
+ * quotes, but without the quotes: `"`, `\` and the `$` of a `${` that is no
+ * lookup have a `\` before them, and a newline is `\n`. arbo_set_value()
+ * gives the same word for this text in quotes.
+ *
+ * Return: 0, or ARBO_ENOMEM.
+ */
+int arbo_get_words(const struct arbo_line *line, struct bazo_svec *words)
 	BAZO_MUST_CHECK;
 
 /**
@@ -866,11 +949,6 @@ typedef int arbo_lookup_fn(const struct arbo_ctx *ctx,
  * @lineno: The line where `${name}` is written. 0 when the program asked
  *          for @name, or added the line.
  * @depth:  Number of lookups in the context.
- * @node:   NULL, or a node that arbo evaluates as if it were in the node
- *          @parent: a search goes on from @node to @parent, and not to the
- *          node above @node.
- * @parent: The node above @node in this context, from the same tree. It
- *          must not be @node or a node in it: the search would not end.
  *
  * The program makes a context with ARBO_CTX_INIT and passes it to an
  * evaluation. For each lookup, arbo makes a new context under it and
@@ -878,13 +956,12 @@ typedef int arbo_lookup_fn(const struct arbo_ctx *ctx,
  * wait for it.
  *
  * A lookup is a loop when one of these lookups has the same @name and the
- * same @from, and was asked with the same @lookup, @data, @node and
- * @parent: then the value of @name needs itself. arbo reports a loop as an
- * error.
+ * same @from, and was asked with the same @lookup and @data: then the value
+ * of @name needs itself. arbo reports a loop as an error.
  *
- * A lookup function can pass on a copy of its context with another @lookup,
- * @data, @node or @parent, for example to evaluate a node with other
- * values. It must not change the other fields.
+ * A lookup function can pass on a copy of its context with another @lookup
+ * or @data, for example to evaluate a node with other values. It must not
+ * change the other fields.
  */
 struct arbo_ctx {
 	arbo_lookup_fn *lookup;
@@ -897,8 +974,6 @@ struct arbo_ctx {
 	const struct arbo_file *file;
 	size_t lineno;
 	size_t depth;
-	const struct arbo_node *node;
-	const struct arbo_node *parent;
 };
 
 /**

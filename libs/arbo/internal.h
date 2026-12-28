@@ -134,6 +134,7 @@ struct arbo_name {
  * @up:     The branch around the `if`, or NULL.
  * @nr:     Its number in the `if`, counted from 0. All branches of an `if`
  *          are elements of one array.
+ * @total:  Number of branches of the `if`.
  * @depth:  Number of branches from the outermost one to this one.
  * @expr:   The expression, or NULL in `else`.
  * @node:   The node of the block around the `if`: the search for the names
@@ -146,6 +147,7 @@ struct arbo_name {
 struct arbo_branch {
 	const struct arbo_branch *up;
 	size_t nr;
+	size_t total;
 	size_t depth;
 	const struct arbo_expr *expr;
 	const struct arbo_node *node;

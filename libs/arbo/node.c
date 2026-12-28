@@ -67,21 +67,17 @@ struct arbo_tree *arbo_tree_new(void)
 	return t;
 }
 
-void arbo_free_nodes(struct arbo_node *root)
+/* Free the maps of a node and of the nodes under it. */
+static void release_maps(struct arbo_node *top)
 {
-	struct arbo_tree *t = (struct arbo_tree *)root;
-	struct arbo_node *node = root;
+	struct arbo_node *node = top;
 	struct arbo_node *x;
-	struct arbo_mem *m;
 
-	if (!root)
-		return;
-	/* The maps have memory of their own. */
 	while (node) {
 		bazo_smap_release(&node->index);
 		x = BAZO_LIST_FIRST_ENTRY(&node->children, struct arbo_node,
 					  link);
-		while (!x && node != root) {
+		while (!x && node != top) {
 			x = BAZO_LIST_NEXT_ENTRY(node, &node->parent->children,
 						 struct arbo_node, link);
 			if (!x)
@@ -89,6 +85,17 @@ void arbo_free_nodes(struct arbo_node *root)
 		}
 		node = x;
 	}
+}
+
+void arbo_free_nodes(struct arbo_node *root)
+{
+	struct arbo_tree *t = (struct arbo_tree *)root;
+	struct arbo_mem *m;
+
+	if (!root)
+		return;
+	/* The maps have memory of their own. */
+	release_maps(root);
 	while ((m = t->mem)) {
 		t->mem = m->next;
 		free(m);
@@ -490,6 +497,7 @@ static int add_if(struct build *b, const struct arbo_item *stmt,
 	ARBO_FOR_EACH_ITEM(it, stmt) {
 		v[i].up = up;
 		v[i].nr = i;
+		v[i].total = stmt->nr_items;
 		v[i].depth = up ? up->depth + 1 : 1;
 		v[i].node = node;
 		v[i].file = file;
@@ -702,4 +710,235 @@ int arbo_path(const struct arbo_node *node, struct bazo_sbuf *sb)
 	}
 	bazo_sbuf_setlen(sb, sb->len + len);
 	return 0;
+}
+
+/* The tree of a node. The root is its first member. */
+static struct arbo_tree *tree_of(struct arbo_node *node)
+{
+	while (node->parent)
+		node = node->parent;
+	return (struct arbo_tree *)node;
+}
+
+/* Is `node` the node `top`, or a node under it? */
+static int is_in(const struct arbo_node *node, const struct arbo_node *top)
+{
+	while (node && node != top)
+		node = node->parent;
+	return node != NULL;
+}
+
+/* The branches of an `if` in a copied node, and their copies. */
+struct copied_if {
+	const struct arbo_branch *from;
+	const struct arbo_branch *to;
+};
+
+/* What the functions of one arbo_copy_node() share. */
+struct copy {
+	struct arbo_tree *t;
+	const struct arbo_node *from;
+	struct arbo_node *to;
+	const struct arbo_branch *in;	/* the `if` around the copy, or NULL */
+	struct copied_if *ifs;
+	size_t nr_ifs;
+	size_t alloc;
+};
+
+/* The copy of a node, which is `from` or a node under it. */
+static struct arbo_node *copy_of(const struct copy *c,
+				 const struct arbo_node *node)
+{
+	if (node == c->from)
+		return c->to;
+	return arbo_child(copy_of(c, node->parent), node->name);
+}
+
+/*
+ * The branch for a copied line. The names in a condition are searched from
+ * the block around the `if`. So an `if` in the copied node is copied too,
+ * and an `if` around the node stays as it is. When the copy is in an `if`,
+ * all `if`s of the line are copied into it.
+ */
+static int copy_branch(struct copy *c, const struct arbo_branch *branch,
+		       const struct arbo_branch **out)
+{
+	const struct arbo_branch *stack[ARBO_MAX_DEPTH];
+	const struct arbo_branch *first;
+	struct arbo_branch *v;
+	size_t depth = 0;
+	size_t i;
+
+	for (; branch && (c->in || is_in(branch->node, c->from));
+	     branch = branch->up)
+		stack[depth++] = branch;
+	*out = branch ? branch : c->in;
+	if (depth + (*out ? (*out)->depth : 0) > ARBO_MAX_DEPTH)
+		return ARBO_EINVAL;
+	while (depth--) {
+		branch = stack[depth];
+		first = branch - branch->nr;
+		for (i = c->nr_ifs; i && c->ifs[i - 1].from != first; i--)
+			;
+		if (!i) {
+			v = take(c->t, first->total * sizeof(*v));
+			if (!v || BAZO_ALLOC_GROW(c->ifs, c->nr_ifs + 1,
+						  c->alloc))
+				return ARBO_ENOMEM;
+			for (i = 0; i < first->total; i++) {
+				v[i] = first[i];
+				v[i].up = *out;
+				v[i].depth = *out ? (*out)->depth + 1 : 1;
+				if (is_in(first[i].node, c->from))
+					v[i].node = copy_of(c, first[i].node);
+			}
+			c->ifs[c->nr_ifs].from = first;
+			c->ifs[c->nr_ifs].to = v;
+			i = ++c->nr_ifs;
+		}
+		*out = c->ifs[i - 1].to + branch->nr;
+	}
+	return 0;
+}
+
+/* Copy a line. The words stay in the memory of the tree, so both use them. */
+static int copy_line(struct copy *c, const struct arbo_line *line,
+		     struct bazo_list *list, size_t *nr)
+{
+	struct arbo_line *new = arbo_tree_line(c->t, list, nr, line->file,
+					       line->lineno);
+
+	if (!new)
+		return ARBO_ENOMEM;
+	new->words = line->words;
+	new->nr_words = line->nr_words;
+	new->is_text = line->is_text;
+	new->pieces = line->pieces;
+	new->nr_pieces = line->nr_pieces;
+	return copy_branch(c, line->branch, &new->branch);
+}
+
+/* Copy the lines of one node. */
+static int copy_lines(struct copy *c, const struct arbo_node *from,
+		      struct arbo_node *to)
+{
+	const struct arbo_line *line;
+	int err = 0;
+
+	ARBO_FOR_EACH_VALUE(line, from)
+		if (!err)
+			err = copy_line(c, line, &to->values, &to->nr_values);
+	ARBO_FOR_EACH_BLOCK(line, from)
+		if (!err)
+			err = copy_line(c, line, &to->blocks, &to->nr_blocks);
+	return err;
+}
+
+int arbo_in_same_if(const struct arbo_line *line,
+		    const struct arbo_line *other)
+{
+	const struct arbo_branch *b = other->branch;
+
+	while (b && b != line->branch)
+		b = b->up;
+	return b == line->branch;
+}
+
+int arbo_copy_node(const struct arbo_node *node, struct arbo_node *parent,
+		   const char *name, const struct arbo_line *line,
+		   struct arbo_node **out)
+{
+	struct copy c = { NULL, NULL, NULL, NULL, NULL, 0, 0 };
+	const struct arbo_node *from = node;
+	const struct arbo_node *x;
+	struct arbo_name levels;
+	struct arbo_node *to;
+	int err;
+
+	err = arbo_scan_name(name, &levels);
+	if (err)
+		return err;
+	if (levels.nr != 1)
+		err = ARBO_EINVAL;
+	arbo_name_release(&levels);
+	if (err || arbo_child(parent, name) || is_in(parent, node) ||
+	    tree_of(parent) != tree_of((struct arbo_node *)node))
+		return ARBO_EINVAL;
+
+	c.t = tree_of(parent);
+	c.from = node;
+	c.in = line ? line->branch : NULL;
+	c.to = to = arbo_tree_node(c.t, parent, name);
+	err = to ? copy_lines(&c, from, to) : ARBO_ENOMEM;
+	while (!err) {
+		x = BAZO_LIST_FIRST_ENTRY(&from->children, struct arbo_node,
+					  link);
+		while (!x && from != node) {
+			x = BAZO_LIST_NEXT_ENTRY(from, &from->parent->children,
+						 struct arbo_node, link);
+			from = from->parent;
+			to = to->parent;
+		}
+		if (!x)
+			break;
+		from = x;
+		to = arbo_tree_node(c.t, to, x->name);
+		err = to ? copy_lines(&c, from, to) : ARBO_ENOMEM;
+	}
+	free(c.ifs);
+	if (err && c.to)
+		arbo_remove_node(c.to);
+	if (!err && out)
+		*out = c.to;
+	return err;
+}
+
+void arbo_remove_node(struct arbo_node *node)
+{
+	release_maps(node);
+	arbo_tree_drop(node);
+}
+
+int arbo_set_value(struct arbo_node *parent, const char *name,
+		   const char *text, const char *file, size_t lineno)
+{
+	struct arbo_tree *t = tree_of(parent);
+	struct bazo_sbuf sb = BAZO_SBUF_INIT;
+	struct arbo_item *items = NULL;
+	const struct arbo_item *it = NULL;
+	const struct arbo_file *f;
+	struct bazo_list list;
+	struct arbo_line *line;
+	struct arbo_node *node;
+	size_t nr = 0;
+	int err;
+
+	err = bazo_sbuf_addf(&sb, "%s %s\n", name, text);
+	if (!err)
+		err = arbo_parse_text("", sb.buf, sb.len, NULL, &items, NULL);
+	if (!err)
+		it = arbo_first(items);
+	if (err == ARBO_EDATA ||
+	    (!err && (!it || it->kind != ARBO_VALUE || arbo_next(it) ||
+		      strcmp(it->name, name))))
+		err = ARBO_EINVAL;
+	if (!err) {
+		bazo_list_init(&list);
+		file = arbo_tree_str(t, file);
+		f = file ? arbo_tree_file(t, file, NULL, 0) : NULL;
+		line = f ? arbo_tree_line(t, &list, &nr, f, lineno) : NULL;
+		if (!line ||
+		    arbo_tree_words(t, line, it->pieces, it->nr_pieces) ||
+		    !(node = arbo_tree_node(t, parent, it->name))) {
+			err = ARBO_ENOMEM;
+		} else {
+			line->is_text = it->is_text;
+			bazo_list_init(&node->values);
+			bazo_list_splice_tail(&list, &node->values);
+			node->nr_values = 1;
+		}
+	}
+	arbo_free_items(items);
+	bazo_sbuf_release(&sb);
+	return err;
 }

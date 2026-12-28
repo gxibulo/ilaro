@@ -2077,13 +2077,15 @@ static void instances(void)
 }
 
 /*
- * Evaluate the value of `name`, as if the node `node` were in the node
- * `parent`. Is `want` its words with one space between them, or the message
- * of the error?
+ * Copy the node `node` into the node `parent`, and evaluate the value of
+ * `name`: in the copy, when it is in `node`. Is `want` its words with one
+ * space between them, or the message of the error?
  */
 static int in_parent(const char *text, const char *node, const char *parent,
 		     const char *name, const char *want)
 {
+	struct arbo_node *copy = NULL;
+	size_t len = strlen(node);
 	struct tree t = TREE_INIT;
 	struct bazo_sbuf msg = BAZO_SBUF_INIT;
 	struct bazo_sbuf sb = BAZO_SBUF_INIT;
@@ -2093,10 +2095,13 @@ static int in_parent(const char *text, const char *node, const char *parent,
 	int ok;
 
 	ok = !parse(&t, text, &msg);
-	ctx.node = arbo_find(t.root, node);
-	ctx.parent = arbo_find(t.root, parent);
-	ok = ok && ctx.node && ctx.parent;
-	if (ok && arbo_eval_one(arbo_find(t.root, name), &ctx, &words, NULL)) {
+	ok = ok && !arbo_copy_node(arbo_find(t.root, node),
+				   arbo_find(t.root, parent), node, NULL, &copy);
+	if (strncmp(name, node, len))
+		copy = arbo_find(t.root, name);
+	else if (name[len])
+		copy = arbo_find(copy, name + len + 1);
+	if (ok && arbo_eval_one(copy, &ctx, &words, NULL)) {
 		ok = said(&msg, want) && !words.nr;
 	} else if (ok) {
 		for (i = 0; i < words.nr; i++)
@@ -2111,27 +2116,8 @@ static int in_parent(const char *text, const char *node, const char *parent,
 	return ok;
 }
 
-/*
- * `${sub}` is the value of `tool.names`, as if `tool` were in the block `sub`
- * of the block where it is now.
- */
-static int sub(const struct arbo_ctx *ctx, const char *name,
-	       struct bazo_svec *value, void *data)
-{
-	const struct tree *t = data;
-	struct arbo_ctx next = *ctx;
-
-	if (strcmp(name, "sub"))
-		return arbo_lookup_default(ctx, name, value);
-	next.parent = arbo_child(ctx->parent, "sub");
-	if (!next.parent)
-		return 0;
-	return arbo_eval_one(arbo_find(t->root, "tool.names"), &next, value,
-			     NULL);
-}
-
-/* The context can evaluate a node as if it were in another node. */
-static void parents(void)
+/* A copied node is evaluated in its new place. */
+static void copies(void)
 {
 	static const char text[] =
 		"flags -O2\n"
@@ -2176,7 +2162,6 @@ static void parents(void)
 	struct arbo_node *out = NULL;
 	struct bazo_sbuf msg = BAZO_SBUF_INIT;
 	struct arbo_ctx ctx = ARBO_CTX_INIT(NULL, NULL, &msg);
-	struct bazo_svec words = BAZO_SVEC_INIT;
 
 	/* The search goes from `tool` to `app.lib`, `app` and the root. */
 	check(in_parent(text, "tool", "app.lib", "tool.own", "-O0 -c"));
@@ -2210,36 +2195,337 @@ static void parents(void)
 	check(in_parent(loops, "tool", "app", "tool.x",
 			"f:2: loop: y -> tool.x -> y"));
 
-	/* A lookup of the program, and the whole tree. */
-	check(!parse(&t, "a 1\ntool.x ${a}\nb.a 2\n", &msg));
-	ctx.node = arbo_find(t.root, "tool");
-	ctx.parent = arbo_find(t.root, "b");
-	check(!arbo_lookup(&ctx, ctx.node, "a", ARBO_TEXT, &words));
-	check(words.nr == 1 && !strcmp(words.v[0], "2"));
+	/* The copy stays when the node is removed. The name can be used again. */
+	check(!parse(&t, "a 1\ntool {\n\tx ${a}\n\tin.y ${x} ${tool.x}\n}\nb.a 2\n",
+		     &msg));
+	check(!arbo_copy_node(arbo_find(t.root, "tool"), arbo_find(t.root, "b"),
+			      "copy", NULL, NULL));
+	arbo_remove_node(arbo_find(t.root, "tool"));
+	check(!arbo_find(t.root, "tool") && t.root->nr_children == 2);
+	check(arbo_eval_nodes(t.root, &ctx, &out) == ARBO_EDATA &&
+	      said(&msg, "f:4: unknown name 'tool.x'") && !out);
+	bazo_sbuf_setlen(&msg, 0);
+	check(!arbo_set_value(t.root, "tool.x", "new", "me", 0));
 	check(!arbo_eval_nodes(t.root, &ctx, &out) &&
-	      has(out, "a=[1]\ntool.x=[2]\nb.a=[2]\n"));
-	bazo_svec_release(&words);
+	      has(out, "a=[1]\nb.a=[2]\nb.copy.x=[2]\nb.copy.in.y=[2][new]\n"
+		  "tool.x=[new]\n"));
 	arbo_free_nodes(out);
-	out = NULL;
+	arbo_remove_node(arbo_find(t.root, "b.copy.in"));
+	arbo_remove_node(arbo_find(t.root, "b"));
+	check(!arbo_eval_nodes(t.root, &ctx, &out) &&
+	      has(out, "a=[1]\ntool.x=[new]\n"));
+	arbo_free_nodes(out);
 	release(&t);
 
-	/* The same lookup in another place is not a loop. */
-	check(!parse(&t,
-		     "tool.names ${name} ${sub}\n"
-		     "a {\n"
-		     "\tname A\n"
-		     "\tsub.name B\n"
-		     "}\n", &msg));
-	ctx.lookup = sub;
-	ctx.data = &t;
-	ctx.node = arbo_find(t.root, "tool");
-	ctx.parent = arbo_find(t.root, "a");
-	check(!arbo_eval_one(arbo_find(t.root, "tool.names"), &ctx, &words,
-			     NULL));
-	check(words.nr == 2 && !strcmp(words.v[0], "A") &&
-	      !strcmp(words.v[1], "B") && said(&msg, ""));
-	bazo_svec_release(&words);
+	/* The whole tree. */
+	check(!parse(&t, "a 1\ntool.x ${a}\nb.a 2\n", &msg));
+	check(!arbo_copy_node(arbo_find(t.root, "tool"), arbo_find(t.root, "b"),
+			      "copy", NULL, NULL));
+	check(!arbo_eval_nodes(t.root, &ctx, &out) &&
+	      has(out, "a=[1]\ntool.x=[1]\nb.a=[2]\nb.copy.x=[2]\n"));
+	arbo_free_nodes(out);
 	release(&t);
+	bazo_sbuf_release(&msg);
+}
+
+/* The first value line of a node. */
+static const struct arbo_line *line_of(const struct arbo_node *node)
+{
+	return BAZO_LIST_FIRST_ENTRY(&node->values, struct arbo_line, link);
+}
+
+/*
+ * Copy `tool` as `new` into `p`, in the `if`s of the line `p.at`. Has the
+ * final tree the values `want`, or has the error this message?
+ */
+static int in_if(const char *text, const char *want)
+{
+	struct tree t = TREE_INIT;
+	struct arbo_node *out = NULL;
+	struct bazo_sbuf msg = BAZO_SBUF_INIT;
+	struct arbo_ctx ctx = ARBO_CTX_INIT(NULL, NULL, &msg);
+	const struct arbo_node *at;
+	int ok;
+
+	ok = !parse(&t, text, &msg);
+	at = arbo_find(t.root, "p.at");
+	ok = ok && at &&
+	     !arbo_copy_node(arbo_find(t.root, "tool"), arbo_find(t.root, "p"),
+			     "new", line_of(at), NULL);
+	arbo_remove_node(arbo_find(t.root, "tool"));
+	if (ok && arbo_eval_nodes(t.root, &ctx, &out))
+		ok = said(&msg, want) && !out;
+	else
+		ok = ok && has(out, want);
+	arbo_free_nodes(out);
+	release(&t);
+	bazo_sbuf_release(&msg);
+	return ok;
+}
+
+/* The copy of a node is in the `if`s of a line. */
+static void copy_ifs(void)
+{
+	struct tree t = TREE_INIT;
+	struct bazo_sbuf sb = BAZO_SBUF_INIT;
+	struct bazo_sbuf msg = BAZO_SBUF_INIT;
+	int i;
+
+	/* No `if`, a true one and a false one. */
+	check(in_if("tool.x 1\np.at 2\n", "p.at=[2]\np.new.x=[1]\n"));
+	check(in_if("a 1\ntool.x 1\np {\nif ${a}\nat 2\nendif\n}\n",
+		    "a=[1]\np.at=[2]\np.new.x=[1]\n"));
+	check(in_if("a 0\ntool.x ${NOPE}\np {\nif ${a}\nat 2\nendif\n}\n",
+		    "a=[0]\np\n"));
+	/* The outer condition is tested first, then no other one. */
+	check(in_if("a 0\nif ${.a}\ntool {\nif ${NOPE}\nx 1\nendif\n}\nendif\n"
+		    "p {\nif ${a}\nif ${NOPE}\nat 2\nendif\nendif\n}\n",
+		    "a=[0]\np\n"));
+	/* An `if` in the node, and one around it. */
+	check(in_if("a 1\nif ${.a}\ntool {\nif ${b}\nx 1\nelse\nx 2\nendif\n}\n"
+		    "endif\np {\nb 0\nif ${a}\nat 2\nendif\n}\n",
+		    "a=[1]\np.b=[0]\np.at=[2]\np.new.x=[2]\n"));
+	check(in_if("a 1\nif ${.a} == 2\ntool.x 1\nendif\n"
+		    "p {\nif ${a}\nat 2\nendif\n}\n", "a=[1]\np.at=[2]\n"));
+	/* The branches of one `if`. */
+	check(in_if("a 1\ntool.x 1\np {\nif ${a} == 1\nb 1\nelse\nat 2\nendif\n}\n",
+		    "a=[1]\np.b=[1]\n"));
+	check(in_if("tool.x 1\np {\nif ${NOPE}\nat 2\nendif\n}\n",
+		    "f:3: unknown name 'NOPE'"));
+
+	/* Not more than ARBO_MAX_DEPTH `if`s in each other. */
+	check(!bazo_sbuf_addstr(&sb, "p.at 1\n"));
+	for (i = 0; i < ARBO_MAX_DEPTH; i++)
+		check(!bazo_sbuf_addstr(&sb, "if 1\n"));
+	check(!bazo_sbuf_addstr(&sb, "tool.x 1\n"));
+	for (i = 0; i < ARBO_MAX_DEPTH; i++)
+		check(!bazo_sbuf_addstr(&sb, "endif\n"));
+	check(!bazo_sbuf_addstr(&sb, "if 1\nq 1\nendif\n"));
+	check(!parse(&t, sb.buf, &msg));
+	check(!arbo_copy_node(arbo_find(t.root, "tool"), arbo_find(t.root, "p"),
+			      "new", NULL, NULL));
+	check(arbo_copy_node(arbo_find(t.root, "tool"), arbo_find(t.root, "p"),
+			     "new2", line_of(arbo_find(t.root, "q")),
+			     NULL) == ARBO_EINVAL &&
+	      !arbo_find(t.root, "p.new2"));
+	release(&t);
+	bazo_sbuf_release(&sb);
+	bazo_sbuf_release(&msg);
+}
+
+/* The copies that are not possible change nothing. */
+static void bad_copies(void)
+{
+	static const char *const names[] = {
+		"there", "", ".", "a.b", ".a", "a.", "^a", "a-b", "a b", "${a}",
+	};
+	struct tree t = TREE_INIT;
+	struct tree t2 = TREE_INIT;
+	struct arbo_node *out = NULL;
+	struct bazo_sbuf msg = BAZO_SBUF_INIT;
+	struct arbo_ctx ctx = ARBO_CTX_INIT(NULL, NULL, &msg);
+	struct arbo_node *tool, *p;
+	size_t i;
+
+	check(!parse(&t, "tool.x 1\np.there 2\n", &msg));
+	check(!parse(&t2, "p.y 1\n", &msg));
+	tool = arbo_find(t.root, "tool");
+	p = arbo_find(t.root, "p");
+	for (i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+		check(arbo_copy_node(tool, p, names[i], NULL, &out) ==
+		      ARBO_EINVAL);
+	/* The copy would be in the node itself. */
+	check(arbo_copy_node(tool, tool, "a", NULL, &out) == ARBO_EINVAL);
+	check(arbo_copy_node(tool, arbo_find(tool, "x"), "a", NULL, &out) ==
+	      ARBO_EINVAL);
+	check(arbo_copy_node(t.root, p, "a", NULL, &out) == ARBO_EINVAL);
+	/* The nodes are in two trees. */
+	check(arbo_copy_node(tool, arbo_find(t2.root, "p"), "a", NULL,
+			     &out) == ARBO_EINVAL);
+	check(!out && !arbo_eval_nodes(t.root, &ctx, &out) &&
+	      has(out, "tool.x=[1]\np.there=[2]\n"));
+	arbo_free_nodes(out);
+	release(&t);
+	release(&t2);
+	bazo_sbuf_release(&msg);
+}
+
+/* Is a line in the `if`s of another line? */
+static void in_same_if(void)
+{
+	static const struct {
+		const char *line, *other;
+		int is_in;
+	} v[] = {
+		{ "n", "n", 1 }, { "n", "i1", 1 }, { "i1", "n", 0 },
+		{ "o1", "o1", 1 }, { "o1", "i1", 1 }, { "i1", "o1", 0 },
+		{ "i1", "i2", 0 }, { "o1", "p.j", 1 }, { "p.j", "o1", 0 },
+		{ "o1", "o2", 0 }, { "o2", "i1", 0 }, { "o1", "q", 0 },
+		{ "n", "p.j", 1 },
+	};
+	struct tree t = TREE_INIT;
+	struct bazo_sbuf msg = BAZO_SBUF_INIT;
+	size_t i;
+
+	check(!parse(&t, "n 1\nif 1\no1 1\nif 1\ni1 1\nelse\ni2 1\nendif\n"
+		     "p {\nif 1\nj 1\nendif\n}\nelse\no2 1\nendif\n"
+		     "if 1\nq 1\nendif\n", &msg));
+	for (i = 0; i < sizeof(v) / sizeof(v[0]); i++)
+		check(arbo_in_same_if(line_of(arbo_find(t.root, v[i].line)),
+				      line_of(arbo_find(t.root, v[i].other))) ==
+		      v[i].is_in);
+	release(&t);
+	bazo_sbuf_release(&msg);
+}
+
+/* The lines for the tests of arbo_set_value(). */
+static const char set_text[] =
+	"a 1\n"
+	"b ${a}\n"
+	"c {\n"
+	"\td 3\n"
+	"\tif ${a} == 1\n"
+	"\t\td 4\n"
+	"\tendif\n"
+	"\td.e 5\n"
+	"\tf ${a} ${d.e}\n"
+	"}\n";
+
+/*
+ * Give the name under the node `at` a value. Has the final tree the values
+ * `want`, or has the error this message?
+ */
+static int sets(const char *at, const char *name, const char *text,
+		size_t lineno, const char *want)
+{
+	struct tree t = TREE_INIT;
+	struct arbo_node *out = NULL;
+	struct bazo_sbuf msg = BAZO_SBUF_INIT;
+	struct arbo_ctx ctx = ARBO_CTX_INIT(NULL, NULL, &msg);
+	int ok;
+
+	ok = !parse(&t, set_text, &msg) &&
+	     !arbo_set_value(at ? arbo_find(t.root, at) : t.root, name, text,
+			     "me", lineno);
+	if (ok && arbo_eval_nodes(t.root, &ctx, &out))
+		ok = said(&msg, want) && !out;
+	else
+		ok = ok && has(out, want);
+	arbo_free_nodes(out);
+	release(&t);
+	bazo_sbuf_release(&msg);
+	return ok;
+}
+
+/* A program gives a name one value. */
+static void set_value(void)
+{
+	static const struct {
+		const char *name, *text;
+	} bad[] = {
+		{ "", "1" }, { ".", "1" }, { ".a", "1" }, { "a.", "1" },
+		{ "a-b", "1" }, { "a b", "1" }, { " a", "1" }, { "a\nb", "1" },
+		{ "# a", "1" }, { "if", "1" }, { "include", "x" },
+		{ "a", "{" }, { "a", "\"1" }, { "a", "${b" }, { "a", "${}" },
+		{ "a", "2\nb 3" }, { "a", "2\n" "}" }, { "a", "2\n# x" },
+	};
+	struct tree t = TREE_INIT;
+	struct arbo_node *out = NULL;
+	struct bazo_sbuf msg = BAZO_SBUF_INIT;
+	struct arbo_ctx ctx = ARBO_CTX_INIT(NULL, NULL, &msg);
+	size_t i;
+
+	/* The other lines use the new value. */
+	check(sets(NULL, "a", "2", 0,
+		   "a=[2]\nb=[2]\nc.d=[3]\nc.d.e=[5]\nc.f=[2][5]\n"));
+	/* All value lines are gone, also the one in the `if`. */
+	check(sets(NULL, "c.d", "x \"y z\" \"\"", 0,
+		   "a=[1]\nb=[1]\nc.d=[x][y z][]\nc.d.e=[5]\nc.f=[1][5]\n"));
+	check(sets("c", "d", "9", 0,
+		   "a=[1]\nb=[1]\nc.d=[9]\nc.d.e=[5]\nc.f=[1][5]\n"));
+	/* No word, and text lines. */
+	check(sets(NULL, "c.f", "", 0,
+		   "a=[1]\nb=[1]\nc.d=[3]\nc.d=[4]\nc.d.e=[5]\nc.f=\n"));
+	check(sets(NULL, "c.f", "\n| ${a}\n| b", 0,
+		   "a=[1]\nb=[1]\nc.d=[3]\nc.d=[4]\nc.d.e=[5]\nc.f=[${a}\nb]\n"));
+	/* A lookup starts in the node above the value. */
+	check(sets(NULL, "c.f", "${^a} \"${d.e} ${.b}\"", 0,
+		   "a=[1]\nb=[1]\nc.d=[3]\nc.d=[4]\nc.d.e=[5]\nc.f=[1][5 1]\n"));
+	/* New names. */
+	check(sets(NULL, "x.y", "${c.d.e}", 0,
+		   "a=[1]\nb=[1]\nc.d=[3]\nc.d=[4]\nc.d.e=[5]\nc.f=[1][5]\n"
+		   "x.y=[5]\n"));
+	check(sets("c.d.e", "x", "1", 0,
+		   "a=[1]\nb=[1]\nc.d=[3]\nc.d=[4]\nc.d.e=[5]\nc.d.e.x=[1]\n"
+		   "c.f=[1][5]\n"));
+	/* The place in a message. */
+	check(sets(NULL, "b", "${no}", 7, "me:7: unknown name 'no'"));
+	check(sets(NULL, "b", "${no}", 0, "me: unknown name 'no'"));
+
+	/* A wrong name or text changes nothing. */
+	check(!parse(&t, set_text, &msg));
+	for (i = 0; i < sizeof(bad) / sizeof(bad[0]); i++)
+		check(arbo_set_value(t.root, bad[i].name, bad[i].text, "me",
+				     0) == ARBO_EINVAL);
+	check(!arbo_eval_nodes(t.root, &ctx, &out) &&
+	      has(out, "a=[1]\nb=[1]\nc.d=[3]\nc.d=[4]\nc.d.e=[5]\n"
+		  "c.f=[1][5]\n"));
+	arbo_free_nodes(out);
+	release(&t);
+	bazo_sbuf_release(&msg);
+}
+
+/* The words of a line of the node tree, as they are written. */
+static void get_words(void)
+{
+	static const struct {
+		const char *text;
+		const char *words[4];
+	} v[] = {
+		{ "", { NULL } },
+		{ "a  b", { "a", "b" } },
+		{ "${x}", { "${x}" } },
+		{ "${x}/${y.z}.txt ${^x} a${.x}", { "${x}/${y.z}.txt", "${^x}",
+						    "a${.x}" } },
+		{ "\"${x} b\" \"\" c", { "${x} b", "", "c" } },
+		{ "5$ $x", { "5$", "$x" } },
+		{ "\"\\${x}\" a\\b", { "\\${x}", "a\\\\b" } },
+		{ "\"a \\\"b\\\"\"", { "a \\\"b\\\"" } },
+		{ "\"a\\n\\tb\"", { "a\\n\\tb" } },
+		{ "\n| ${x} \"a\"\n| b", { "\\${x} \\\"a\\\"\\nb" } },
+	};
+	struct tree t = TREE_INIT;
+	struct bazo_sbuf msg = BAZO_SBUF_INIT;
+	struct bazo_sbuf sb = BAZO_SBUF_INIT;
+	struct bazo_svec words = BAZO_SVEC_INIT;
+	size_t i, k;
+
+	check(!parse(&t, "", &msg));
+	check(!bazo_svec_push(&words, "old"));
+	for (i = 0; i < sizeof(v) / sizeof(v[0]); i++) {
+		check(!arbo_set_value(t.root, "a", v[i].text, "me", 0));
+		check(!arbo_get_words(line_of(arbo_find(t.root, "a")), &words));
+		for (k = 0; v[i].words[k]; k++)
+			check(k + 1 < words.nr &&
+			      !strcmp(words.v[k + 1], v[i].words[k]));
+		check(words.nr == k + 1);
+		/* The word in quotes gives the same word again. */
+		while (words.nr > 1) {
+			bazo_sbuf_setlen(&sb, 0);
+			check(!bazo_sbuf_addf(&sb, "\"%s\"",
+					      words.v[words.nr - 1]));
+			check(!arbo_set_value(t.root, "b", sb.buf, "me", 0));
+			check(!arbo_get_words(line_of(arbo_find(t.root, "b")),
+					      &words));
+			check(!strcmp(words.v[words.nr - 1],
+				      words.v[words.nr - 2]));
+			bazo_svec_pop(&words);
+			bazo_svec_pop(&words);
+		}
+	}
+	release(&t);
+	bazo_svec_release(&words);
+	bazo_sbuf_release(&sb);
 	bazo_sbuf_release(&msg);
 }
 
@@ -4713,6 +4999,88 @@ static void simplify_rows(void)
 	bazo_sbuf_release(&want);
 }
 
+/* A change of the node tree, when memory runs out. */
+static void nomem_nodes(void)
+{
+	static const char text[] =
+		"a 1\n"
+		"tool {\n"
+		"\tif ${a}\n"
+		"\t\tx ${a} \"b c\"\n"
+		"\telse\n"
+		"\t\tin.y 1\n"
+		"\tendif\n"
+		"\tin.y 2\n"
+		"}\n"
+		"p {\n"
+		"\tif ${a}\n"
+		"\t\tat 3\n"
+		"\tendif\n"
+		"}\n";
+	static const char was[] = "a=[1]\ntool.x=[1][b c]\ntool.in.y=[2]\n"
+		"p.at=[3]\n";
+	struct tree t = TREE_INIT;
+	struct arbo_node *out = NULL;
+	struct arbo_node *copy = NULL;
+	struct bazo_sbuf msg = BAZO_SBUF_INIT;
+	struct arbo_ctx ctx = ARBO_CTX_INIT(NULL, NULL, &msg);
+	struct bazo_svec words = BAZO_SVEC_INIT;
+	struct arbo_node *p;
+	int err;
+	int n;
+
+	check(!parse(&t, text, &msg));
+	p = arbo_find(t.root, "p");
+	for (n = 1; n < 1000; n++) {
+		test_fail_alloc(n);
+		err = arbo_copy_node(arbo_find(t.root, "tool"), p, "new",
+				     line_of(arbo_find(p, "at")), &copy);
+		test_fail_alloc(0);
+		if (!err)
+			break;
+		check(err == ARBO_ENOMEM && !copy && !arbo_child(p, "new"));
+		check(!arbo_eval_nodes(t.root, &ctx, &out) && has(out, was));
+		arbo_free_nodes(out);
+	}
+	check(n > 5 && n < 1000 && copy && copy == arbo_child(p, "new"));
+	check(!arbo_eval_nodes(t.root, &ctx, &out) &&
+	      has(out, "a=[1]\ntool.x=[1][b c]\ntool.in.y=[2]\np.at=[3]\n"
+		  "p.new.x=[1][b c]\np.new.in.y=[2]\n"));
+	arbo_free_nodes(out);
+	arbo_remove_node(copy);
+
+	for (n = 1; n < 1000; n++) {
+		test_fail_alloc(n);
+		err = arbo_set_value(p, "new.at", "${a} \"b c\"", "me", 0);
+		test_fail_alloc(0);
+		if (!err)
+			break;
+		check(err == ARBO_ENOMEM);
+		check(!arbo_eval_nodes(t.root, &ctx, &out) && has(out, was));
+		arbo_free_nodes(out);
+	}
+	check(n > 5 && n < 1000);
+	check(!arbo_eval_nodes(t.root, &ctx, &out) &&
+	      has(out, "a=[1]\ntool.x=[1][b c]\ntool.in.y=[2]\np.at=[3]\n"
+		  "p.new.at=[1][b c]\n"));
+	arbo_free_nodes(out);
+
+	check(!bazo_svec_push(&words, "old"));
+	for (n = 1; n < 1000; n++) {
+		test_fail_alloc(n);
+		err = arbo_get_words(line_of(arbo_find(p, "new.at")), &words);
+		test_fail_alloc(0);
+		if (!err)
+			break;
+		check(err == ARBO_ENOMEM && words.nr == 1);
+	}
+	check(n > 2 && n < 1000 && words.nr == 3 &&
+	      !strcmp(words.v[1], "${a}") && !strcmp(words.v[2], "b c"));
+	release(&t);
+	bazo_svec_release(&words);
+	bazo_sbuf_release(&msg);
+}
+
 /* The text for nomem_edit(). */
 static const char edited[] =
 	"# top\n"
@@ -5980,7 +6348,12 @@ void test_arbo(void)
 	test("arbo/prefixes", prefixes);
 	test("arbo/own_lookup", own_lookup);
 	test("arbo/instances", instances);
-	test("arbo/parents", parents);
+	test("arbo/copies", copies);
+	test("arbo/copy_ifs", copy_ifs);
+	test("arbo/bad_copies", bad_copies);
+	test("arbo/in_same_if", in_same_if);
+	test("arbo/set_value", set_value);
+	test("arbo/get_words", get_words);
 	test("arbo/asks", asks);
 	test("arbo/eval_node", eval_node);
 	test("arbo/eval_tree", eval_tree);
@@ -5996,6 +6369,7 @@ void test_arbo(void)
 	test("arbo/simplify_rows", simplify_rows);
 	test("arbo/nomem_parse", nomem_parse);
 	test("arbo/nomem_eval", nomem_eval);
+	test("arbo/nomem_nodes", nomem_nodes);
 	test("arbo/nomem_edit", nomem_edit);
 	test("arbo/file", file);
 	test("arbo/one_node", one_node);

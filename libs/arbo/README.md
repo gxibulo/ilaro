@@ -448,8 +448,8 @@ arbo_free_items(file);
 ```
 
 arbo reads and writes only this one file, and not the files that it
-includes. [Change](#change) tells how to add a line at another place, and
-how to make a new file.
+includes. [Change the items](#change-the-items) tells how to add a line at
+another place, and how to make a new file.
 
 ## Format
 
@@ -953,8 +953,9 @@ file        server.arbo             (root)
   NULL when there is no such node.
 - A node exists when a line has its name, also in a false branch. A final
   node exists when one of its lines counts, or a line of a node under it.
-- Read the fields of the structs, but change items only with the
-  functions of arbo. An item stays at its address until it is removed.
+- Read the fields of the structs, but change items and nodes only with the
+  functions of arbo. An item or a node stays at its address until it is
+  removed.
 
 | List | Loop | Count |
 |---|---|---|
@@ -1084,7 +1085,10 @@ of it:
 err = arbo_lookup(&ctx, site, "base", ARBO_TEXT, &value);
 ```
 
-### One block for several others
+### Change the nodes
+
+A program can change the node tree before it evaluates it. In this file,
+the block `log` is for all sites, and each site has its own `dir`:
 
 ```
 base /srv
@@ -1098,21 +1102,57 @@ site {
 }
 ```
 
-`log` needs a `dir`, and each site has its own. A program can evaluate
-`log` for one of the sites. It sets two fields of the context:
+This function copies `log` into each site, and then removes it:
 
 ```c
-ctx.node = arbo_find(nodes, "log");
-ctx.parent = arbo_find(nodes, "site.blog");
-err = arbo_eval_one(arbo_find(nodes, "log.file"), &ctx, &words, NULL);
+static int add_logs(struct arbo_node *nodes)
+{
+	struct arbo_node *log = arbo_find(nodes, "log");
+	struct arbo_node *site;
+	int err = 0;
+
+	ARBO_FOR_EACH_CHILD(site, arbo_find(nodes, "site"))
+		if (!err)
+			err = arbo_copy_node(log, site, "log", NULL, NULL);
+	arbo_remove_node(log);
+	return err;
+}
 ```
 
-The value is `/srv/blog/log.txt`, as if the block `log` were in the block
-`site.blog`. arbo looks for `dir` in `log`, `site.blog`, `site` and the
-root. The tree does not change, and the message of an error has the line
-in `log`.
+A program can also give a name another value, for example a value from its
+command line:
 
-### Change
+```c
+err = arbo_set_value(nodes, "base", "/data", "the command line", 0);
+```
+
+After both changes, `arbo_eval_nodes()` gives this tree:
+
+```
+base /data
+site.blog.dir /data/blog
+site.blog.log.file /data/blog/log.txt
+site.shop.dir /data/shop
+site.shop.log.file /data/shop/log.txt
+```
+
+- A copy is evaluated in its new place, as if its lines were there in the
+  file. The place in a message is the line in the file. When a site has no
+  `dir`, the message is `server.arbo:4: unknown name 'dir'`.
+- `arbo_copy_node()` can put the copy into the `if`s of a line. Then the
+  copy counts only when this line counts. `arbo_in_same_if()` tells if a
+  line counts each time when another line counts.
+- `arbo_set_value()` takes the value as it is written in a file, so it can
+  have several words and lookups. It takes the place of all value lines of
+  the name, also of the ones in an `if`.
+- `arbo_get_words()` gives the words of a line as they are written, for
+  example `${dir}/log.txt`. So a program can compare them before the
+  evaluation.
+- The program must make a valid tree. arbo reports an error in a copy as it
+  reports an error in the file.
+- A change of the nodes does not change the items, and so not the file.
+
+### Change the items
 
 This code makes a new file:
 
@@ -1301,7 +1341,7 @@ function must follow this rule.
 
 - 64 `if` statements can be inside each other, and 64 `(` and `!` in one
   expression (`ARBO_MAX_DEPTH`). An `if` around an `include` counts for the
-  lines of its file too.
+  lines of its file too, and an `if` around a copy for the lines of the copy.
 - There is no limit for the size of a tree. Files that include each other
   in `if`s or in blocks can make a very large one. When each of 8 files
   includes the 7 other files, the tree has the lines of 8 files. With each
@@ -1426,6 +1466,8 @@ See `arbo.h`:
   `arbo_expand_items()`, `arbo_free_nodes()`, `arbo_find()`,
   `arbo_child()`, `arbo_path()`, `ARBO_FOR_EACH_VALUE()`,
   `ARBO_FOR_EACH_BLOCK()`, `ARBO_FOR_EACH_CHILD()`
+- Change nodes: `arbo_copy_node()`, `arbo_remove_node()`,
+  `arbo_set_value()`, `arbo_get_words()`, `arbo_in_same_if()`
 - Evaluate: `arbo_eval_nodes()`, `arbo_eval()`, `arbo_eval_one()`,
   `struct arbo_values`, `struct arbo_value`, `ARBO_VALUES_INIT`,
   `arbo_values_init()`, `arbo_values_release()`

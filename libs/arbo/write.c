@@ -94,6 +94,32 @@ int arbo_quote(const char *text, struct bazo_sbuf *sb)
 	return err;
 }
 
+int arbo_get_words(const struct arbo_line *line, struct bazo_svec *words)
+{
+	struct bazo_sbuf sb = BAZO_SBUF_INIT;
+	const struct arbo_piece *pc = line->pieces;
+	size_t nr = words->nr;
+	size_t i;
+	int err = 0;
+
+	for (i = 0; !err && i < line->nr_pieces; i++) {
+		if (pc[i].flags & ARBO_PIECE_LOOKUP)
+			err = bazo_sbuf_addf(&sb, "${%s}", pc[i].s);
+		else
+			err = put_quoted(&sb, pc[i].s, pc[i].len);
+		if (err || (i + 1 < line->nr_pieces &&
+			    !(pc[i + 1].flags & ARBO_PIECE_WORD)))
+			continue;
+		/* The end of a word. */
+		err = bazo_svec_push(words, sb.buf ? sb.buf : "");
+		bazo_sbuf_setlen(&sb, 0);
+	}
+	bazo_sbuf_release(&sb);
+	while (err && words->nr > nr)
+		bazo_svec_pop(words);
+	return err;
+}
+
 /*
  * Can the text be a part of a word without quotes? Quotes are needed for
  * a space, a tab, a line end, `"` and `${`. The text has a 0 byte after
