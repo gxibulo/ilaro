@@ -57,12 +57,22 @@ int test_proc_child(int argc, char **argv);
  */
 int test_signal_child(int argc, char **argv);
 
-/* The tests of each module of bazo, and of arbo. */
+/**
+ * test_munti_child() - Be a program that the tests of munti run as a command.
+ * @argc: Number of arguments after "--munti".
+ * @argv: The arguments after "--munti", followed by NULL.
+ *
+ * Return: the exit code of the program.
+ */
+int test_munti_child(int argc, char **argv);
+
+/* The tests of each module of bazo, of arbo and of munti. */
 void test_alloc(void);
 void test_arbo(void);
 void test_error(void);
 void test_io(void);
 void test_list(void);
+void test_munti(void);
 void test_path(void);
 void test_pool(void);
 void test_proc(void);

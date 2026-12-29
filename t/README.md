@@ -1,49 +1,44 @@
 # t
 
-The unit tests of ilaro. One program, `test`, runs them. It needs
-only a C compiler: no shell, no prove and no other tool.
+The unit tests of ilaro. One program, `test`, runs them. It needs no other
+tool: no shell and no prove.
 
 ## Run
 
-Build the program from the top directory of ilaro. It has every file
-of bazo and arbo, except `libs/bazo/alloc/heap.c`, which `t/heap.c`
-replaces:
+Build ilaro first, see [docs/coding.md](../docs/coding.md#build). This
+runs all tests:
 
 ```sh
-cc -std=c99 -Ilibs -o t/test t/*.c libs/arbo/*.c \
-	$(ls libs/bazo/*/*.c | grep -v -e '_win\.c$' -e '/alloc/heap\.c$')
-t/test
+build/munti/munti check
 ```
 
-With MinGW, for Windows:
+`check` runs two programs:
+
+- `build/t/test` has all tests. In this program, `t/heap.c` replaces
+  `libs/bazo/alloc/heap.c`: the linker finds the functions in `heap.o`
+  first, and does not take them from `libbazo.a`.
+- `build/t/test-win path` runs the path tests with the rules of Windows, on
+  every system. This program has `libs/bazo/path/path_win.c` instead of
+  `path_posix.c`. The file calls no Windows function.
+
+With another `O`, the tests can have other flags. This runs them with
+AddressSanitizer:
 
 ```sh
-x86_64-w64-mingw32-gcc -std=c99 -municode -Ilibs -o t/test.exe \
-	t/*.c libs/arbo/*.c \
-	$(ls libs/bazo/*/*.c | grep -v -e '_posix\.c$' -e '/alloc/heap\.c$')
-```
-
-`libs/bazo/path/path_win.c` calls no Windows function. So the path tests
-can run with the Windows rules on every system. These commands build the
-program with `path_win.c` instead of `path_posix.c`, and run the tests:
-
-```sh
-cc -std=c99 -Ilibs -o t/test-win t/*.c libs/arbo/*.c \
-	$(ls libs/bazo/*/*.c | grep -v -e '_win\.c$' -e '/path_posix\.c$' \
-		-e '/alloc/heap\.c$') libs/bazo/path/path_win.c
-t/test-win path
+build/munti/munti O=build/asan LDFLAGS=-fsanitize=address \
+	CFLAGS="-std=c99 -g -O1 -fsanitize=address" check
 ```
 
 Without arguments, the program runs all tests. An argument selects a
-test, or all tests of a module of bazo or of arbo: `t/test sbuf/add`
-runs one test, `t/test sbuf` runs all `sbuf/` tests, and `t/test arbo`
-runs all `arbo/` tests.
+test, or all tests of a module of bazo, of arbo or of munti:
+`build/t/test sbuf/add` runs one test, `build/t/test sbuf` runs all
+`sbuf/` tests, and `build/t/test arbo` runs all `arbo/` tests.
 
 ## Output
 
 The output is TAP: a line for each test, and the number of tests at the
 end. A failed check first prints its file, line and expression, on a
-line that starts with `#`. For example, `t/test sbuf` with a bug in
+line that starts with `#`. For example, `build/t/test sbuf` with a bug in
 `bazo_sbuf_addf()`:
 
 ```
@@ -64,14 +59,16 @@ bug in io cannot hide a result.
 
 The io tests make the file `test-io.tmp` and the directory `test-io.dir`
 in the current directory, and remove them at the end of each test. The
-arbo tests do the same with `test-arbo.tmp` and `test-arbo.dir`, and the
-proc tests with `test-proc.tmp` and `test-proc.dir`.
+arbo tests do the same with `test-arbo.tmp` and `test-arbo.dir`, the
+munti tests with `test-munti.dir`, and the proc tests with `test-proc.tmp`
+and `test-proc.dir`.
 
 ## Write a test
 
 A test is a function without arguments that calls `check()` (see
-`test.h`). Each module of bazo has a file, for example `t/sbuf.c`, and
-arbo has `t/arbo.c`. A file has one function that runs its tests:
+`test.h`). Each module of bazo has a file, for example `t/sbuf.c`, arbo has
+`t/arbo.c`, and munti has `t/munti.c`. A file has one function that runs
+its tests:
 
 ```c
 void test_sbuf(void)
@@ -93,11 +90,13 @@ argument, it runs no tests, but `test_proc_child()` in `t/proc.c`. For
 example, this prints `[a b][c]`:
 
 ```sh
-t/test --child args 'a b' c
+build/t/test --child args 'a b' c
 ```
 
 The signal tests do the same with `--signal` and `test_signal_child()` in
-`t/signal.c`, because a signal ends the program.
+`t/signal.c`, because a signal ends the program. The munti tests use
+`--munti` and `test_munti_child()` in `t/munti.c` for the commands of their
+rules.
 
 ## Out of memory
 
@@ -129,4 +128,5 @@ check(bazo_sbuf_addstr(&sb, "abc") == BAZO_ENOMEM);
   `bazo_remove()` do with one, or an `include` with one in its path.
 - `bazo_die()`, `BAZO_BUG()` and `wmain()` stop the program, so there
   are no tests for them yet. They need a child program, as in `t/proc.c`.
-- The build commands above need `ls` and `grep`.
+- The program `munti` has no tests of its own. `t/munti.c` tests only the
+  library.

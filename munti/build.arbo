@@ -1,0 +1,21 @@
+# The program munti.
+
+include ../base.arbo
+include ../libs/munti/build.arbo
+include ../libs/bazo/build.arbo
+
+munti ${munti.tgt}
+munti {
+	O ${^O}/munti
+	CFLAGS ${^CFLAGS} ${libmunti.INC} ${libbazo.INC}
+
+	objs {
+		tgt ${O}/munti.o
+	}
+
+	OBJS ${objs.tgt}
+	LIBS ${^*.LIB}
+	LIBS_LINK ${^*.LINK}
+	LIBS_LDFLAGS ${^*.LDFLAGS}
+	tgt ${O}/munti${EXE}
+}

@@ -1,0 +1,55 @@
+# The unit tests.
+
+include ../base.arbo
+include ../libs/munti/build.arbo
+include ../libs/arbo/build.arbo
+include ../libs/bazo/build.arbo
+
+test ${test.tgt}
+test.OBJS ${test.objs.tgt}
+test {
+	O ${^O}/t
+	CFLAGS ${^CFLAGS} ${libmunti.INC} ${libarbo.INC} ${libbazo.INC}
+
+	objs {
+		tgt ${O}/alloc.o
+		tgt ${O}/arbo.o
+		tgt ${O}/error.o
+		tgt ${O}/heap.o
+		tgt ${O}/io.o
+		tgt ${O}/list.o
+		tgt ${O}/munti.o
+		tgt ${O}/path.o
+		tgt ${O}/pool.o
+		tgt ${O}/proc.o
+		tgt ${O}/sbuf.o
+		tgt ${O}/signal.o
+		tgt ${O}/smap.o
+		tgt ${O}/svec.o
+		tgt ${O}/test.o
+		tgt ${O}/utf16.o
+	}
+
+	LIBS ${^*.LIB}
+	LIBS_LINK ${^*.LINK}
+	LIBS_LDFLAGS ${^*.LDFLAGS}
+	tgt ${O}/test${EXE}
+}
+
+# The same tests with the path rules of Windows, on every system.
+test_win ${test_win.tgt}
+test_win {
+	O ${^O}/t
+	OBJS ${test.OBJS} ${libbazo.PATH_WIN}
+	LIBS ${^*.LIB}
+	LIBS_LINK ${^*.LINK}
+	LIBS_LDFLAGS ${^*.LDFLAGS}
+	tgt ${O}/test-win${EXE}
+}
+
+# Run the unit tests.
+check {
+	dep ${test} ${test_win}
+	cmd ${test}
+	cmd ${test_win} path
+}

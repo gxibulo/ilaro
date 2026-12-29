@@ -1,0 +1,33 @@
+# The build system.
+
+include ../../base.arbo
+include ../arbo/build.arbo
+include ../bazo/build.arbo
+
+# public nodes available for libmunti users
+libmunti ${libmunti.tgt}
+libmunti.LIB ${libmunti.tgt}
+libmunti.OBJS ${libmunti.objs.tgt}
+libmunti.LDFLAGS
+libmunti.LINK ${libmunti.tgt}
+libmunti.INC -I${S}/..
+
+# internal libmunti definition
+
+libmunti {
+	O ${^O}/libs/munti
+	CFLAGS ${^CFLAGS} ${INC} ${libarbo.INC} ${libbazo.INC}
+
+	objs {
+		tgt ${O}/build.o
+		tgt ${O}/depfile.o
+		tgt ${O}/error.o
+		tgt ${O}/eval.o
+		tgt ${O}/graph.o
+		tgt ${O}/run.o
+		tgt ${O}/state.o
+		tgt ${O}/stem.o
+	}
+
+	tgt ${O}/libmunti.a
+}

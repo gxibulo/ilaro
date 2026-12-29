@@ -1,0 +1,54 @@
+# The base library.
+
+include ../../base.arbo
+
+# public nodes available for libbazo users
+libbazo ${libbazo.tgt}
+libbazo.LIB ${libbazo.tgt}
+libbazo.OBJS ${libbazo.objs.tgt}
+libbazo.LDFLAGS
+libbazo.LINK ${libbazo.tgt}
+libbazo.INC -I${S}/..
+
+if ${SYS} eq "win"
+	# A program starts in wmain().
+	libbazo.LDFLAGS -municode
+endif
+
+# The path rules of Windows. The tests use them on every system.
+libbazo.PATH_WIN ${libbazo.path_win.tgt}
+
+# internal libbazo definition
+
+libbazo {
+	O ${^O}/libs/bazo
+	CFLAGS ${^CFLAGS} ${INC}
+
+	objs {
+		tgt ${O}/alloc/alloc.o
+		tgt ${O}/alloc/heap.o
+		tgt ${O}/error/error.o
+		tgt ${O}/error/error_${SYS}.o
+		tgt ${O}/io/file.o
+		tgt ${O}/io/file_${SYS}.o
+		tgt ${O}/io/print.o
+		tgt ${O}/io/print_${SYS}.o
+		tgt ${O}/os/main_${SYS}.o
+		tgt ${O}/path/path.o
+		tgt ${O}/path/path_${SYS}.o
+		tgt ${O}/pool/pool.o
+		tgt ${O}/proc/proc.o
+		tgt ${O}/proc/proc_${SYS}.o
+		tgt ${O}/sbuf/sbuf.o
+		tgt ${O}/signal/signal_${SYS}.o
+		tgt ${O}/smap/smap.o
+		tgt ${O}/svec/svec.o
+		tgt ${O}/utf16/utf16.o
+	}
+
+	tgt ${O}/libbazo.a
+
+	path_win {
+		tgt ${O}/path/path_win.o
+	}
+}

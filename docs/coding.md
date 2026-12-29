@@ -7,11 +7,59 @@ describes only that library or module.
 
 - `libs/` has the libraries, each in its own directory. bazo is the
   base library, and the other libraries can use it.
+- `munti/` has the program munti, the build system. The code of it is in
+  `libs/munti`.
 - `t/` has the unit tests. See `t/README.md`.
 - `docs/` has the documents for the whole repository.
 
-There is no build system yet. The README of each library and
-`t/README.md` have the compiler commands.
+## Build
+
+munti builds ilaro. The first build needs only a C compiler:
+
+```sh
+./bootstrap.sh
+```
+
+This compiles a first munti, `build/bootstrap`, with one command. Then it
+starts this munti, which builds all programs of ilaro. After that, start
+munti in the top directory of ilaro:
+
+```sh
+build/munti/munti		# build all that has changed
+build/munti/munti check		# run the unit tests
+build/munti/munti CC=gcc	# use another compiler
+```
+
+Each library and each program has a `build.arbo` in its directory, for
+example `libs/bazo/build.arbo`. A new `.c` file needs a `tgt` line in the
+block `objs` there. The file names each library that its `.c` files use in two
+places: `include` and `CFLAGS`. It names a library also when another library
+includes it already. Each file also includes `base.arbo`, which has the
+compiler, the flags and the [stem rules](../munti/munti.md#stem-rules).
+
+The first lines of a library, such as `libbazo.INC`, are its public values.
+They have upper case names, and other files use only these. See
+[Workflow with components](../munti/munti.md#workflow-with-components).
+
+So munti can also start in the directory of one library or program. It builds
+only this one and the libraries that it uses, into the directory `build`
+there:
+
+```sh
+cd libs/bazo
+../../build/munti/munti
+```
+
+This makes the programs for Windows on another system:
+
+```sh
+build/munti/munti SYS=win O=build/win CC=x86_64-w64-mingw32-gcc \
+	AR=x86_64-w64-mingw32-ar
+```
+
+On Windows, `bootstrap.bat` needs the `gcc` and the `ar` of MinGW. After
+it, start `build\bootstrap.exe SYS=win`. `build\munti\munti.exe` is the same
+program, but Windows does not let it replace itself while it runs.
 
 ## C
 
@@ -72,10 +120,10 @@ the same name in capital letters, for example `BAZO_SBUF_INIT`.
 - A function that can fail returns 0, or a negative error code of its
   library, for example `BAZO_ENOMEM`. Results come back through pointer
   arguments.
-- A library has its own error codes: `BAZO_E*` in bazo and `ARBO_E*`
-  in arbo. A code that bazo also has keeps the name and the value of
-  the bazo code. So a library passes on the code of a bazo function as
-  it is.
+- A library has its own error codes: `BAZO_E*` in bazo, `ARBO_E*` in
+  arbo and `MUNTI_E*` in munti. A code that bazo also has keeps the name
+  and the value of the bazo code. So a library passes on the code of a
+  bazo function as it is.
 - A function that returns a pointer returns NULL only when memory runs
   out. A function that searches, such as `bazo_smap_get()`, also
   returns NULL when it finds nothing.

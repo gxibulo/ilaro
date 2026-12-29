@@ -53,11 +53,13 @@ void test(const char *name, void (*fn)(void))
 int bazo_main(int argc, char **argv)
 {
 	test_program = argv[0];
-	/* The tests of proc and signal start this program again. */
+	/* The tests of proc, signal and munti start this program again. */
 	if (argc > 1 && !strcmp(argv[1], "--child"))
 		return test_proc_child(argc - 2, argv + 2);
 	if (argc > 1 && !strcmp(argv[1], "--signal"))
 		return test_signal_child(argc - 2, argv + 2);
+	if (argc > 1 && !strcmp(argv[1], "--munti"))
+		return test_munti_child(argc - 2, argv + 2);
 	names = argv + 1;
 	nnames = argc - 1;
 
@@ -66,6 +68,7 @@ int bazo_main(int argc, char **argv)
 	test_error();
 	test_io();
 	test_list();
+	test_munti();
 	test_path();
 	test_pool();
 	test_proc();

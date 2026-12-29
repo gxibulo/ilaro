@@ -33,9 +33,25 @@ A program defines `bazo_main()` instead of `main()`. See os.
 
 ## Build
 
-There is no build system yet. In the top directory of ilaro, compile
-every `libs/bazo/*/*.c` file, except `*_win.c` files on other systems
-than Windows, and `*_posix.c` files on Windows:
+A project that uses munti includes `libs/bazo/build.arbo`. This file also has
+the settings of ilaro, from `base.arbo`. So the project includes it in a block
+of its own:
+
+```
+ilaro {
+	include ilaro/libs/bazo/build.arbo
+}
+
+hello {
+	tgt ${O}/hello
+	dep hello.c ${ilaro.libbazo}
+	cmd cc ${ilaro.libbazo.INC} -o ${tgt} ${dep}
+}
+```
+
+Without munti, compile every `libs/bazo/*/*.c` file in the top directory of
+ilaro, except `*_win.c` files on other systems than Windows, and `*_posix.c`
+files on Windows:
 
 ```sh
 cc -std=c99 -Ilibs -o prog prog.c \

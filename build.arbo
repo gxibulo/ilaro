@@ -1,0 +1,7 @@
+# The build of ilaro. `munti` in this directory builds all programs, and
+# `munti check` runs the tests.
+
+include munti/build.arbo
+include t/build.arbo
+
+all.dep ${munti} ${test} ${test_win}
