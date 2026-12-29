@@ -646,6 +646,87 @@ static void others(void)
 	check(!bazo_proc_wait(&b, &st) && !st);
 }
 
+/* The programs in wait_any(). Windows can wait for 64 in one call. */
+#define NR 70
+
+static void wait_any(void)
+{
+	const char *cat[] = CHILD("cat");
+	struct bazo_proc procs[NR] = { BAZO_PROC_INIT };
+	size_t which = 99;
+	int st = 99;
+	size_t i;
+	size_t k;
+
+	check(bazo_proc_wait_any(NULL, 0, &which, &st) == BAZO_EINVAL);
+	check(bazo_proc_wait_any(procs, NR, &which, &st) == BAZO_EINVAL);
+	check(which == 99 && st == 99);
+	/* One entry does not run. */
+	for (i = 0; i < NR; i++) {
+		procs[i].argv = cat;
+		procs[i].in = BAZO_PROC_PIPE;
+		check(i == 5 || !bazo_proc_start(&procs[i]));
+	}
+	/* A program ends when its stdin is closed. Each k comes once. */
+	for (i = 0; i < NR; i++) {
+		k = i * 37 % NR;
+		if (k == 5)
+			continue;
+		fclose(procs[k].in);
+		procs[k].in = NULL;
+		st = 99;
+		check(!bazo_proc_wait_any(procs, NR, &which, &st));
+		check(which == k && !st && procs[k].in == BAZO_PROC_PIPE);
+	}
+	check(bazo_proc_wait_any(procs, NR, &which, &st) == BAZO_EINVAL);
+}
+
+/* The caller has other programs, which are not in the list. */
+static void wait_others(void)
+{
+	const char *five[] = CHILD("exit", "5");
+	const char *many[] = CHILD("many", "3000000");
+	const char *cat[] = CHILD("cat");
+	struct bazo_proc ended = BAZO_PROC_INIT;
+	struct bazo_proc slow = BAZO_PROC_INIT;
+	struct bazo_proc proc = BAZO_PROC_INIT;
+	size_t which = 99;
+	int st = 99;
+
+	/* It has ended, but nobody has waited for it. */
+	ended.argv = five;
+	ended.out = BAZO_PROC_PIPE;
+	check(!bazo_proc_start(&ended) && fgetc(ended.out) == EOF);
+	/* `proc` reads what `slow` writes, so it ends later. */
+	slow.argv = many;
+	slow.out = BAZO_PROC_PIPE;
+	check(!bazo_proc_start(&slow));
+	proc.argv = cat;
+	proc.in = slow.out;
+	proc.out = BAZO_PROC_DEVNULL;
+	check(!bazo_proc_start(&proc));
+	check(!bazo_proc_wait_any(&proc, 1, &which, &st) && !which && !st);
+	/* The others still have their status. */
+	check(!bazo_proc_wait(&ended, &st) && st == 5);
+	check(!bazo_proc_wait(&slow, &st) && !st);
+#ifdef SIGCHLD
+	/* The system forgets the status of the program. */
+	signal(SIGCHLD, SIG_IGN);
+	proc.argv = five;
+	proc.in = NULL;
+	which = 99;
+	check(!bazo_proc_start(&proc));
+	check(bazo_proc_wait_any(&proc, 1, &which, &st) == BAZO_EIO);
+	check(!which && !st);
+	signal(SIGCHLD, SIG_DFL);
+#endif
+}
+
+static void nr_cpus(void)
+{
+	check(bazo_proc_nr_cpus() >= 1);
+}
+
 static void nomem(void)
 {
 	const char *args[] = CHILD("args", "a b");
@@ -702,5 +783,8 @@ void test_proc(void)
 	test("proc/inherit", inherit);
 	test("proc/capture", capture);
 	test("proc/others", others);
+	test("proc/wait_any", wait_any);
+	test("proc/wait_others", wait_others);
+	test("proc/nr_cpus", nr_cpus);
 	test("proc/nomem", nomem);
 }

@@ -1,6 +1,7 @@
 #ifndef BAZO_PROC_INTERNAL_H
 #define BAZO_PROC_INTERNAL_H
 
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 
@@ -63,6 +64,18 @@ int bazo_proc_env_cmp(const char *a, const char *b);
 int bazo_proc_spawn(const struct bazo_proc *proc, const char *file,
 		    struct bazo_svec *env, FILE **ends, intptr_t *id)
 	BAZO_MUST_CHECK;
+
+/**
+ * bazo_proc_find_ended() - Wait until one of several programs has ended.
+ * @procs: The programs. At least one of them runs.
+ * @nr:    Number of elements in @procs.
+ *
+ * The program still needs a bazo_proc_reap().
+ *
+ * Return: the index of the program. When the system cannot tell which one has
+ * ended, it is the index of any program that runs.
+ */
+size_t bazo_proc_find_ended(const struct bazo_proc *procs, size_t nr);
 
 /**
  * bazo_proc_reap() - Wait for the end of a process.

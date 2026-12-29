@@ -1,17 +1,22 @@
 /*
  * Before any #include. The C library then declares the POSIX functions, as
- * with _POSIX_C_SOURCE, and also posix_spawn_file_actions_addchdir_np().
+ * with _POSIX_C_SOURCE, and also posix_spawn_file_actions_addchdir_np() and
+ * sched_getaffinity().
  */
-#define _DEFAULT_SOURCE
+#define _GNU_SOURCE
 
 #include <errno.h>
 #include <fcntl.h>
+#include <sched.h>
+#include <signal.h>
 #include <spawn.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "bazo/error/error.h"
@@ -145,6 +150,37 @@ int bazo_proc_spawn(const struct bazo_proc *proc, const char *file,
 	return e ? bazo_error_from_errno(e) : 0;
 }
 
+/*
+ * The caller can have other children too, for example from another thread.
+ * WNOWAIT leaves them, and their status, as they are.
+ */
+size_t bazo_proc_find_ended(const struct bazo_proc *procs, size_t nr)
+{
+	const struct timespec pause = { 0, 10000000 };
+	siginfo_t info;
+	int is_first;
+	size_t i;
+
+	for (is_first = 1;; is_first = 0) {
+		for (i = 0; i < nr; i++) {
+			if (!procs[i].id)
+				continue;
+			info.si_pid = 0;
+			/* An error: the system has lost the status. */
+			if (waitid(P_PID, (id_t)procs[i].id, &info,
+				   WEXITED | WNOHANG | WNOWAIT) || info.si_pid)
+				return i;
+		}
+		/*
+		 * This waits until any child has ended. It returns at once as
+		 * long as nobody has waited for another child that has ended.
+		 */
+		if (!is_first)
+			nanosleep(&pause, NULL);
+		waitid(P_ALL, 0, &info, WEXITED | WNOWAIT);
+	}
+}
+
 int bazo_proc_reap(intptr_t id, int *status)
 {
 	int st;
@@ -154,4 +190,19 @@ int bazo_proc_reap(intptr_t id, int *status)
 			return bazo_error_from_errno(errno);
 	*status = WIFSIGNALED(st) ? 128 + WTERMSIG(st) : WEXITSTATUS(st);
 	return 0;
+}
+
+size_t bazo_proc_nr_cpus(void)
+{
+	long nr = 0;
+#ifdef CPU_COUNT
+	cpu_set_t set;
+
+	/* Linux can let a program use only some of the CPUs. */
+	if (!sched_getaffinity(0, sizeof(set), &set))
+		nr = CPU_COUNT(&set);
+#endif
+	if (nr < 1)
+		nr = sysconf(_SC_NPROCESSORS_ONLN);
+	return nr < 1 ? 1 : (size_t)nr;
 }

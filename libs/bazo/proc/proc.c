@@ -179,6 +179,19 @@ int bazo_proc_wait(struct bazo_proc *proc, int *status)
 	return bazo_proc_reap(id, status);
 }
 
+int bazo_proc_wait_any(struct bazo_proc *procs, size_t nr, size_t *which,
+		       int *status)
+{
+	size_t i;
+
+	for (i = 0; i < nr && !procs[i].id; i++)
+		;
+	if (i == nr)
+		return BAZO_EINVAL;
+	*which = bazo_proc_find_ended(procs, nr);
+	return bazo_proc_wait(&procs[*which], status);
+}
+
 int bazo_proc_run(struct bazo_proc *proc, int *status)
 {
 	int err;

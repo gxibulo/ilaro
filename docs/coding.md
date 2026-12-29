@@ -100,8 +100,8 @@ replace itself while it runs.
   include it, so on other systems it does not compile.
 - Every `*_posix.c` file defines `_POSIX_C_SOURCE` to `200809L` before
   its first `#include`. With `-std=c99`, glibc declares POSIX functions
-  such as `fileno()` only then. `proc_posix.c` defines `_DEFAULT_SOURCE`
-  instead, because it needs one function that is not in this POSIX.
+  such as `fileno()` only then. `proc_posix.c` defines `_GNU_SOURCE`
+  instead, because it needs two functions that are not in this POSIX.
 - An `internal.h` header declares the functions that only the files of
   its directory use.
 

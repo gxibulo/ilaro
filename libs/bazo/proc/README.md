@@ -63,7 +63,31 @@ bazo_fputs(proc.in, text);
 err = bazo_proc_wait(&proc, &status);
 ```
 
-More than one program can run at the same time, each with its own struct.
+### Several programs
+
+Several programs can run at the same time, each with its own struct. In an
+array, `bazo_proc_wait_any()` waits for the first one that ends:
+
+```c
+const char *first[] = { "cc", "-c", "main.c", NULL };
+const char *second[] = { "cc", "-c", "log.c", NULL };
+struct bazo_proc procs[2] = { BAZO_PROC_INIT, BAZO_PROC_INIT };
+size_t which;
+
+procs[0].argv = first;
+procs[1].argv = second;
+if ((err = bazo_proc_start(&procs[0])) ||
+    (err = bazo_proc_start(&procs[1])) ||
+    (err = bazo_proc_wait_any(procs, 2, &which, &status)))
+	return err;
+```
+
+`which` is now the index of the program that has ended, and `status` is its
+status. The other program still runs. The caller can start a new program with
+`procs[which]`, and call `bazo_proc_wait_any()` again.
+
+`bazo_proc_nr_cpus()` gives the number of CPUs. This is a good number of
+programs to run at the same time.
 
 ## The program
 
@@ -160,6 +184,14 @@ So the same struct can start the program again.
   which almost all programs use.
 - On Windows, a program can inherit every handle that the caller marked.
   proc gives `CreateProcessW()` a list with only the three streams.
+- The caller can have more programs than the ones in the array of
+  `bazo_proc_wait_any()`. On POSIX, `waitpid(-1)` would also take the status
+  of these. So proc uses `waitid()` with `WNOWAIT`, which only looks. When such
+  a program has ended and nobody has waited for it yet, proc looks at its own
+  programs every 10 ms.
+- On Windows, one call of `WaitForMultipleObjects()` can wait for 64 programs.
+  With more, proc waits 10 ms for the first 64, then for the next ones, and so
+  on.
 
 ## Files
 
@@ -172,10 +204,12 @@ So the same struct can start the program again.
 The build compiles a `*_win.c` file only on Windows and a `*_posix.c`
 file only on other systems.
 
-`proc_posix.c` defines `_DEFAULT_SOURCE` and not `_POSIX_C_SOURCE`,
-because it calls `posix_spawn_file_actions_addchdir_np()`, which sets the
-current directory of the program. POSIX has this function only since 2024,
-and without `_np`.
+`proc_posix.c` defines `_GNU_SOURCE` and not `_POSIX_C_SOURCE`, because it
+calls two functions that are not in this POSIX:
+
+- `posix_spawn_file_actions_addchdir_np()` sets the current directory of the
+  program. POSIX has it only since 2024, and without `_np`.
+- `sched_getaffinity()` gives the CPUs that a program can use on Linux.
 
 ## Limits
 
@@ -202,6 +236,9 @@ and without `_np`.
   On Linux, one argument can have at most 131,071 bytes.
 - On Windows, when the caller has no console, each program opens a console
   window.
+- `bazo_proc_nr_cpus()` does not know the CPU limit of a container, for
+  example of `docker run --cpus 2`. On Linux, it counts only the CPUs that the
+  caller can use, as `nproc` does. On Windows, it counts all of them.
 - The Windows code ran only with Wine.
 
 ## API
@@ -213,8 +250,10 @@ See `proc.h`:
 - `BAZO_PROC_DEVNULL`, `BAZO_PROC_PIPE`, `BAZO_PROC_STDOUT`
 - `bazo_proc_start()`
 - `bazo_proc_wait()`
+- `bazo_proc_wait_any()`
 - `bazo_proc_run()`
 - `bazo_proc_capture()`
+- `bazo_proc_nr_cpus()`
 
 ## Uses
 

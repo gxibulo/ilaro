@@ -1,6 +1,7 @@
 #ifndef BAZO_PROC_H
 #define BAZO_PROC_H
 
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 
@@ -72,7 +73,8 @@ struct bazo_proc {
  * first. So the text of the caller comes before the text of the program.
  *
  * After the call, @proc->argv, @proc->env and @proc->dir are not used any
- * more. Every program that was started needs a bazo_proc_wait().
+ * more. Every program that was started needs a bazo_proc_wait() or a
+ * bazo_proc_wait_any().
  *
  * Return: 0, or a BAZO_E* code. BAZO_ENOENT when the program does not
  * exist, BAZO_ENOTDIR when @proc->dir is not a directory, BAZO_ENOEXEC when
@@ -99,6 +101,27 @@ int bazo_proc_start(struct bazo_proc *proc) BAZO_MUST_CHECK;
 int bazo_proc_wait(struct bazo_proc *proc, int *status) BAZO_MUST_CHECK;
 
 /**
+ * bazo_proc_wait_any() - Wait until one of several programs has ended.
+ * @procs:  The programs. Entries that do not run are skipped.
+ * @nr:     Number of elements in @procs.
+ * @which:  Set to the index of the program that has ended.
+ * @status: Set as in bazo_proc_wait().
+ *
+ * After the call, this program is as after bazo_proc_wait(), and the other
+ * ones still run. When several programs have ended, the function takes one of
+ * them, and the next call takes another one.
+ *
+ * The pipes of a program stay open until it has ended. So the caller itself
+ * must close a pipe to a program that reads stdin to its end.
+ *
+ * Return: 0, or a BAZO_E* code as in bazo_proc_wait(), for the program that
+ * @which has. BAZO_EINVAL when no program in @procs runs. Then @which does not
+ * change.
+ */
+int bazo_proc_wait_any(struct bazo_proc *procs, size_t nr, size_t *which,
+		       int *status) BAZO_MUST_CHECK;
+
+/**
  * bazo_proc_run() - Start a program and wait for its end.
  * @proc:   The program. On return, it is as before the call.
  * @status: Set as in bazo_proc_wait().
@@ -121,5 +144,14 @@ int bazo_proc_run(struct bazo_proc *proc, int *status) BAZO_MUST_CHECK;
  */
 int bazo_proc_capture(struct bazo_proc *proc, struct bazo_sbuf *sb,
 		      int *status) BAZO_MUST_CHECK;
+
+/**
+ * bazo_proc_nr_cpus() - Get the number of CPUs that the caller can use.
+ *
+ * This is a good number of programs to run at the same time.
+ *
+ * Return: the number, at least 1.
+ */
+size_t bazo_proc_nr_cpus(void);
 
 #endif

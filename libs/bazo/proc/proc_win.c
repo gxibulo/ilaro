@@ -1,5 +1,6 @@
 #include <fcntl.h>
 #include <io.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -363,6 +364,41 @@ out:
 	return err;
 }
 
+size_t bazo_proc_find_ended(const struct bazo_proc *procs, size_t nr)
+{
+	HANDLE h[MAXIMUM_WAIT_OBJECTS];
+	size_t which[MAXIMUM_WAIT_OBJECTS];
+	size_t i = 0;
+	DWORD time = INFINITE;
+	DWORD ret;
+	DWORD n;
+
+	for (;;) {
+		for (n = 0; i < nr && n < MAXIMUM_WAIT_OBJECTS; i++) {
+			if (procs[i].id) {
+				which[n] = i;
+				h[n++] = (HANDLE)procs[i].id;
+			}
+		}
+		/*
+		 * One call takes at most 64 processes. When there are more,
+		 * each call waits only 10 ms, and then the next ones have their
+		 * turn.
+		 */
+		if (i < nr)
+			time = 10;
+		if (n) {
+			ret = WaitForMultipleObjects(n, h, FALSE, time);
+			if (ret < WAIT_OBJECT_0 + n)
+				return which[ret - WAIT_OBJECT_0];
+			if (ret == WAIT_FAILED)
+				return which[0];
+		}
+		if (i == nr)
+			i = 0;
+	}
+}
+
 int bazo_proc_reap(intptr_t id, int *status)
 {
 	HANDLE h = (HANDLE)id;
@@ -376,4 +412,11 @@ int bazo_proc_reap(intptr_t id, int *status)
 		*status = (int)code;
 	CloseHandle(h);
 	return err;
+}
+
+size_t bazo_proc_nr_cpus(void)
+{
+	DWORD nr = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+
+	return nr ? nr : 1;
 }
