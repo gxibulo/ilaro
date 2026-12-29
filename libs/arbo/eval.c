@@ -216,6 +216,7 @@ static int lookup(const struct arbo_ctx *ctx, const struct place *pl,
 	next.up = ctx;
 	next.name = name;
 	next.use = use;
+	next.block = pl->from;
 	next.from = from;
 	next.file = pl->file;
 	next.lineno = pl->lineno;

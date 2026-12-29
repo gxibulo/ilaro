@@ -924,8 +924,8 @@ enum arbo_use {
  * The function can call arbo_lookup_default() for a name that it does not
  * handle itself.
  *
- * The value can depend on @name, and on @use, @from, @file and @lineno of
- * the context. It must not depend on @up or @depth, because
+ * The value can depend on @name, and on @use, @block, @from, @file and
+ * @lineno of the context. It must not depend on @up or @depth, because
  * arbo_eval_nodes() evaluates each node only once.
  *
  * Return: 0, ARBO_ENOENT when it does not know @name, ARBO_EDATA when it
@@ -946,12 +946,13 @@ typedef int arbo_lookup_fn(const struct arbo_ctx *ctx,
  * @name:   The name that is looked up, without the `.` and the `^` at its
  *          start. NULL in the context of the program.
  * @use:    How arbo uses the value of @name.
- * @from:   The node where the search for @name starts. For a `${name}` in
- *          a value line, it is the node above the node of the line. For
- *          one in a condition, it is the node of the block around the
- *          `if`, or the root. `${.name}` starts at the root, and each `^`
- *          of `${^name}` starts one node higher. NULL above the root, and
- *          when the program asked for @name without a node.
+ * @block:  The node that has the `${name}` in it. For a value line, it is
+ *          the node above the node of the line. For a condition, it is the
+ *          node of the block around the `if`, or the root. NULL when the
+ *          program asked for @name without a node.
+ * @from:   The node where the search for @name starts. For `${name}`, it is
+ *          @block, and for `${.name}` the root. Each `^` of `${^name}` starts
+ *          one node higher. NULL above the root, and when @block is NULL.
  * @file:   The file where `${name}` is written, or NULL.
  * @lineno: The line where `${name}` is written. 0 when the program asked
  *          for @name, or added the line.
@@ -978,6 +979,7 @@ struct arbo_ctx {
 	const struct arbo_ctx *up;
 	const char *name;
 	enum arbo_use use;
+	const struct arbo_node *block;
 	const struct arbo_node *from;
 	const struct arbo_file *file;
 	size_t lineno;

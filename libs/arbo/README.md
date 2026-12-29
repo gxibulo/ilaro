@@ -1317,9 +1317,10 @@ struct arbo_ctx ctx = ARBO_CTX_INIT(lookup, NULL, &msg);
 - The function returns `ARBO_ENOENT` for a name that it does not know.
   Then arbo reports `unknown name 'X'`. For an error of its own, it
   returns the result of `arbo_error()`.
-- `ctx->from` is the node where the search starts. A `.` and a `^`
-  before the name only change this node, so the function gets the name
-  without them. It gets a `*`, and a `^` after a dot, as they are written.
+- `ctx->block` is the node with the `${name}` in it, and `ctx->from` is the
+  node where the search starts. A `.` and a `^` before the name only change
+  `ctx->from`, so the function gets the name without them. It gets a `*`,
+  and a `^` after a dot, as they are written.
 - `ctx->use` is `ARBO_NUMBER` when arbo needs a number, as in
   `if ${debug}`, and `ARBO_TEXT` when not. So a function can give `1`
   for a condition and `yes` for a word.

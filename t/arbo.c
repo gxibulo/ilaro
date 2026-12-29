@@ -1694,6 +1694,7 @@ static void lookups(void)
 /* What record() saw in its last call. */
 static struct {
 	char name[32];
+	char block[64];
 	char from[64];
 	char file[16];
 	size_t lineno;
@@ -1702,20 +1703,25 @@ static struct {
 	int up_ok;
 } seen;
 
+/* Write the path of a node into `seen`, or "-" for no node. */
+static void put_path(const struct arbo_node *node, char *path, size_t size)
+{
+	struct bazo_sbuf sb = BAZO_SBUF_INIT;
+
+	check(!(node ? arbo_path(node, &sb) : bazo_sbuf_addstr(&sb, "-")));
+	check(sb.len < size);
+	strcpy(path, sb.buf);
+	bazo_sbuf_release(&sb);
+}
+
 /* A lookup function that keeps its context in `seen`. */
 static int record(const struct arbo_ctx *ctx, const char *name,
 		  struct bazo_svec *value, void *data)
 {
-	struct bazo_sbuf sb = BAZO_SBUF_INIT;
-
-	/* The path of the node where the search starts, or "-" for none. */
-	if (ctx->from)
-		check(!arbo_path(ctx->from, &sb));
-	else
-		check(!bazo_sbuf_addstr(&sb, "-"));
-	check(strlen(name) < sizeof(seen.name) && sb.len < sizeof(seen.from));
+	put_path(ctx->block, seen.block, sizeof(seen.block));
+	put_path(ctx->from, seen.from, sizeof(seen.from));
+	check(strlen(name) < sizeof(seen.name));
 	strcpy(seen.name, ctx->name);
-	strcpy(seen.from, sb.buf);
 	strcpy(seen.file, ctx->file->name);
 	seen.lineno = ctx->lineno;
 	seen.depth = ctx->depth;
@@ -1723,18 +1729,19 @@ static int record(const struct arbo_ctx *ctx, const char *name,
 	/* The context above is the one of the program. */
 	seen.up_ok = ctx->up && !ctx->up->name && !ctx->up->up &&
 		     !ctx->up->depth && !ctx->up->file && !ctx->up->from &&
-		     ctx->lookup == record && ctx->data == data &&
-		     ctx->name == name && data == (void *)vars;
-	bazo_sbuf_release(&sb);
+		     !ctx->up->block && ctx->lookup == record &&
+		     ctx->data == data && ctx->name == name &&
+		     data == (void *)vars;
 	return lookup(ctx, name, value, data);
 }
 
 /*
- * Evaluate the text. Did record() see this name, this use, this line, and
- * the node with the path `from` as the start of the search?
+ * Evaluate the text. Did record() see this name, this use, this line, the
+ * node with the path `block` as the one with the lookup, and the node with the
+ * path `from` as the start of the search?
  */
-static int sees(const char *text, const char *name, enum arbo_use use,
-		const char *from, size_t lineno)
+static int sees_from(const char *text, const char *name, enum arbo_use use,
+		     const char *block, const char *from, size_t lineno)
 {
 	struct tree t = TREE_INIT;
 	struct arbo_node *out = NULL;
@@ -1745,12 +1752,20 @@ static int sees(const char *text, const char *name, enum arbo_use use,
 	memset(&seen, 0, sizeof(seen));
 	ok = !parse(&t, text, NULL) && !arbo_eval_nodes(t.root, &ctx, &out) &&
 	     !strcmp(seen.name, name) && seen.use == use &&
-	     !strcmp(seen.from, from) && seen.lineno == lineno &&
-	     !strcmp(seen.file, "f") && seen.depth == 1 && seen.up_ok;
+	     !strcmp(seen.block, block) && !strcmp(seen.from, from) &&
+	     seen.lineno == lineno && !strcmp(seen.file, "f") &&
+	     seen.depth == 1 && seen.up_ok;
 	release(&t);
 	arbo_free_nodes(out);
 	out = NULL;
 	return ok;
+}
+
+/* The same for a lookup that starts in the node that has it. */
+static int sees(const char *text, const char *name, enum arbo_use use,
+		const char *block, size_t lineno)
+{
+	return sees_from(text, name, use, block, block, lineno);
 }
 
 /* The context tells the lookup function where and how a name is used. */
@@ -2922,19 +2937,26 @@ static void prefixes(void)
 		    "v=[1][1][7][x y]\n"));
 	check(fails("a ${^NOPE}\n", "f:1: unknown name '^NOPE'"));
 	check(fails("a.b ${.NOPE}\n", "f:1: unknown name '.NOPE'"));
-	check(sees("p.q {\n x ${.A}\n}\n", "A", ARBO_TEXT, "", 2));
-	check(sees("p.q {\n x ${^A}\n}\n", "A", ARBO_TEXT, "p", 2));
-	check(sees("p.q {\n x ${^^A}\n}\n", "A", ARBO_TEXT, "", 2));
-	check(sees("p.q {\n x ${^^^A}\n}\n", "A", ARBO_TEXT, "-", 2));
-	check(sees("p.q.x ${^A}\n", "A", ARBO_TEXT, "p", 1));
+	/* The name changes the start of the search, and not the block. */
+	check(sees_from("p.q {\n x ${.A}\n}\n", "A", ARBO_TEXT, "p.q", "",
+			2));
+	check(sees_from("p.q {\n x ${^A}\n}\n", "A", ARBO_TEXT, "p.q", "p",
+			2));
+	check(sees_from("p.q {\n x ${^^A}\n}\n", "A", ARBO_TEXT, "p.q", "",
+			2));
+	check(sees_from("p.q {\n x ${^^^A}\n}\n", "A", ARBO_TEXT, "p.q", "-",
+			2));
+	check(sees_from("p.q.x ${^A}\n", "A", ARBO_TEXT, "p.q", "p", 1));
 	check(sees("x ${.A}\n", "A", ARBO_TEXT, "", 1));
-	check(sees("x ${^a.b}\n", "a.b", ARBO_TEXT, "-", 1));
-	check(sees("p.q {\n x ${^a.^*.b}\n}\n", "a.^*.b", ARBO_TEXT, "p", 2));
-	check(sees("p.q {\n x ${.^a.b}\n}\n", "a.b", ARBO_TEXT, "-", 2));
-	check(sees("p {\n if ${^A}\n  x 1\n endif\n}\n", "A", ARBO_NUMBER, "",
-		   2));
-	check(sees("p {\n if ${.X} == 16\n  x 1\n endif\n}\n", "X",
-		   ARBO_NUMBER, "", 2));
+	check(sees_from("x ${^a.b}\n", "a.b", ARBO_TEXT, "", "-", 1));
+	check(sees_from("p.q {\n x ${^a.^*.b}\n}\n", "a.^*.b", ARBO_TEXT,
+			"p.q", "p", 2));
+	check(sees_from("p.q {\n x ${.^a.b}\n}\n", "a.b", ARBO_TEXT, "p.q",
+			"-", 2));
+	check(sees_from("p {\n if ${^A}\n  x 1\n endif\n}\n", "A",
+			ARBO_NUMBER, "p", "", 2));
+	check(sees_from("p {\n if ${.X} == 16\n  x 1\n endif\n}\n", "X",
+			ARBO_NUMBER, "p", "", 2));
 
 	/* The program asks for a name from a node. */
 	check(!parse(&t, "flags -Wall\nprogram {\n\tflags -O1\n\tedit {\n"
