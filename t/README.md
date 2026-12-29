@@ -9,7 +9,7 @@ Build ilaro first, see [docs/coding.md](../docs/coding.md#build). This
 runs all tests:
 
 ```sh
-build/munti/munti check
+munti check
 ```
 
 `check` runs two programs:
@@ -25,7 +25,7 @@ With another `O`, the tests can have other flags. This runs them with
 AddressSanitizer:
 
 ```sh
-build/munti/munti O=build/asan LDFLAGS=-fsanitize=address \
+munti O=build/asan LDFLAGS=-fsanitize=address \
 	CFLAGS="-std=c99 -g -O1 -fsanitize=address" check
 ```
 

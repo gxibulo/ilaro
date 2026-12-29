@@ -17,17 +17,21 @@ describes only that library or module.
 munti builds ilaro. The first build needs only a C compiler:
 
 ```sh
-./bootstrap.sh
+./bootstrap.sh munti
 ```
 
-This compiles a first munti, `build/bootstrap`, with one command. Then it
-starts this munti, which builds all programs of ilaro. After that, start
-munti in the top directory of ilaro:
+This compiles a first munti, `build/bootstrap/first`, with one command. Then
+the first munti builds the program `build/bootstrap/munti/munti`. The script
+writes only into `build/bootstrap`, so it does not change the files of a normal
+build.
+
+In the examples here, `munti` is this program. Copy it to a directory in your
+`PATH`, or write its path. Start it in the top directory of ilaro:
 
 ```sh
-build/munti/munti		# build all that has changed
-build/munti/munti check		# run the unit tests
-build/munti/munti CC=gcc	# use another compiler
+munti			# build all that has changed, into build/
+munti check		# run the unit tests
+munti CC=gcc		# use another compiler
 ```
 
 Each library and each program has a `build.arbo` in its directory, for
@@ -51,19 +55,20 @@ there:
 
 ```sh
 cd libs/bazo
-../../build/munti/munti
+munti
 ```
 
 This makes the programs for Windows on another system:
 
 ```sh
-build/munti/munti SYS=win O=build/win CC=x86_64-w64-mingw32-gcc \
+munti SYS=win O=build/win CC=x86_64-w64-mingw32-gcc \
 	AR=x86_64-w64-mingw32-ar
 ```
 
-On Windows, `bootstrap.bat` needs the `gcc` and the `ar` of MinGW. After
-it, start `build\bootstrap.exe SYS=win`. `build\munti\munti.exe` is the same
-program, but Windows does not let it replace itself while it runs.
+On Windows, `bootstrap.bat munti` needs the `gcc` and the `ar` of MinGW. After
+it, start `build\bootstrap\munti\munti.exe SYS=win`. Do not use
+`build\munti\munti.exe` for this, because Windows does not let a program
+replace itself while it runs.
 
 ## C
 
