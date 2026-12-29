@@ -459,7 +459,7 @@ static struct arbo_expr *copy_expr(struct arbo_tree *t,
 		return NULL;
 	copy->op = x->op;
 	copy->lone = x->lone;
-	if (x->op == ARBO_OP_OPERAND) {
+	if (x->nr_pieces) {
 		arbo_text_size(&text, x->pieces, x->nr_pieces);
 		mem = text.size ? take(t, text.size) : NULL;
 		if (!mem)

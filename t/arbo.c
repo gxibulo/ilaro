@@ -3539,6 +3539,107 @@ static int self(const struct arbo_ctx *ctx, const char *name,
 	return ARBO_ENOENT;
 }
 
+/* `defined` tells if a lookup finds a value. */
+static void defined(void)
+{
+	struct tree t = TREE_INIT;
+	struct bazo_sbuf msg = BAZO_SBUF_INIT;
+	struct bazo_svec value = BAZO_SVEC_INIT;
+	struct arbo_ctx ctx = ARBO_CTX_INIT(lookup, (void *)vars, &msg);
+	struct arbo_ctx none = ARBO_CTX_INIT(NULL, NULL, &msg);
+
+	/* It is 1 or 0. The value does not matter: here also 0 and no words. */
+	check(cond("defined ${A}") == 1 && cond("defined ${NOPE}") == 0);
+	check(cond("defined ${B}") == 1 && cond("defined ${E}") == 1);
+	check(cond("!defined ${T}") == 0 && cond("!defined ${NOPE}") == 1);
+	check(cond("defined ${X} == 1") == 1 && cond("defined ${X} > 1") == 0);
+	check(cond("defined ${X} eq 1") == 1 && cond("0 eq defined ${a}") == 1);
+	check(cond("defined ${NOPE} && ${NOPE}") == 0);
+	check(cond("defined ${X} && ${X} == 16") == 1);
+	/* The written expression has one space. */
+	check(formats("if defined${a}&&!defined \t ${.^b.*.c}\na 1\nendif\n",
+		      "if defined ${a} && !defined ${.^b.*.c}\n\ta 1\n"
+		      "endif\n"));
+	/* It needs a lookup. In other places, it is a word as any other. */
+	check(bad("if defined\nendif\n",
+		  "f:1: 'defined' needs a '${name}' after it"));
+	check(bad("if !defined a\nendif\n",
+		  "f:1: 'defined' needs a '${name}' after it"));
+	check(bad("if defined \"${a}\"\nendif\n",
+		  "f:1: 'defined' needs a '${name}' after it"));
+	check(bad("if defined (${a})\nendif\n",
+		  "f:1: 'defined' needs a '${name}' after it"));
+	check(bad("if defined ${a\nendif\n", "f:1: '${' without '}'"));
+	check(bad("if defined_a ${a}\nendif\n", "f:1: 'defined_a' is a word "
+		  "without quotes; write '${name}' for a value, or quotes "
+		  "around text"));
+	check(finds("defined 1\nx ${defined} defined\n",
+		    "defined=[1]\nx=[1][defined]\n"));
+
+	/* A value only when no block around has one. */
+	check(finds("site {\n"
+		    "\tif !defined ${^level}\n"
+		    "\t\tlevel 1\n"
+		    "\tendif\n"
+		    "\tblog {\n"
+		    "\t\tif !defined ${^level}\n"
+		    "\t\t\tlevel 2\n"
+		    "\t\tendif\n"
+		    "\t\tx ${level}\n"
+		    "\t}\n"
+		    "}\n", "site.level=[1]\nsite.blog.x=[1]\n"));
+	check(finds("level 3\n"
+		    "site {\n"
+		    "\tif !defined ${^level}\n"
+		    "\t\tlevel 1\n"
+		    "\tendif\n"
+		    "\tx ${level}\n"
+		    "}\n", "level=[3]\nsite.x=[3]\n"));
+	/* Without the `^`, the condition asks for the line in its `if`. */
+	check(misses("if !defined ${level}\n\tlevel 1\nendif\n",
+		     "f:1: loop: level -> level"));
+	/* A line in a false `if` is not there, and a block is no value. */
+	check(finds("if 0\n\ta 1\nendif\nb.c 1\n"
+		    "x.y\nif defined ${a} || defined ${b} || !defined ${b.c}\n"
+		    "\tx.y 1\nendif\n", "b.c=[1]\nx.y=\n"));
+	/* A list needs one value, also one without words. */
+	check(finds("a.c\na.d 1\nif defined ${*.c} && defined ${**.d}\n"
+		    "\tx 1\nendif\nif defined ${*.e} || defined ${no.*.d}\n"
+		    "\tx 2\nendif\n", "a.c=\na.d=[1]\nx=[1]\n"));
+	/* arbo does not evaluate the value. So `a` can need `b` here. */
+	check(finds("a 1\nif defined ${b}\n\ta 2\nendif\nb ${a}\n",
+		    "a=[1]\na=[2]\nb=[1][2]\n"));
+	/* But it needs the conditions of the value. */
+	check(misses("if ${no}\n\ta 1\nendif\nif defined ${a}\n\tx 1\n"
+		     "endif\n", "f:1: unknown name 'no'"));
+
+	/* The lookup function knows it, and can have an error. */
+	check(sees("p {\n if defined ${X}\n  x 1\n endif\n}\n", "X",
+		   ARBO_DEFINED, "p", 2));
+	check(fails_with(self, NULL, "if defined ${P}\n\tx 1\nendif\n",
+			 "f:1: loop: Q -> P -> Q"));
+
+	/* A program asks. The words and the message do not change. */
+	check(!parse(&t, "a 1 2\nb.c ${no}\n", &msg));
+	check(!bazo_svec_push(&value, "old"));
+	check(!arbo_lookup(&none, t.root, "a", ARBO_DEFINED, &value));
+	check(!arbo_lookup(&none, t.root, "b.c", ARBO_DEFINED, &value));
+	check(!arbo_lookup(&none, t.root, "*.c", ARBO_DEFINED, &value));
+	check(!arbo_lookup(&ctx, t.root, "C", ARBO_DEFINED, &value));
+	check(arbo_lookup(&none, t.root, "b", ARBO_DEFINED, &value) ==
+	      ARBO_ENOENT);
+	check(arbo_lookup(&none, t.root, "*.a", ARBO_DEFINED, &value) ==
+	      ARBO_ENOENT);
+	check(arbo_lookup(&none, NULL, "a", ARBO_DEFINED, &value) ==
+	      ARBO_ENOENT);
+	check(arbo_lookup(&ctx, t.root, "NOPE", ARBO_DEFINED, &value) ==
+	      ARBO_ENOENT);
+	check(value.nr == 1 && said(&msg, ""));
+	release(&t);
+	bazo_svec_release(&value);
+	bazo_sbuf_release(&msg);
+}
+
 /* Lookups that the program asks for. */
 static void asks(void)
 {
@@ -5223,7 +5324,7 @@ static void nomem_eval(void)
 {
 	static const char text[] =
 		"old 1\n"
-		"if ${A} && ${X} == 16\n"
+		"if defined ${C} && ${A} && ${X} == 16\n"
 		"  a.b {\n"
 		"    src x.c ${C} \"${C} ${T}\" -I${T}\n"
 		"    if ${T} eq \"linux\"\n"
@@ -7004,6 +7105,11 @@ static void steps_random(void)
 			if (!ok)
 				printf("# ${%s} is '%s' and not '%s' in:\n%s",
 				       path.buf, got.buf, want.buf, text.buf);
+			/* Each value has a word here. */
+			err = arbo_lookup(&none, m.node[from], path.buf,
+					  ARBO_DEFINED, &words);
+			check(err == (want.len ? 0 : ARBO_ENOENT));
+			check(!words.nr);
 		}
 		release(&t);
 	}
@@ -7051,6 +7157,7 @@ void test_arbo(void)
 	test("arbo/in_same_if", in_same_if);
 	test("arbo/set_value", set_value);
 	test("arbo/get_words", get_words);
+	test("arbo/defined", defined);
 	test("arbo/asks", asks);
 	test("arbo/eval_node", eval_node);
 	test("arbo/eval_tree", eval_tree);

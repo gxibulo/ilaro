@@ -654,14 +654,30 @@ static const char *number(const char *s, const char *end)
 static int chain(struct parser *p, const char **sp, const char *end,
 		 unsigned depth, enum arbo_op op, size_t *out);
 
+/* Is the word at *sp `defined`? Then *sp moves after it and its spaces. */
+static int is_defined(const char **sp, const char *end)
+{
+	static const char word[] = "defined";
+	const size_t n = sizeof(word) - 1;
+	const char *s = *sp;
+
+	if ((size_t)(end - s) < n || memcmp(s, word, n) ||
+	    (s + n < end && is_plain(s[n])))
+		return 0;
+	*sp = skip(s + n, end);
+	return 1;
+}
+
 /*
- * primary ::= lookup | string | number | '(' expr S* ')'
+ * primary ::= lookup | string | number | defined | '(' expr S* ')'
+ * defined ::= 'defined' S* lookup
  *
  * depth is the number of `(` and `!` around the primary.
  */
 static int primary(struct parser *p, const char **sp, const char *end,
 		   unsigned depth, size_t *out)
 {
+	enum arbo_op op = ARBO_OP_OPERAND;
 	size_t first = p->nr_pieces;
 	const char *s = *sp;
 	const char *q;
@@ -687,6 +703,13 @@ static int primary(struct parser *p, const char **sp, const char *end,
 		return 0;
 	}
 
+	if (is_defined(&s, end)) {
+		if (!is_lookup(s, end))
+			return error(p, "'defined' needs a '${name}' after it");
+		add_expr(p, "defined ", 8);
+		op = ARBO_OP_DEFINED;
+		*sp = s;
+	}
 	if (is_lookup(s, end)) {
 		lone = 1;
 		err = lookup(p, first, &s, end);
@@ -718,7 +741,7 @@ static int primary(struct parser *p, const char **sp, const char *end,
 		return err;
 	/* An operand is written as it is in the line. */
 	add_expr(p, *sp, (size_t)(s - *sp));
-	node = new_node(p, ARBO_OP_OPERAND);
+	node = new_node(p, op);
 	p->nodes[node].lone = lone;
 	p->nodes[node].piece = first;
 	p->nodes[node].nr_pieces = p->nr_pieces - first;

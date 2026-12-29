@@ -54,6 +54,7 @@ struct arbo_piece {
 /**
  * enum arbo_op - What a node of an expression is.
  * @ARBO_OP_OPERAND: A lookup, a string in quotes or a number.
+ * @ARBO_OP_DEFINED: `defined` with one lookup.
  * @ARBO_OP_NOT:     `!` with one operand.
  * @ARBO_OP_AND:     `&&` with two or more operands.
  * @ARBO_OP_OR:      `||` with two or more operands.
@@ -68,6 +69,7 @@ struct arbo_piece {
  */
 enum arbo_op {
 	ARBO_OP_OPERAND,
+	ARBO_OP_DEFINED,
 	ARBO_OP_NOT,
 	ARBO_OP_AND,
 	ARBO_OP_OR,
@@ -85,8 +87,8 @@ enum arbo_op {
  * struct arbo_expr - A node of an expression.
  * @op:        What the node is.
  * @lone:      An operand: 1 when it is only `${name}`, without quotes.
- * @pieces:    An operand: its text.
- * @nr_pieces: An operand: number of elements in @pieces.
+ * @pieces:    An operand: its text. ARBO_OP_DEFINED: the lookup.
+ * @nr_pieces: Number of elements in @pieces. 0 for the other operators.
  * @first:     An operator: its first operand.
  * @next:      The next operand of the same operator, or NULL.
  */

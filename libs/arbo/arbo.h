@@ -899,15 +899,19 @@ int arbo_quote(const char *text, struct bazo_sbuf *sb) BAZO_MUST_CHECK;
 
 /**
  * enum arbo_use - How arbo uses the value of a lookup.
- * @ARBO_TEXT:   As text: in a word, in a string in quotes, and next to
- *               `eq` or `ne`.
- * @ARBO_NUMBER: As a number: `${name}` is tested as true or false, or it
- *               is next to `==`, `!=`, `<`, `>`, `<=` or `>=`. A value that
- *               is not an integer is an error.
+ * @ARBO_TEXT:    As text: in a word, in a string in quotes, and next to
+ *                `eq` or `ne`.
+ * @ARBO_NUMBER:  As a number: `${name}` is tested as true or false, or it
+ *                is next to `==`, `!=`, `<`, `>`, `<=` or `>=`. A value that
+ *                is not an integer is an error.
+ * @ARBO_DEFINED: Not at all: `defined ${name}` asks only if there is a
+ *                value. arbo does not use the words, and ARBO_ENOENT is not
+ *                an error.
  */
 enum arbo_use {
 	ARBO_TEXT,
-	ARBO_NUMBER
+	ARBO_NUMBER,
+	ARBO_DEFINED
 };
 
 /**
@@ -1137,8 +1141,12 @@ int arbo_write_nodes(const struct arbo_node *node, struct bazo_sbuf *sb)
  * a lookup function, it searches the tree, as arbo_lookup_default() does.
  * A loop is an error, see struct arbo_ctx.
  *
- * Return: 0, ARBO_EDATA with a message in @msg of the context, ARBO_ENOMEM,
- * or the code of the lookup function.
+ * With ARBO_DEFINED, @value does not change. The result is 0 when there is a
+ * value, and ARBO_ENOENT without a message when not. With another @use, an
+ * unknown name is ARBO_EDATA.
+ *
+ * Return: 0, ARBO_ENOENT only with ARBO_DEFINED, ARBO_EDATA with a message in
+ * @msg of the context, ARBO_ENOMEM, or the code of the lookup function.
  */
 int arbo_lookup(const struct arbo_ctx *ctx, const struct arbo_node *from,
 		const char *name, enum arbo_use use, struct bazo_svec *value)
@@ -1170,6 +1178,9 @@ int arbo_lookup(const struct arbo_ctx *ctx, const struct arbo_node *from,
  * steps before the first star are done again from the nodes above @from.
  *
  * A kept value line without words is a value too, one with no words.
+ *
+ * When @use of @ctx is ARBO_DEFINED, it evaluates no value, and @value does
+ * not change. Then a list without any value is ARBO_ENOENT too.
  *
  * Return: 0, ARBO_ENOENT when there is no value, ARBO_EDATA with a message in
  * @msg of the context, ARBO_ENOMEM, or the code of the lookup function.

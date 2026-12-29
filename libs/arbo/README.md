@@ -67,6 +67,8 @@ site {
   this is an error.
 - With a star, you get a list: the words of all names that arbo finds. The
   list can be empty, and this is not an error.
+- In an `if`, `defined ${name}` tells if arbo finds a value. See
+  [Default values](#default-values).
 - You can combine the signs in other ways too. [Lookups](#lookups) has all
   rules, with an example for each one.
 
@@ -385,6 +387,9 @@ Both files are in the same directory. For a file in another directory,
 write its path, as in `include sites/shop.arbo`. An `include` can also be
 in an `if`. Then the lines of the file count only when the condition is
 true.
+
+An included file can give a value that counts only when the first file has
+none, see [Default values](#default-values).
 
 ### What the names mean
 
@@ -934,6 +939,7 @@ The operators, from the highest priority to the lowest:
 
 | Operator | Meaning |
 |---|---|
+| `defined` | Is there a value? Only before `${name}` |
 | `!` | Not |
 | `==` `!=` `<` `>` `<=` `>=` | Compare numbers |
 | `eq` `ne` | Compare text. The same priority as `==` |
@@ -949,6 +955,7 @@ in quotes, with the escapes and lookups of a word. Parentheses group.
 | `${port} >= 1024` | `port` is 1024 or more |
 | `${language} eq "de"` | `language` is the text `de` |
 | `${name} ne ""` | `name` is not empty |
+| `defined ${name}` | `name` has a value, also an empty one |
 | `(${a} \|\| ${b}) && !${c}` | `a` or `b` is true, and `c` is not |
 
 - A word without quotes, such as `de`, is an error.
@@ -964,6 +971,45 @@ in quotes, with the escapes and lookups of a word. Parentheses group.
   decides the result.
 - `1 < ${x} < 10` is an error. Write `1 < ${x} && ${x} < 10`.
 - `!${a} == 1` is an error. Write `!(${a} == 1)` or `(!${a}) == 1`.
+
+#### Default values
+
+`defined ${name}` is true when arbo finds a value for `${name}`. A name
+without a value is not an error there. So a file can give a value only when the
+blocks around it have none. For example, this is `site.arbo`:
+
+```
+if !defined ${^timeout}
+	timeout 30
+endif
+```
+
+This file includes it in two blocks:
+
+```
+news {
+	# no block around has a `timeout`, so `news.timeout` is 30
+	include site.arbo
+}
+site {
+	timeout 60
+	blog {
+		# there is no `site.blog.timeout`, and `${timeout}` is 60 here
+		include site.arbo
+	}
+}
+```
+
+- The `^` is necessary. Without it, the condition asks for the line in its own
+  `if`. This is an error: `loop: timeout -> timeout`.
+- The value itself does not matter. It can also be 0 or have no words. arbo does
+  not evaluate it, so an error in it is not reported here.
+- The place of the line in the file does not matter. It can also come after the
+  `if`.
+- A name that has only a block is not a value: in this example,
+  `defined ${site.blog}` is false.
+- A path with a star is true when it finds at least one value, as in
+  `defined ${site.*.timeout}`.
 
 ### Include
 
@@ -1322,8 +1368,11 @@ struct arbo_ctx ctx = ARBO_CTX_INIT(lookup, NULL, &msg);
   `ctx->from`, so the function gets the name without them. It gets a `*`,
   and a `^` after a dot, as they are written.
 - `ctx->use` is `ARBO_NUMBER` when arbo needs a number, as in
-  `if ${debug}`, and `ARBO_TEXT` when not. So a function can give `1`
-  for a condition and `yes` for a word.
+  `if ${debug}`, and `ARBO_TEXT` when it needs text. So a function can give
+  `1` for a condition and `yes` for a word.
+- `ctx->use` is `ARBO_DEFINED` for `defined ${name}`. Then only the result of
+  the function counts: 0 is true, and `ARBO_ENOENT` is false. arbo does not
+  use the words.
 - `arbo_eval_nodes()` evaluates each node only once, also when many lines
   use its value. So the function must give the same value each time for a
   `${name}` on one line. The value must not depend on `ctx->up` or
@@ -1690,7 +1739,8 @@ term       ::= not | compare
 not        ::= '!' S* (not | primary)
 compare    ::= primary (S* cmpop S* primary)?
 cmpop      ::= '==' | '!=' | '<' | '>' | '<=' | '>=' | 'eq' | 'ne'
-primary    ::= lookup | string | number | '(' expr S* ')'
+primary    ::= lookup | string | number | defined | '(' expr S* ')'
+defined    ::= 'defined' S* lookup
 number     ::= '-'? ('0' [xX] [0-9A-Fa-f]+ | [0-9]+)
 ```
 

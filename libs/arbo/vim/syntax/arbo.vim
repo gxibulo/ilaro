@@ -20,7 +20,7 @@ syn match arboLookup /\${\.\=\^*\%(\w\+\|\*\{1,2}\)\%(\.\^*\%(\w\+\|\*\{1,2}\)\)
 syn region arboString start=/"/ skip=/\\./ end=/"/ oneline contains=arboErrorString,arboEscape,arboLookup
 syn match arboEscape /\\\%([nrt]\|[^0-9A-Za-z]\)/ contained
 syn match arboNumber /-\=\%(0[xX]\x\+\|\d\+\)/ contained
-syn match arboOperator /[=!<>]=\|[<>!()]\|&&\|||\|\%(eq\|ne\)\h\@!/ contained
+syn match arboOperator /[=!<>]=\|[<>!()]\|&&\|||\|\%(eq\|ne\)\h\@!\|defined\%(\s*\${\)\@=/ contained
 
 " The start of a line tells what the line is.
 syn match arboError /^\s*\zs\S.*/

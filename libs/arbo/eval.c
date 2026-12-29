@@ -177,7 +177,8 @@ static int loop(const struct arbo_ctx *ctx,
 /*
  * Give the value of a name, which is written at a place as `written`:
  * ask the lookup function of the context, or search the tree when the
- * context has none. The words of the value are added to `value`.
+ * context has none. The words of the value are added to `value`. An unknown
+ * name is an error, but with ARBO_DEFINED the result is only ARBO_ENOENT.
  */
 static int lookup(const struct arbo_ctx *ctx, const struct place *pl,
 		  const char *written, enum arbo_use use,
@@ -225,7 +226,7 @@ static int lookup(const struct arbo_ctx *ctx, const struct place *pl,
 		err = ctx->lookup(&next, name, value, ctx->data);
 	else
 		err = arbo_lookup_default(&next, name, value);
-	if (err == ARBO_ENOENT)
+	if (err == ARBO_ENOENT && use != ARBO_DEFINED)
 		return error(ctx, pl, "unknown name '%s'", written);
 	return err;
 }
@@ -238,7 +239,7 @@ int arbo_lookup(const struct arbo_ctx *ctx, const struct arbo_node *from,
 	int err;
 
 	err = lookup(ctx, &pl, name, use, value);
-	if (err)
+	if (err || use == ARBO_DEFINED)
 		cut_words(value, nr);
 	return err;
 }
@@ -347,7 +348,7 @@ static int number(const struct arbo_ctx *ctx, const struct place *pl,
 
 /*
  * The text of one side of `eq` or `ne`: an operand, or the `1` or `0` of
- * an expression in parentheses.
+ * `defined` or of an expression in parentheses.
  */
 static int text(const struct arbo_ctx *ctx, const struct place *pl,
 		const struct arbo_expr *x, struct bazo_sbuf *sb)
@@ -400,6 +401,18 @@ static int operand(const struct arbo_ctx *ctx, const struct place *pl,
 	return err;
 }
 
+/* `defined ${name}`: 1 when the lookup finds a value, and 0 when not. */
+static int defined(const struct arbo_ctx *ctx, const struct place *pl,
+		   const struct arbo_expr *x, int64_t *out)
+{
+	struct bazo_svec value = BAZO_SVEC_INIT;
+	int err = lookup(ctx, pl, x->pieces[0].s, ARBO_DEFINED, &value);
+
+	bazo_svec_release(&value);
+	*out = !err;
+	return err == ARBO_ENOENT ? 0 : err;
+}
+
 /*
  * The number of an expression: the number of an operand, or the `1` or
  * `0` of an operator.
@@ -417,6 +430,8 @@ static int number(const struct arbo_ctx *ctx, const struct place *pl,
 	switch (x->op) {
 	case ARBO_OP_OPERAND:
 		return operand(ctx, pl, x, out);
+	case ARBO_OP_DEFINED:
+		return defined(ctx, pl, x, out);
 	case ARBO_OP_NOT:
 		err = number(ctx, pl, x->first, &a);
 		*out = !a;
@@ -724,9 +739,27 @@ static int final_lines(struct state *e, const struct arbo_node *node,
 	return err;
 }
 
+/* Has a node a kept value line? This does not evaluate its value. */
+static int has_value(const struct arbo_ctx *ctx, const struct arbo_node *node,
+		     int *out)
+{
+	const struct arbo_line *line;
+	struct state e;
+	int err = 0;
+
+	start(&e, ctx);
+	*out = 0;
+	ARBO_FOR_EACH_VALUE(line, node) {
+		err = is_kept(&e, line, out);
+		if (err || *out)
+			break;
+	}
+	return err;
+}
+
 /*
  * Add the words of all kept value lines of a node to `words`. *any tells
- * if a line was kept.
+ * if a line was kept. With ARBO_DEFINED, this is all that is needed.
  */
 static int node_words(const struct arbo_node *node,
 		      const struct arbo_ctx *ctx, struct bazo_svec *words,
@@ -739,6 +772,8 @@ static int node_words(const struct arbo_node *node,
 	int keep;
 	int err;
 
+	if (ctx->use == ARBO_DEFINED)
+		return has_value(ctx, node, any);
 	start(&e, ctx);
 	*any = 0;
 	err = final_lines(&e, node, &l);
@@ -931,10 +966,10 @@ static void sort_ends(struct ends *to, const struct arbo_node *top)
 
 /*
  * Do the steps of a path from its first star on, and add the words of all
- * nodes where they lead to.
+ * nodes where they lead to. *any tells if one of them has a value.
  */
 static int list_words(const struct arbo_ctx *ctx, const struct arbo_node *top,
-		      const char *step, struct bazo_svec *words)
+		      const char *step, struct bazo_svec *words, int *any)
 {
 	const struct arbo_node *root = top;
 	struct ends to = { NULL, 0, 0, NULL, 0 };
@@ -942,9 +977,10 @@ static int list_words(const struct arbo_ctx *ctx, const struct arbo_node *top,
 	size_t i;
 	int down = 0;		/* did the last step go down? */
 	int there;
-	int any;
+	int has;
 	int err;
 
+	*any = 0;
 	while (root->parent)
 		root = root->parent;
 	err = add_end(&to, top);
@@ -973,8 +1009,10 @@ static int list_words(const struct arbo_ctx *ctx, const struct arbo_node *top,
 	}
 	if (!err && to.seen)
 		sort_ends(&to, top);
-	for (i = 0; !err && i < to.nr; i++)
-		err = node_words(to.nodes[i], ctx, words, &any);
+	for (i = 0; !err && i < to.nr; i++) {
+		err = node_words(to.nodes[i], ctx, words, &has);
+		*any |= has;
+	}
 	free(to.nodes);
 	free(to.seen);
 	return err;
@@ -998,11 +1036,12 @@ int arbo_lookup_default(const struct arbo_ctx *ctx, const char *name,
 			continue;
 		if (path) {
 			/* A list can be empty. So the search ends here. */
-			err = list_words(ctx, node, path, value);
-			found = 1;
-		} else {
-			err = node_words(node, ctx, value, &found);
+			err = list_words(ctx, node, path, value, &found);
+			if (ctx->use != ARBO_DEFINED)
+				found = 1;
+			break;
 		}
+		err = node_words(node, ctx, value, &found);
 	}
 	if (err)
 		cut_words(value, nr);
