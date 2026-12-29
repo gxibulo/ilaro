@@ -298,6 +298,22 @@ before the file is there.
 - `${tgt}` and `${dep}` are the files of the rule, as `$@` and `$+` in make.
   `${log.tgt}` is the target of the rule `log`.
 
+A part of a long command can be another value of the rule. This value can
+have several lines:
+
+```
+bin {
+	tgt ${O}/app.bin
+	dep ${app.tgt}
+	args -O binary
+	args --remove-section .comment
+	cmd objcopy ${args} ${dep} ${tgt}
+}
+```
+
+The two `args` lines are parts of one command,
+`objcopy -O binary --remove-section .comment build/app build/app.bin`.
+
 Several rules can use the same command. This is mostly a stem rule, as `elf`
 in the [example](#example). When the files have no common part in their
 names, the command can be in its own file, here `link.arbo`:
@@ -1184,10 +1200,6 @@ for one program, and 140 ms and 74 MB for 10 programs.
   is one word, `-Ia b` ([Lookups](../libs/arbo/README.md#lookups)). make
   has `addprefix` and `patsubst` for this. In rc, `-I^$dirs` gives
   `-Ia -Ib`.
-- **Long commands.** A `cmd` line cannot continue on the next line
-  ([Not decided yet](../libs/arbo/README.md#not-decided-yet) in arbo). A
-  part of the command can be another value in the same block, as `map`
-  [above](#values).
 - **Mixed messages.** With several commands at the same time, their messages can
   be mixed. ninja collects the messages of a command and prints them in one
   piece. But then the compiler does not write to a terminal, so it uses no

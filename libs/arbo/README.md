@@ -1757,10 +1757,6 @@ item       ::= value-line text-line*
              | empty-line
 ```
 
-## Not decided yet
-
-- Continuing a long line on the next line.
-
 ## API
 
 See `arbo.h`:
