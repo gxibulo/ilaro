@@ -127,8 +127,7 @@ struct arbo_file *arbo_tree_file(struct arbo_tree *t, const char *name,
 	return file;
 }
 
-/* The child of a node whose name is the len bytes at `name`. */
-static struct arbo_node *child_of(const struct arbo_node *node,
+struct arbo_node *arbo_tree_child(const struct arbo_node *node,
 				  const char *name, size_t len)
 {
 	struct arbo_node *child;
@@ -176,7 +175,7 @@ struct arbo_node *arbo_tree_node(struct arbo_tree *t, struct arbo_node *node,
 
 	do {
 		len = strcspn(path, ".");
-		child = child_of(node, path, len);
+		child = arbo_tree_child(node, path, len);
 		if (!child)
 			child = new_node(t, node, path, len);
 		if (!child)
@@ -679,7 +678,7 @@ struct arbo_node *arbo_find(const struct arbo_node *from, const char *path)
 		return NULL;
 	do {
 		len = strcspn(path, ".");
-		node = child_of(node, path, len);
+		node = arbo_tree_child(node, path, len);
 		path += len;
 	} while (node && *path++);
 	return node;

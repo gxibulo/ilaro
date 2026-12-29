@@ -914,8 +914,9 @@ enum arbo_use {
  * typedef arbo_lookup_fn - Give the value of a name.
  * @ctx:   The context of this lookup. Pass it to every arbo function that
  *         the function calls.
- * @name:  The name, as it is written in `${name}`, without the `.` or the
- *         `^` at its start. These only set @from of the context.
+ * @name:  The name, as it is written in `${name}`, without the `.` and the
+ *         `^` at its start. These only set @from of the context. It can
+ *         have `*`, `**` and more `^` in it, see arbo_lookup_default().
  * @value: The function adds the words of the value at its end. It may
  *         hold other words already.
  * @data:  @data of the context.
@@ -942,7 +943,7 @@ typedef int arbo_lookup_fn(const struct arbo_ctx *ctx,
  * @msg:    Gets the message when a result is ARBO_EDATA. It may be NULL.
  * @up:     The context that this lookup was made in. NULL in the context
  *          of the program.
- * @name:   The name that is looked up, without the `.` or the `^` at its
+ * @name:   The name that is looked up, without the `.` and the `^` at its
  *          start. NULL in the context of the program.
  * @use:    How arbo uses the value of @name.
  * @from:   The node where the search for @name starts. For a `${name}` in
@@ -1124,8 +1125,8 @@ int arbo_write_nodes(const struct arbo_node *node, struct bazo_sbuf *sb)
  *         function got.
  * @from:  The node where the search for @name starts, for example the
  *         root of the tree. It may be NULL.
- * @name:  The name, as it is written in `${name}`. It can start with `.`
- *         or with `^`.
+ * @name:  The name, as it is written in `${name}`, with all its `.`, `^`
+ *         and `*`.
  * @use:   How the caller uses the value.
  * @value: Gets the words of the value at its end. On an error, it does not
  *         change.
@@ -1144,24 +1145,32 @@ int arbo_lookup(const struct arbo_ctx *ctx, const struct arbo_node *from,
 /**
  * arbo_lookup_default() - Search the tree for the value of a name.
  * @ctx:   The context that the lookup function got.
- * @name:  The name: a path without `.` or `^` at its start, as "flags" or
- *         "cc.path".
+ * @name:  The name that the function got, or another one, as "flags",
+ *         "cc.path" or "site.*.dir". It does not start with `.`.
  * @value: Gets the words of the value at its end. On an error, it does not
  *         change.
  *
  * This is the lookup of a context without a lookup function. A lookup
  * function calls it for a name that it does not handle itself.
  *
- * It looks for the node @name under @from of @ctx, then under the node
- * above it, and so on up to the root. The first node with a kept value
- * line gives the value: the words of all its kept value lines, in the
- * order of the lines. A kept line without words gives a value with no
- * words. A node without a kept value line gives no value, so the search
- * goes on.
+ * It starts at @from of @ctx and goes step by step through @name: `x.` goes
+ * down to the child x, `*.` down to each child, `**.` to the node itself and
+ * to all nodes below it, and `^` goes up. The last step has no `.` after it.
+ * A node is not there when all lines in it and below it are in false
+ * branches.
  *
- * Return: 0, ARBO_ENOENT when no node gives a value, ARBO_EDATA with a
- * message in @msg of the context, ARBO_ENOMEM, or the code of the lookup
- * function.
+ * Without a star, the steps lead to one node, and its kept value lines give
+ * the value. When it has none, the same steps are done from the node above
+ * @from, and so on up to the root.
+ *
+ * A star gives a list: the words of all nodes where the steps lead to, in the
+ * order of the tree, each node only once. The list can be empty. Only the
+ * steps before the first star are done again from the nodes above @from.
+ *
+ * A kept value line without words is a value too, one with no words.
+ *
+ * Return: 0, ARBO_ENOENT when there is no value, ARBO_EDATA with a message in
+ * @msg of the context, ARBO_ENOMEM, or the code of the lookup function.
  */
 int arbo_lookup_default(const struct arbo_ctx *ctx, const char *name,
 			struct bazo_svec *value) BAZO_MUST_CHECK;

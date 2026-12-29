@@ -279,8 +279,8 @@ static int escape(struct parser *p, const char **sp, const char *end, char *c)
 }
 
 /*
- * Parse `${name}` and add it to the word whose first piece has the number
- * `first`. *sp points to the `${` and moves after the `}`.
+ * Parse a lookup, `${...}`, and add it to the word whose first piece has the
+ * number `first`. *sp points to the `${` and moves after the `}`.
  */
 static int lookup(struct parser *p, size_t first, const char **sp,
 		  const char *end)
@@ -290,16 +290,19 @@ static int lookup(struct parser *p, size_t first, const char **sp,
 	const char *level;
 	char tmp[12];
 
-	/* A `.`, or one or more `^`, can stand before the name. */
+	/* A `.` can stand at the start, and a `^` before each level. */
 	if (s < end && *s == '.')
 		s++;
-	else
+	for (;;) {
 		while (s < end && *s == '^')
 			s++;
-	for (;;) {
 		level = s;
-		while (s < end && is_plain(*s))
+		while (s < end && (is_plain(*s) || *s == '*'))
 			s++;
+		if (memchr(level, '*', (size_t)(s - level)) &&
+		    strncmp(level, "**", (size_t)(s - level)))
+			return error(p, "'*' and '**' must be whole name "
+				     "levels in '${}'");
 		if (s == end)
 			return error(p, "'${' without '}'");
 		if (s == level && (*s == '}' || *s == '.'))

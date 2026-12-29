@@ -20,6 +20,56 @@ log {
 - [Format](#format) and [Library](#library) have all rules and details.
   Look there when you have a question.
 
+## How to write a lookup
+
+`${name}` is a lookup: it stands for the words of another name in the file.
+So you write a value once and use it in many places. The signs `.`, `^`, `*`
+and `**` tell arbo in which blocks it looks for the name.
+
+In this example, the word of each `dir` says where it is:
+
+```
+port 80
+dir root
+site {
+	dir site
+	blog {
+		dir blog
+		# the lookups of the table are here
+		new {
+			dir new
+		}
+		old {
+			dir old
+		}
+	}
+	shop {
+		dir shop
+	}
+}
+```
+
+| You write      | You get                                                  | In the example     |
+|----------------|----------------------------------------------------------|--------------------|
+| `${dir}`       | `dir` of this block                                      | `blog`             |
+| `${port}`      | not in this block: `port` of the nearest block around it | `80`               |
+| `${old.dir}`   | `dir` of the block `old` in this block                   | `old`              |
+| `${^dir}`      | one block up, `dir`                                      | `site`             |
+| `${^shop.dir}` | one block up, `dir` of the block `shop`                  | `shop`             |
+| `${.dir}`      | `dir` at the root, outside of all blocks                 | `root`             |
+| `${*.dir}`     | `dir` of each block in this block                        | `new` `old`        |
+| `${^*.dir}`    | one block up, `dir` of each block                        | `blog` `shop`      |
+| `${**.dir}`    | `dir` of this block and all blocks in it, at all levels  | `blog` `new` `old` |
+| `${.**.dir}`   | each `dir` in the file                                   | all six words      |
+
+- Without a star, you get one value. arbo looks in this block first, then in
+  the block around it, and so on, up to the root. When no block has the name,
+  this is an error.
+- With a star, you get a list: the words of all names that arbo finds. The
+  list can be empty, and this is not an error.
+- You can combine the signs in other ways too. [Lookups](#lookups) has all
+  rules, with an example for each one.
+
 ## Tutorial
 
 This tutorial writes the configuration file of a small web server. It
@@ -151,6 +201,37 @@ site.shop {
 Now `site.shop.dir` is `/mnt/disk2/shop`, and `site.blog.dir` is still
 `/srv/blog`. When arbo finds no value for a name, it reports an error.
 
+### Values of other blocks
+
+One more computer can use the shop. So the shop gets an `allow` of its own,
+with the words from outside of its block and a new one:
+
+```
+allow 10.0.0.1
+allow 10.0.0.2
+site.shop {
+	allow ${^allow} 10.0.0.3
+}
+```
+
+`^` means that arbo starts one block up. Without it, the line asks for its
+own value, and this is an error. Now `site.shop.allow` has three words:
+`10.0.0.1`, `10.0.0.2` and `10.0.0.3`.
+
+The server copies the directories of all sites to another disk. `*` stands
+for each name in `site`:
+
+```
+site.blog.dir /srv/blog
+site.shop.dir /srv/shop
+backup ${site.*.dir}
+```
+
+`backup` has two words, `/srv/blog` and `/srv/shop`. With a third site, it has
+three words, and its line stays the same.
+
+[Lookups](#lookups) has all rules for `${}`, with examples.
+
 ### Choose lines
 
 During a test, the log needs more details. So its level depends on
@@ -238,10 +319,13 @@ site.blog {
 site.shop {
 	title "My shop"
 	dir ${base}/shop
+	allow ${^allow} 10.0.0.3
 	message
 		| The shop is closed today.
 		| Please come back tomorrow.
 }
+
+backup ${site.*.dir}
 ```
 
 The program gets these names and words:
@@ -259,7 +343,9 @@ site.blog.title "My first site"
 site.blog.dir /srv/blog
 site.shop.title "My shop"
 site.shop.dir /srv/shop
+site.shop.allow 10.0.0.1 10.0.0.2 10.0.0.3
 site.shop.message "The shop is closed today.\nPlease come back tomorrow."
+backup /srv/blog /srv/shop
 ```
 
 Every arbo file works in this way. It is a list of names with their
@@ -312,6 +398,7 @@ example:
 | `allow` | The address of a computer that can use the server. It can be on more than one line |
 | `log.level` | How much the server writes to its log, from 1 to 3 |
 | `site.NAME.dir` | The directory of a site. You choose `NAME`, such as `blog` |
+| `backup` | The directories that the server copies to another disk |
 
 Another program has other names, but you write its file in the same way.
 
@@ -628,42 +715,204 @@ cost 5$ $base
 - Lookups work in words and in expressions, but not in names and in text
   lines.
 
-arbo looks for the name at the level of the line, and then at each level
-above it. The first name with a value is used:
+The text in `${}` is a path: it says how arbo goes through the blocks. There
+are two kinds of paths:
 
-| Lookup in the block `site.blog` | arbo looks for |
-|---|---|
-| `${base}` | `site.blog.base`, `site.base`, `base` |
-| `${log.level}` | `site.blog.log.level`, `site.log.level`, `log.level` |
-| `${^base}` | `site.base`, `base`: each `^` skips one level |
-| `${.base}` | `base`: after a `.`, the name is a full path |
+- A path without a star asks for one value. When there is none, this is an
+  error.
+- A path with a `*` or a `**` asks for a list. The list can be empty.
+
+#### The steps of a path
+
+arbo starts in the block with the `${}`. Each step goes to another block:
+
+| Step             | arbo goes                                           |
+|------------------|-----------------------------------------------------|
+| `name.`          | down, into the block `name`                         |
+| `^`              | up, into the block around this one                  |
+| `*.`             | down, into each block                               |
+| `**.`            | into this block and all blocks in it, at all levels |
+| `.` at the start | to the root: outside of all blocks                  |
+
+The path ends with a name without a dot. The words of this name are the
+result.
+
+[How to write a lookup](#how-to-write-a-lookup) has an example for each step.
+A path can have more steps. In the same example:
+
+| Lookup in `site.blog` | arbo goes to                                       | Words                            |
+|-----------------------|----------------------------------------------------|----------------------------------|
+| `${^^dir}`            | `site`, then the root                              | `root`                           |
+| `${.site.shop.dir}`   | the root, `site`, then `shop`                      | `shop`                           |
+| `${old.^dir}`         | `old`, then back to `site.blog`                    | `blog`                           |
+| `${*.^dir}`           | `new` and `old`, then back to `site.blog`          | `blog`, only once                |
+| `${^*.old.dir}`       | `site`, then `blog` and `shop`, then `old` in each | `old`                            |
+| `${^**.dir}`          | `site`, then `site` and all blocks in it           | `site` `blog` `new` `old` `shop` |
+| `${old.*}`            | `old`, then each name in it                        | `old`                            |
+
+After a star, a block that has no place for the next step gives nothing. This
+is not an error: in `${^*.old.dir}`, the block `shop` has no `old`.
+
+#### One value: arbo tries again from the block around it
+
+When a path without a star finds no value, arbo tries the same path again
+from the block around it, and so on, up to the root. It uses the first value
+that it finds:
 
 ```
-allow 10.0.0.1
+log.file /var/log/web.log
+log.level 1
 site {
-	# two words: `10.0.0.1` and `10.0.0.2`
-	allow ${^allow} 10.0.0.2
+	log.level 3
 	blog {
-		# two words: `10.0.0.1` and `10.0.0.2`
-		both ${allow}
-		# one word: `10.0.0.1`
-		first ${.allow}
+		# one word: `3`
+		level ${log.level}
+		# one word: `/var/log/web.log`
+		file ${log.file}
 	}
 }
 ```
 
-- The line `site.blog.both ${allow}` gives the same words as the line
-  `both ${allow}` in the block, also when it is outside the block.
-- A name whose lines are all in false branches has no value, so the
-  search goes on.
-- In an expression, the search starts at the level of the block around
-  the `if`.
-- A lookup in the found value starts at the level of the line that has
-  this value.
-- A name without a value is an error: `unknown name 'allow'`.
-- A value that needs itself is an error. In a block, the line
-  `allow ${allow} 10.0.0.2` gives `loop: allow -> allow`. Write
-  `${^allow}`.
+| Try                 | `${log.level}`                  | `${log.file}`                  |
+|---------------------|---------------------------------|--------------------------------|
+| 1. from `site.blog` | `site.blog.log.level`: no value | `site.blog.log.file`: no value |
+| 2. from `site`      | `site.log.level`: `3`           | `site.log.file`: no value      |
+| 3. from the root    | not needed                      | `log.file`: `/var/log/web.log` |
+
+- When the last try finds nothing, this is an error, such as
+  `unknown name 'log.file'`.
+- A block can change one name of a group, as `site` does with `log.level`. The
+  other names of `log` come from the root. So arbo gives no message when you
+  forget a name in `site.log` and the `log` at the root has it.
+- With a `.` at the start, there is only one try. `${.log.level}` is `1`.
+
+A `^` is one step up in each try. With it, a line can add words to a value
+from outside of its block:
+
+```
+allow 10.0.0.1
+site {
+	blog {
+		# two words: `10.0.0.1` and `10.0.0.2`
+		allow ${^allow} 10.0.0.2
+	}
+}
+```
+
+| Try                 | `${^allow}`                          |
+|---------------------|--------------------------------------|
+| 1. from `site.blog` | up to `site`, `site.allow`: no value |
+| 2. from `site`      | up to the root, `allow`: `10.0.0.1`  |
+
+Without the `^`, the line asks for its own value. This is an error:
+`loop: allow -> allow`.
+
+#### A list: arbo does not try again
+
+A path with a star gives the words of all names that it finds. They have the
+order of the file, with all names of one block together. When arbo finds
+nothing, the list is empty:
+
+```
+admin.page admin.html
+site {
+	blog {
+		title "My blog"
+		dir /srv/blog
+	}
+	shop {
+		title "My shop"
+		dir /srv/shop
+		test 1
+	}
+	# two words: `My blog` and `My shop`
+	titles ${*.title}
+	# no word: arbo does not try the root, where `admin` has a `page`
+	pages ${*.page}
+	# one word: `/srv/shop`, the `dir` of each block that has a `test`
+	tests ${*.test.^dir}
+}
+```
+
+A typing error after a star, as in `${*.titel}`, also gives an empty list. arbo
+gives no message.
+
+Only the steps before the first star are tried again from the blocks around.
+So a block can use a list from outside:
+
+```
+disk {
+	fast.size 100
+	big.size 800
+}
+site.blog {
+	# two words: `100` and `800`, because the root has a `disk`
+	sizes ${disk.*.size}
+	# error: `unknown name 'disc.*.size'`, because no block has a `disc`
+	wrong ${disc.*.size}
+}
+```
+
+A `**` also goes into the block of its line. So a line can find itself. Write
+`*.**.` for only the blocks below:
+
+```
+site {
+	blog {
+		dir /srv/blog
+		old.dir /srv/old
+	}
+	# error: `loop: **.dir -> **.dir`, because `site.dir` is this line
+	dir ${**.dir}
+	# two words: `/srv/blog` and `/srv/old`
+	dir ${*.**.dir}
+}
+```
+
+A star is a whole name. So `${s*.dir}` is an error.
+
+#### Lines that do not count
+
+A line in a false branch is not there, for each step of a path:
+
+```
+debug 0
+log.level 1
+site {
+	if ${debug}
+		log.level 3
+		blog.test 1
+	endif
+	blog.dir /srv/blog
+	shop.dir /srv/shop
+	shop.test 1
+	# one word: `1`, because `site.log.level` is not there
+	level ${log.level}
+	# one word: `/srv/shop`, because `site.blog.test` is not there
+	tests ${*.test.^dir}
+}
+```
+
+#### The block where arbo starts
+
+arbo starts in the block of the line that has the `${}`. A line with dots in
+its name is in a block too:
+
+```
+base /srv
+dir ${base}/www
+site.blog.base /mnt
+# one word: `/mnt/blog`, because this line is in the block `site.blog`
+site.blog.dir ${base}/blog
+site.shop {
+	base /data
+	# one word: `/srv/www`, because the `${base}` in the line `dir` starts
+	# at the root
+	copy ${^dir}
+}
+```
+
+- In an expression, arbo starts in the block around the `if`.
 - A program can have a rule of its own for `${}`, see
   [The lookup function](#the-lookup-function).
 
@@ -1070,7 +1319,7 @@ struct arbo_ctx ctx = ARBO_CTX_INIT(lookup, NULL, &msg);
   returns the result of `arbo_error()`.
 - `ctx->from` is the node where the search starts. A `.` and a `^`
   before the name only change this node, so the function gets the name
-  without them.
+  without them. It gets a `*`, and a `^` after a dot, as they are written.
 - `ctx->use` is `ARBO_NUMBER` when arbo needs a number, as in
   `if ${debug}`, and `ARBO_TEXT` when not. So a function can give `1`
   for a condition and `yes` for a word.
@@ -1352,7 +1601,7 @@ function must follow this rule.
   `include` lines of each file in a block, it has the lines of 95,901 files,
   see [Files that need each other](#files-that-need-each-other).
 - 100 lookups can wait for each other (`ARBO_MAX_LOOKUPS`). They need
-  about 300 KB of stack, or up to 2 MB with many parentheses.
+  about 400 KB of stack, or up to 2 MB with many parentheses.
 - A value can be very large. When each name has the value of the name before
   it twice, as in `b ${a} ${a}`, the number of words doubles with each name.
   20 such names have 2,000,000 words. So a program that reads files from an
@@ -1416,7 +1665,8 @@ wchar      ::= [^#x20#x9"#x0]
 string     ::= '"' (qchar | escape | lookup)* '"'
 qchar      ::= [^"\#x0]
 escape     ::= '\' ([^A-Za-z0-9#x0] | 'n' | 'r' | 't')
-lookup     ::= '${' ('.' | '^'+)? name '}'
+lookup     ::= '${' '.'? step ('.' step)* '}'
+step       ::= '^'* (level | '*' | '**')
 
 S          ::= #x20 | #x9
 ```

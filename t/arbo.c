@@ -90,6 +90,7 @@ static const struct var vars[] = {
 	{ "T", { "linux" } },
 	{ "Q", { "\"q\"", "${A}", "\\" } },
 	{ "a.b", { "7" } },
+	{ "a.^*.b", { "8" } },
 	{ NULL, { NULL } }
 };
 
@@ -103,6 +104,9 @@ static int nlookups;	/* calls of lookup() */
 /* The end of the message for a character that is not in a name. */
 #define NOT_IN_NAME \
 	" in '${}'; the name has only letters, digits, '_' and '.'"
+
+/* The message for a `*` that is only a part of a name. */
+#define STARS "'*' and '**' must be whole name levels in '${}'"
 
 /* The end of the message for a comment that is not a line of its own. */
 #define OWN_LINE "; write it on a line of its own"
@@ -1122,22 +1126,37 @@ static void syntax(void)
 	check(bad("a ${}\n", "f:1: empty name level in '${}'"));
 	check(bad("a ${a..b}\n", "f:1: empty name level in '${}'"));
 	check(bad("a ${a.}\n", "f:1: empty name level in '${}'"));
-	/* A `.`, or one or more `^`, can stand only before the name. */
+	/* A `.` can stand at the start, and a `^` only before a level. */
 	check(bad("a ${.}\n", "f:1: empty name level in '${}'"));
 	check(bad("a ${^}\n", "f:1: empty name level in '${}'"));
 	check(bad("a ${^^}\n", "f:1: empty name level in '${}'"));
 	check(bad("a ${..a}\n", "f:1: empty name level in '${}'"));
 	check(bad("a ${^.a}\n", "f:1: empty name level in '${}'"));
 	check(bad("a ${.a.}\n", "f:1: empty name level in '${}'"));
-	check(bad("a ${.^a}\n", "f:1: unexpected '^'" NOT_IN_NAME));
+	check(bad("a ${a.^}\n", "f:1: empty name level in '${}'"));
+	check(bad("a ${a.^.b}\n", "f:1: empty name level in '${}'"));
 	check(bad("a ${a^}\n", "f:1: unexpected '^'" NOT_IN_NAME));
-	check(bad("a ${a.^b}\n", "f:1: unexpected '^'" NOT_IN_NAME));
+	check(bad("a ${a^b}\n", "f:1: unexpected '^'" NOT_IN_NAME));
 	check(bad("a ${^a^}\n", "f:1: unexpected '^'" NOT_IN_NAME));
+	check(bad("a ${*^b}\n", "f:1: unexpected '^'" NOT_IN_NAME));
 	check(bad("a ${^ a}\n", "f:1: unexpected space" NOT_IN_NAME));
 	check(bad("a ${^\n", "f:1: '${' without '}'"));
 	check(bad("a ${.", "f:1: '${' without '}'"));
 	check(bad("if ${^}\nendif\n", "f:1: empty name level in '${}'"));
-	check(bad("if ${.^a}\nendif\n", "f:1: unexpected '^'" NOT_IN_NAME));
+	/* A `*` is a whole level. */
+	check(bad("a ${*b}\n", "f:1: " STARS));
+	check(bad("a ${b*}\n", "f:1: " STARS));
+	check(bad("a ${b.***.c}\n", "f:1: " STARS));
+	check(bad("a ${**b}\n", "f:1: " STARS));
+	check(bad("a ${*b*}\n", "f:1: " STARS));
+	check(bad("if ${.^b*c.d}\nendif\n", "f:1: " STARS));
+	check(bad("a ${*.}\n", "f:1: empty name level in '${}'"));
+	check(bad("a ${* }\n", "f:1: unexpected space" NOT_IN_NAME));
+	check(bad("a ${*\n", "f:1: '${' without '}'"));
+	/* Only a lookup has a `*` or a `^`. */
+	check(bad("*.a 1\n", "f:1: unexpected '*' at the start of the line"));
+	check(bad("a.* 1\n", "f:1: '.' without a name level after it"));
+	check(bad("a.^b 1\n", "f:1: '.' without a name level after it"));
 	check(bad("if \"${a^}\" eq \"\"\nendif\n",
 		  "f:1: unexpected '^'" NOT_IN_NAME));
 	check(bad("a ${a b}\n", "f:1: unexpected space in '${}'; the name "
@@ -2910,6 +2929,8 @@ static void prefixes(void)
 	check(sees("p.q.x ${^A}\n", "A", ARBO_TEXT, "p", 1));
 	check(sees("x ${.A}\n", "A", ARBO_TEXT, "", 1));
 	check(sees("x ${^a.b}\n", "a.b", ARBO_TEXT, "-", 1));
+	check(sees("p.q {\n x ${^a.^*.b}\n}\n", "a.^*.b", ARBO_TEXT, "p", 2));
+	check(sees("p.q {\n x ${.^a.b}\n}\n", "a.b", ARBO_TEXT, "-", 2));
 	check(sees("p {\n if ${^A}\n  x 1\n endif\n}\n", "A", ARBO_NUMBER, "",
 		   2));
 	check(sees("p {\n if ${.X} == 16\n  x 1\n endif\n}\n", "X",
@@ -2949,6 +2970,372 @@ static void prefixes(void)
 	check(said(&msg, "unknown name '.flags'") && value.nr == 10);
 	bazo_svec_release(&value);
 	release(&t);
+	bazo_sbuf_release(&msg);
+}
+
+/* The tree for the steps of a path. Each `dir` has the name of its block. */
+#define SITES \
+	"dir root\n" \
+	"site {\n" \
+	"\tdir site\n" \
+	"\tblog {\n" \
+	"\t\tdir blog\n" \
+	"\t\ttags {\n" \
+	"\t\t\tdir tags\n" \
+	"\t\t}\n" \
+	"\t}\n" \
+	"\tshop {\n" \
+	"\t\tdir shop\n" \
+	"\t}\n" \
+	"}\n" \
+	"mail {\n" \
+	"\tdir mail\n" \
+	"\tshop {\n" \
+	"\t\tdir mail_shop\n" \
+	"\t}\n" \
+	"}\n"
+
+/*
+ * Is `want` the value of `${path}` in the block `site.blog` of SITES, with a
+ * space between its words? NULL: the name is unknown.
+ */
+static int leads(const char *path, const char *want)
+{
+	struct tree t = TREE_INIT;
+	struct bazo_sbuf sb = BAZO_SBUF_INIT;
+	struct bazo_sbuf msg = BAZO_SBUF_INIT;
+	struct arbo_ctx none = ARBO_CTX_INIT(NULL, NULL, &msg);
+	struct bazo_svec words = BAZO_SVEC_INIT;
+	int err;
+	int ok;
+
+	check(!bazo_sbuf_addf(&sb, SITES "site.blog.x \"${%s}\"\n", path));
+	ok = !parse(&t, sb.buf, &msg) && sound(&t);
+	err = arbo_eval_one(arbo_find(t.root, "site.blog.x"), &none, &words,
+			    NULL);
+	if (want) {
+		ok = ok && !err && words.nr == 1 && !strcmp(words.v[0], want);
+	} else {
+		bazo_sbuf_setlen(&sb, 0);
+		check(!bazo_sbuf_addf(&sb, "f:20: unknown name '%s'", path));
+		ok = ok && err == ARBO_EDATA && said(&msg, sb.buf);
+	}
+	if (!ok)
+		printf("# %s is '%s' %s\n", path, words.nr ? words.v[0] : "",
+		       msg.buf);
+	release(&t);
+	bazo_svec_release(&words);
+	bazo_sbuf_release(&sb);
+	bazo_sbuf_release(&msg);
+	return ok;
+}
+
+/* `name.`, `*.` and `**.` go down, `^` goes up, at any place of a path. */
+static void steps(void)
+{
+	/* One name, and names with dots. */
+	check(leads("dir", "blog"));
+	check(leads("^dir", "site"));
+	check(leads("^^dir", "root"));
+	check(leads(".dir", "root"));
+	check(leads("tags.dir", "tags"));
+	check(leads("shop.dir", "shop"));
+	check(leads("^shop.dir", "shop"));
+	check(leads("mail.dir", "mail"));
+	check(leads(".mail.shop.dir", "mail_shop"));
+	/* A `*` is each name at its level, in the order of the tree. */
+	check(leads("*.dir", "tags"));
+	check(leads("^*.dir", "blog shop"));
+	check(leads("^^*.dir", "site mail"));
+	check(leads(".*.dir", "site mail"));
+	check(leads(".site.*.dir", "blog shop"));
+	check(leads(".*.shop.dir", "shop mail_shop"));
+	check(leads(".*.*.dir", "blog shop mail_shop"));
+	check(leads("^*.*.dir", "tags"));
+	check(leads("^blog.*.dir", "tags"));
+	check(leads("shop.*", "shop"));
+	check(leads(".mail.*", "mail"));
+	check(leads(".mail.*.*", "mail_shop"));
+	/* A `**` is the block itself and all blocks below it. */
+	check(leads("**.dir", "blog tags"));
+	check(leads("*.**.dir", "tags"));
+	check(leads("^**.dir", "site blog tags shop"));
+	check(leads(".**.dir", "root site blog tags shop mail mail_shop"));
+	check(leads(".*.**.dir", "site blog tags shop mail mail_shop"));
+	check(leads(".**.*.dir", "site blog tags shop mail mail_shop"));
+	check(leads(".**.**.dir", "root site blog tags shop mail mail_shop"));
+	check(leads(".**.shop.dir", "shop mail_shop"));
+	check(leads("^**.tags.dir", "tags"));
+	check(leads("tags.**.dir", "tags"));
+	check(leads("shop.**", "shop"));
+	/* A `^` after a dot goes back up. */
+	check(leads("tags.^dir", "blog"));
+	check(leads("tags.^^dir", "site"));
+	check(leads("shop.^dir", "site"));
+	check(leads("shop.^blog.dir", "blog"));
+	check(leads("shop.^*.dir", "blog shop"));
+	check(leads("shop.^**.dir", "site blog tags shop"));
+	check(leads("site.blog.^^dir", "root"));
+	/* So `shop.^` keeps the blocks that have a `shop`. */
+	check(leads(".*.shop.^dir", "site mail"));
+	check(leads(".**.shop.^dir", "site mail"));
+	check(leads(".**.tags.^^shop.dir", "shop"));
+	/* Three names and two of them lead to one block: it counts once. */
+	check(leads("*.^dir", "blog"));
+	check(leads("^**.^dir", "root site blog tags shop"));
+	/* A list can be empty. Then the search ends, also below the root. */
+	check(leads("*.*.dir", ""));
+	check(leads("*.none", ""));
+	check(leads("**.none", ""));
+	check(leads(".*.^^dir", ""));
+	check(leads("tags.*.shop.dir", ""));
+	check(leads("dir.*", ""));
+	/* The names before the first star are searched above. */
+	check(leads("shop.*.dir", ""));
+	check(leads("shop.**.dir", "shop"));
+	check(leads("mail.*.dir", "mail_shop"));
+	check(leads("mail.^*.dir", "site mail"));
+	/* No such name, and no block above the root. */
+	check(leads("none.dir", NULL));
+	check(leads("none.^dir", NULL));
+	check(leads("none.*.dir", NULL));
+	check(leads("none.**.dir", NULL));
+	check(leads(".shop.dir", NULL));
+	check(leads(".shop.*.dir", NULL));
+	check(leads("^^^dir", NULL));
+	check(leads("^^^*.dir", NULL));
+	check(leads(".^dir", NULL));
+	check(leads(".^**.dir", NULL));
+	check(leads("shop.^^^dir", NULL));
+	check(leads("shop.^^^*.dir", NULL));
+}
+
+/* A lookup function that checks: an error does not change the value. */
+static int all_or_none(const struct arbo_ctx *ctx, const char *name,
+		       struct bazo_svec *value, void *data)
+{
+	size_t nr = value->nr;
+	int err = arbo_lookup_default(ctx, name, value);
+
+	*(int *)data += err == ARBO_EDATA;
+	check(!err || value->nr == nr);
+	return err;
+}
+
+/* The values that a `*` or a `**` collects. */
+static void stars(void)
+{
+	struct tree t = TREE_INIT;
+	struct bazo_sbuf sb = BAZO_SBUF_INIT;
+	struct bazo_sbuf msg = BAZO_SBUF_INIT;
+	struct arbo_ctx none = ARBO_CTX_INIT(NULL, NULL, &msg);
+	struct bazo_svec words = BAZO_SVEC_INIT;
+	static const char *const wrong[] = {
+		"", "^", ".", "a.", "a..b", "a.^", "***.b", "*b.c", "b*", "**b"
+	};
+	int errors = 0;
+	size_t i;
+
+	/* All words of all kept lines. A name without the value is skipped. */
+	check(finds("debug 0\n"
+		    "site {\n"
+		    "\tblog {\n"
+		    "\t\tpage a b\n"
+		    "\t\tpage c\n"
+		    "\t\tif ${debug}\n"
+		    "\t\t\tpage d\n"
+		    "\t\tendif\n"
+		    "\t}\n"
+		    "\tif ${debug}\n"
+		    "\t\twiki.page e\n"
+		    "\tendif\n"
+		    "\tshop {\n"
+		    "\t\tpage\n"
+		    "\t}\n"
+		    "\ttitle x\n"
+		    "\tmail.page \"f g\"\n"
+		    "\tall ${*.page} end\n"
+		    "\tone \"${*.page}\" x${*.page}y\n"
+		    "}\n",
+		    "debug=[0]\n"
+		    "site.blog.page=[a][b]\n"
+		    "site.blog.page=[c]\n"
+		    "site.shop.page=\n"
+		    "site.title=[x]\n"
+		    "site.mail.page=[f g]\n"
+		    "site.all=[a][b][c][f g][end]\n"
+		    "site.one=[a b c f g][xa b c f gy]\n"));
+	/* An empty list is a value. arbo does not look at the level above. */
+	check(finds("a.page x\n"
+		    "site {\n"
+		    "\tblog.title y\n"
+		    "\tall ${*.page} end\n"
+		    "\tdeep ${**.page}\n"
+		    "\tpage ${*.page}\n"
+		    "\tone \"${*.page}\"\n"
+		    "}\n",
+		    "a.page=[x]\nsite.blog.title=[y]\nsite.all=[end]\n"
+		    "site.deep=\nsite.page=\nsite.one=[]\n"));
+	/* The order of the tree: a name comes before the lines after it. */
+	check(finds("a {\n"
+		    "\tb {\n"
+		    "\t\tx 1\n"
+		    "\t}\n"
+		    "\tx 2\n"
+		    "}\n"
+		    "c.x 3\n"
+		    "a.d.x 4\n"
+		    "all ${**.x}\n"
+		    "up ${a.**.x.^*}\n"
+		    "x 5\n",
+		    "a.b.x=[1]\na.x=[2]\na.d.x=[4]\nc.x=[3]\n"
+		    "all=[1][2][4][3][5]\nup=[1][2][4]\nx=[5]\n"));
+	/* A group can collect the values of its names for the level above. */
+	check(finds("site {\n"
+		    "\tblog {\n"
+		    "\t\told.page a\n"
+		    "\t\tnew.page b\n"
+		    "\t\tpage ${*.page} c\n"
+		    "\t}\n"
+		    "\tshop.page d\n"
+		    "\tpage ${*.page}\n"
+		    "}\n"
+		    "page ${*.page}\n",
+		    "site.blog.old.page=[a]\n"
+		    "site.blog.new.page=[b]\n"
+		    "site.blog.page=[a][b][c]\n"
+		    "site.shop.page=[d]\n"
+		    "site.page=[a][b][c][d]\n"
+		    "page=[a][b][c][d]\n"));
+	/* The lookups in a found value start at the line with this value. */
+	check(finds("dir x\n"
+		    "a {\n\tdir y\n\tpage ${dir}/1\n}\n"
+		    "b {\n\tpage ${dir}/2 ${^a.^dir}\n}\n"
+		    "all ${*.page}\n",
+		    "dir=[x]\na.dir=[y]\na.page=[y/1]\nb.page=[x/2][x]\n"
+		    "all=[y/1][x/2][x]\n"));
+	/* In a condition, and with the function of a program. */
+	check(finds("a.on 1\nif ${*.on}\n\tb 1\nendif\n"
+		    "if \"${*.on}\" eq \"1\"\n\tc 1\nendif\n",
+		    "a.on=[1]\nb=[1]\nc=[1]\n"));
+	check(misses("a.on 1\nb.on 1\nif ${*.on}\n\tc 1\nendif\n",
+		     "f:3: ${*.on} is '1 1', which is not a number"));
+
+	/* A star can find the line itself. A `*.` before the `**` helps. */
+	check(misses("a 1\nb ${*}\n", "f:2: loop: * -> *"));
+	check(misses("a.b 1\nb ${**.b}\n", "f:2: loop: **.b -> **.b"));
+	check(finds("a.b 1\nb ${*.**.b}\n", "a.b=[1]\nb=[1]\n"));
+	check(misses("a.b 1 ${nope}\nc ${*.b}\n",
+		     "f:1: unknown name 'nope'"));
+
+	/* The first name has a value, and the second one an error. */
+	check(fails_with(all_or_none, &errors,
+			 "x \"${*.b}\"\na.b 1\nc.b 2 ${nope}\n",
+			 "f:3: unknown name 'nope'") && errors == 1);
+
+	/* A program can ask for a path. A wrong one is an unknown name. */
+	check(!parse(&t, "a 1\na.b 2\nc.b 3\n", &msg));
+	check(!bazo_svec_push(&words, "old"));
+	check(!arbo_lookup(&none, t.root, "*.b", ARBO_TEXT, &words));
+	check(words.nr == 3 && !strcmp(words.v[1], "2") &&
+	      !strcmp(words.v[2], "3") && said(&msg, ""));
+	check(!arbo_lookup(&none, arbo_find(t.root, "c"), "b.^^a.b", ARBO_TEXT,
+			   &words));
+	check(words.nr == 4 && !strcmp(words.v[3], "2"));
+	for (i = 0; i < sizeof(wrong) / sizeof(*wrong); i++) {
+		bazo_sbuf_setlen(&msg, 0);
+		bazo_sbuf_setlen(&sb, 0);
+		check(!bazo_sbuf_addf(&sb, "unknown name '%s'", wrong[i]));
+		check(arbo_lookup(&none, t.root, wrong[i], ARBO_TEXT,
+				  &words) == ARBO_EDATA);
+		check(said(&msg, sb.buf) && words.nr == 4);
+	}
+	release(&t);
+
+	/* A long path in a deep tree needs no stack for each step. */
+	bazo_sbuf_setlen(&sb, 0);
+	bazo_sbuf_setlen(&msg, 0);
+	for (i = 0; i < 100000; i++)
+		check(!bazo_sbuf_addstr(&sb, i ? ".a" : "a"));
+	check(!bazo_sbuf_addstr(&sb, " deep\nx ${"));
+	for (i = 0; i < 100000; i++)
+		check(!bazo_sbuf_addstr(&sb, i ? ".*" : "*"));
+	check(!bazo_sbuf_addstr(&sb, "}\n"));
+	check(!parse(&t, sb.buf, &msg));
+	check(!arbo_eval_one(arbo_find(t.root, "x"), &none, &words, NULL));
+	check(words.nr == 5 && !strcmp(words.v[4], "deep") && said(&msg, ""));
+	release(&t);
+	bazo_svec_release(&words);
+	bazo_sbuf_release(&sb);
+	bazo_sbuf_release(&msg);
+}
+
+/* A line in a false `if` is not there, for no name of a path. */
+static void steps_if(void)
+{
+	struct tree t = TREE_INIT;
+	struct bazo_sbuf msg = BAZO_SBUF_INIT;
+	struct arbo_ctx none = ARBO_CTX_INIT(NULL, NULL, &msg);
+	struct bazo_svec words = BAZO_SVEC_INIT;
+
+	/* The last name, and a name before a `^`. */
+	check(finds("on 0\n"
+		    "site {\n"
+		    "\tblog {\n"
+		    "\t\ttitle x\n"
+		    "\t\tif ${on}\n"
+		    "\t\t\tpage a\n"
+		    "\t\tendif\n"
+		    "\t}\n"
+		    "\tshop {\n"
+		    "\t\ttitle y\n"
+		    "\t\tpage b\n"
+		    "\t}\n"
+		    "\tone ${*.page}\n"
+		    "\ttwo ${*.page.^title}\n"
+		    "\tthree ${**.page.^title}\n"
+		    "}\n",
+		    "on=[0]\nsite.blog.title=[x]\nsite.shop.title=[y]\n"
+		    "site.shop.page=[b]\nsite.one=[b]\nsite.two=[y]\n"
+		    "site.three=[y]\n"));
+	/* A name before the first star: arbo takes the one above. */
+	check(finds("on 0\n"
+		    "shop.a.page x\n"
+		    "site {\n"
+		    "\tif ${on}\n"
+		    "\t\tshop {\n"
+		    "\t\t\tb.page y\n"
+		    "\t\t}\n"
+		    "\tendif\n"
+		    "\tone ${shop.*.page}\n"
+		    "\ttwo ${shop.a.page}\n"
+		    "\tthree ${shop.^*.b}\n"
+		    "}\n",
+		    "on=[0]\nshop.a.page=[x]\nsite.one=[x]\nsite.two=[x]\n"
+		    "site.three=\n"));
+	check(misses("if 0\n\tshop.a 1\nendif\nx ${shop.*}\n",
+		     "f:4: unknown name 'shop.*'"));
+	check(misses("if 0\n\tshop.a 1\nendif\ny 1\nx ${shop.^y}\n",
+		     "f:5: unknown name 'shop.^y'"));
+	/* One line is enough: a value, a value below it, or an empty block. */
+	check(finds("a {\n\tif 0\n\t\tb 1\n\telse\n\t\tb.c.d\n\tendif\n}\n"
+		    "y 1\nx ${a.b.^^y} ${a.b.*} end\n",
+		    "a.b.c.d=\ny=[1]\nx=[1][end]\n"));
+	check(finds("if 0\n\ta 1\nendif\na {\n}\nx ${a.*} end\n",
+		    "a\nx=[end]\n"));
+	/* The condition can have an error, or need the value itself. */
+	check(misses("if ${no}\n\ta.b 1\nendif\nx ${a.*}\n",
+		     "f:1: unknown name 'no'"));
+	check(misses("y 1\nx ${a.^y}\nif ${x}\n\ta 1\nendif\n",
+		     "f:2: loop: a.^y -> x -> a.^y"));
+
+	/* A path of names needs only the conditions of its last name. */
+	check(!parse(&t, "if ${no}\n\ta.b 1\nendif\na.c 2\nx ${a.c}\n",
+		     &msg));
+	check(!arbo_eval_one(arbo_find(t.root, "x"), &none, &words, NULL));
+	check(words.nr == 1 && !strcmp(words.v[0], "2") && said(&msg, ""));
+	release(&t);
+	bazo_svec_release(&words);
 	bazo_sbuf_release(&msg);
 }
 
@@ -4986,6 +5373,18 @@ static void nomem_eval(void)
 	check(n > 3 && n < 1000 && found.nr == 7 &&
 	      !strcmp(found.v[5], "-I/usr/include") &&
 	      !strcmp(found.v[6], "-O2"));
+	for (n = 1; n < 1000; n++) {
+		test_fail_alloc(n);
+		err = arbo_lookup(&none, t.root, "*.^*.flags", ARBO_TEXT,
+				  &found);
+		test_fail_alloc(0);
+		if (!err)
+			break;
+		check(err == ARBO_ENOMEM && !msg.len && found.nr == 7);
+	}
+	/* 4 names lead to the root, and its value has 3 words. */
+	check(n > 10 && n < 1000 && found.nr == 10 &&
+	      !strcmp(found.v[9], "/usr x"));
 	bazo_svec_release(&found);
 	for (n = 1; n < 1000; n++) {
 		test_fail_alloc(n);
@@ -6406,6 +6805,195 @@ static void include_random(void)
 	bazo_sbuf_release(&b);
 }
 
+/*
+ * The model of a tree for lookups: its nodes in the order of the tree. So a
+ * node comes after the one above it. A set of nodes is a flag for each one.
+ */
+struct model {
+	const struct arbo_node *node[256];
+	size_t up[256];		/* the node above; the root has itself */
+	int there[256];		/* has a kept line in it or below it */
+	size_t nr;
+};
+
+static void model_add(struct model *m, const struct arbo_node *node, size_t up)
+{
+	const struct arbo_node *child;
+	const struct arbo_line *line;
+	size_t i = m->nr++;
+
+	check(i < 256);
+	m->node[i] = node;
+	m->up[i] = up;
+	m->there[i] = 0;
+	ARBO_FOR_EACH_VALUE(line, node)
+		m->there[i] |= !line->branch;
+	ARBO_FOR_EACH_BLOCK(line, node)
+		m->there[i] |= !line->branch;
+	ARBO_FOR_EACH_CHILD(child, node)
+		model_add(m, child, i);
+	m->there[up] |= m->there[i];
+}
+
+/*
+ * Do the steps from one node. Add the kept values to sb. Is there a value?
+ * After a star, there always is one.
+ */
+static int model_steps(const struct model *m, size_t from, const char *path,
+		       struct bazo_sbuf *sb)
+{
+	const struct arbo_line *line;
+	int in[256] = { 0 };
+	int to[256];
+	int found = 0;
+	int deep;
+	int some;
+	size_t i;
+
+	in[from] = 1;
+	for (; *path; path++) {
+		deep = !strncmp(path, "**", 2);
+		path += deep;
+		some = 0;
+		for (i = 0; i < m->nr; i++)
+			some |= in[i];
+		found |= some && *path == '*';
+		for (i = 0; i < m->nr; i++)
+			to[i] = deep && in[i];
+		for (i = 1; i < m->nr; i++) {
+			if (*path == '^')
+				to[m->up[i]] |= in[i];
+			else if (deep)
+				to[i] |= m->there[i] && to[m->up[i]];
+			else
+				to[i] = m->there[i] && in[m->up[i]] &&
+					(*path == '*' ||
+					 *path == *m->node[i]->name);
+		}
+		memcpy(in, to, sizeof(in));
+		if (path[1] == '.')
+			path++;
+	}
+	for (i = 0; i < m->nr; i++) {
+		ARBO_FOR_EACH_VALUE(line, m->node[i]) {
+			if (!in[i] || line->branch)
+				continue;	/* a line in `if 0` */
+			found = 1;
+			check(!bazo_sbuf_addf(sb, " %s", line->words[0]));
+		}
+	}
+	return found;
+}
+
+/* The model for `${path}` in a node. Is there a value? */
+static int model(const struct model *m, size_t from, const char *path,
+		 struct bazo_sbuf *sb)
+{
+	for (; !model_steps(m, from, path, sb); from = m->up[from])
+		if (!from)
+			return 0;
+	return 1;
+}
+
+/* Lines and blocks with names of 1 to 4 levels, some of them in `if 0`. */
+static void random_lines(unsigned long *seed, struct bazo_sbuf *sb)
+{
+	int off;
+	int i;
+	int j;
+
+	bazo_sbuf_setlen(sb, 0);
+	for (i = 0; i < 14; i++) {
+		off = !rnd(seed, 3);
+		check(!bazo_sbuf_addstr(sb, off ? "if 0\n" : ""));
+		for (j = (int)rnd(seed, 4); j >= 0; j--)
+			check(!bazo_sbuf_addf(sb, "%c%s", "abc"[rnd(seed, 3)],
+					      j ? "." : ""));
+		if (rnd(seed, 6))
+			check(!bazo_sbuf_addf(sb, " %d\n", i));
+		else
+			check(!bazo_sbuf_addstr(sb, " {\n}\n"));
+		check(!bazo_sbuf_addstr(sb, off ? "endif\n" : ""));
+	}
+}
+
+/* A path with 1 to 5 levels. */
+static void random_path(unsigned long *seed, struct bazo_sbuf *sb)
+{
+	static const char *const levels[] = { "*", "**", "a", "b", "c" };
+	int j;
+
+	bazo_sbuf_setlen(sb, 0);
+	for (j = (int)rnd(seed, 5); j >= 0; j--) {
+		while (!rnd(seed, 3))
+			check(!bazo_sbuf_addch(sb, '^'));
+		check(!bazo_sbuf_addf(sb, "%s%s", levels[rnd(seed, 5)],
+				      j ? "." : ""));
+	}
+}
+
+/* Random paths in random trees give the same as the model. */
+static void steps_random(void)
+{
+	const char *env = getenv("ARBO_SEED");
+	unsigned long seed = env ? strtoul(env, NULL, 10) : 1;
+	struct bazo_sbuf text = BAZO_SBUF_INIT;
+	struct bazo_sbuf path = BAZO_SBUF_INIT;
+	struct bazo_sbuf want = BAZO_SBUF_INIT;
+	struct bazo_sbuf got = BAZO_SBUF_INIT;
+	struct bazo_svec words = BAZO_SVEC_INIT;
+	struct arbo_ctx none = ARBO_CTX_INIT(NULL, NULL, NULL);
+	static struct model m;
+	struct tree t = TREE_INIT;
+	size_t from;
+	size_t j;
+	int known = 0;
+	int filled = 0;
+	int round;
+	int err;
+	int ok;
+	int i;
+
+	for (round = 0; round < 200; round++) {
+		random_lines(&seed, &text);
+		check(!parse(&t, text.buf, NULL));
+		m.nr = 0;
+		model_add(&m, t.root, 0);
+		for (i = 0; i < 50; i++) {
+			/* A lookup is in a kept line, or in the root. */
+			do
+				from = rnd(&seed, (unsigned)m.nr);
+			while (from && !m.there[from]);
+			random_path(&seed, &path);
+			bazo_sbuf_setlen(&want, 0);
+			bazo_sbuf_setlen(&got, 0);
+			ok = model(&m, from, path.buf, &want);
+			known += ok;
+			filled += want.len > 0;
+			err = arbo_lookup(&none, m.node[from], path.buf,
+					  ARBO_TEXT, &words);
+			for (j = 0; j < words.nr; j++)
+				check(!bazo_sbuf_addf(&got, " %s", words.v[j]));
+			while (words.nr)
+				bazo_svec_pop(&words);
+			ok = err == (ok ? 0 : ARBO_EDATA) &&
+			     !strcmp(got.buf, want.buf);
+			check(ok);
+			if (!ok)
+				printf("# ${%s} is '%s' and not '%s' in:\n%s",
+				       path.buf, got.buf, want.buf, text.buf);
+		}
+		release(&t);
+	}
+	/* Many paths have words, many an empty list, and many no value. */
+	check(filled > 2000 && known > filled + 2000 && known < 8000);
+	bazo_svec_release(&words);
+	bazo_sbuf_release(&text);
+	bazo_sbuf_release(&path);
+	bazo_sbuf_release(&want);
+	bazo_sbuf_release(&got);
+}
+
 void test_arbo(void)
 {
 	test("arbo/errors", errors);
@@ -6428,6 +7016,10 @@ void test_arbo(void)
 	test("arbo/scopes", scopes);
 	test("arbo/default_lookup", default_lookup);
 	test("arbo/prefixes", prefixes);
+	test("arbo/steps", steps);
+	test("arbo/stars", stars);
+	test("arbo/steps_if", steps_if);
+	test("arbo/steps_random", steps_random);
 	test("arbo/own_lookup", own_lookup);
 	test("arbo/once", once);
 	test("arbo/instances", instances);

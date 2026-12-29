@@ -230,6 +230,17 @@ struct arbo_node *arbo_tree_node(struct arbo_tree *t, struct arbo_node *node,
 				 const char *path);
 
 /**
+ * arbo_tree_child() - Find a child of a node.
+ * @node: The node.
+ * @name: The name of the child.
+ * @len:  Length of the name. More text can follow it.
+ *
+ * Return: the child, or NULL.
+ */
+struct arbo_node *arbo_tree_child(const struct arbo_node *node,
+				  const char *name, size_t len);
+
+/**
  * arbo_tree_drop() - Take a node out of its tree.
  * @node: The node. It is not the root, and it has no lines and no children.
  */

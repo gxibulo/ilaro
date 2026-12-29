@@ -762,20 +762,246 @@ static int node_words(const struct arbo_node *node,
 	return err;
 }
 
+/*
+ * The next node of the tree below `top`, or NULL at the end. The nodes below
+ * `node` come first. They are left out when `in` is 0.
+ */
+static const struct arbo_node *next_node(const struct arbo_node *top,
+					 const struct arbo_node *node, int in)
+{
+	const struct arbo_node *next = NULL;
+
+	if (in)
+		next = BAZO_LIST_FIRST_ENTRY(&node->children, struct arbo_node,
+					     link);
+	while (!next && node != top) {
+		next = BAZO_LIST_NEXT_ENTRY(node, &node->parent->children,
+					    struct arbo_node, link);
+		node = node->parent;
+	}
+	return next;
+}
+
+/* Is a node in the final tree? It needs a kept line in it or below it. */
+static int is_there(const struct arbo_ctx *ctx, const struct arbo_node *top,
+		    int *out)
+{
+	const struct arbo_node *node;
+	const struct arbo_line *line;
+	struct state e;
+	int err = 0;
+
+	start(&e, ctx);
+	*out = 0;
+	for (node = top; node; node = next_node(top, node, 1)) {
+		ARBO_FOR_EACH_BLOCK(line, node)
+			if (!err && !*out)
+				err = is_kept(&e, line, out);
+		ARBO_FOR_EACH_VALUE(line, node)
+			if (!err && !*out)
+				err = is_kept(&e, line, out);
+		if (err || *out)
+			break;
+	}
+	return err;
+}
+
+/* The length of a step: a `^`, or a name, `*` or `**` up to its `.`. */
+static size_t step_len(const char *step)
+{
+	return *step == '^' ? 1 : strcspn(step, ".");
+}
+
+/* The step after this one, or NULL. The last step has no `.` after it. */
+static const char *next_step(const char *step)
+{
+	const char *end = step + step_len(step);
+
+	if (*step == '^')
+		return end;
+	return *end ? end + 1 : NULL;
+}
+
+/* 1 for the step `*`, 2 for `**`, and 0 for the other steps. */
+static size_t nr_stars(const char *step)
+{
+	size_t nr = *step == '*' ? strspn(step, "*") : 0;
+
+	return nr && nr <= 2 && nr == step_len(step) ? nr : 0;
+}
+
+/*
+ * Do the steps of a path up to its first star. They lead to one node, or to
+ * none: then *out is NULL. *path gets the steps from the star on, or NULL.
+ *
+ * A node in a false `if` is not there. arbo has to look at this only before
+ * a `^` or a star. At the end of the path, the lines of the node tell it.
+ */
+static int find_node(const struct arbo_ctx *ctx, const struct arbo_node *node,
+		     const char **path, const struct arbo_node **out)
+{
+	const char *step = *path;
+	int down = 0;		/* did the last step go down? */
+	int there = 1;
+	int err = 0;
+
+	while (node && step) {
+		if (down && (*step == '^' || nr_stars(step)))
+			err = is_there(ctx, node, &there);
+		if (err || !there)
+			node = NULL;
+		if (!node || nr_stars(step))
+			break;
+		down = *step != '^';
+		node = down ? arbo_tree_child(node, step, step_len(step)) :
+		       node->parent;
+		step = next_step(step);
+	}
+	*path = step;
+	*out = node;
+	return err;
+}
+
+/* The nodes where the steps of a path lead to. */
+struct ends {
+	const struct arbo_node **nodes;
+	size_t nr;
+	size_t alloc;
+	size_t *seen;		/* the last step that led to each node, or NULL */
+	size_t step;		/* the number of this step */
+};
+
+/* Add a node, only once for each step. */
+static int add_end(struct ends *to, const struct arbo_node *node)
+{
+	int err;
+
+	if (to->seen && to->seen[node->nr] == to->step)
+		return 0;
+	err = BAZO_ALLOC_GROW(to->nodes, to->nr + 1, to->alloc);
+	if (err)
+		return err;
+	to->nodes[to->nr++] = node;
+	if (to->seen)
+		to->seen[node->nr] = to->step;
+	return 0;
+}
+
+/* Do one step from a node, and add the nodes where it leads to. */
+static int add_step(struct ends *to, const struct arbo_node *top,
+		    const char *step)
+{
+	const struct arbo_node *node;
+	size_t stars = nr_stars(step);
+	int in = 1;
+	int err = 0;
+
+	if (stars == 1) {
+		ARBO_FOR_EACH_CHILD(node, top)
+			if (!err)
+				err = add_end(to, node);
+		return err;
+	}
+	if (!stars) {
+		node = *step == '^' ? top->parent :
+		       arbo_tree_child(top, step, step_len(step));
+		return node ? add_end(to, node) : 0;
+	}
+	for (node = top; node && !err; node = next_node(top, node, in)) {
+		/* With a node, `**` has added all nodes below it. */
+		in = to->seen[node->nr] != to->step;
+		err = add_end(to, node);
+	}
+	return err;
+}
+
+/* Put the nodes in the order of the tree. All of them are below `top`. */
+static void sort_ends(struct ends *to, const struct arbo_node *top)
+{
+	const struct arbo_node *node = top;
+	size_t i = 0;
+
+	while (i < to->nr) {
+		if (to->seen[node->nr] == to->step)
+			to->nodes[i++] = node;
+		node = next_node(top, node, 1);
+	}
+}
+
+/*
+ * Do the steps of a path from its first star on, and add the words of all
+ * nodes where they lead to.
+ */
+static int list_words(const struct arbo_ctx *ctx, const struct arbo_node *top,
+		      const char *step, struct bazo_svec *words)
+{
+	const struct arbo_node *root = top;
+	struct ends to = { NULL, 0, 0, NULL, 0 };
+	size_t nr;
+	size_t i;
+	int down = 0;		/* did the last step go down? */
+	int there;
+	int any;
+	int err;
+
+	while (root->parent)
+		root = root->parent;
+	err = add_end(&to, top);
+	for (; !err && step; step = next_step(step)) {
+		/* From here on, several ways can lead to one node. */
+		if (!to.seen && (*step == '^' || nr_stars(step) == 2)) {
+			nr = ((const struct arbo_tree *)root)->nr_nodes + 1;
+			to.seen = bazo_calloc(nr, sizeof(*to.seen));
+			if (!to.seen)
+				err = ARBO_ENOMEM;
+		}
+		if (*step == '^' && top->parent)
+			top = top->parent;
+		to.step++;
+		nr = to.nr;
+		for (i = 0; !err && i < nr; i++) {
+			there = 1;
+			if (down && *step == '^')
+				err = is_there(ctx, to.nodes[i], &there);
+			if (!err && there)
+				err = add_step(&to, to.nodes[i], step);
+		}
+		to.nr -= nr;
+		memmove(to.nodes, to.nodes + nr, to.nr * sizeof(*to.nodes));
+		down = *step != '^';
+	}
+	if (!err && to.seen)
+		sort_ends(&to, top);
+	for (i = 0; !err && i < to.nr; i++)
+		err = node_words(to.nodes[i], ctx, words, &any);
+	free(to.nodes);
+	free(to.seen);
+	return err;
+}
+
 int arbo_lookup_default(const struct arbo_ctx *ctx, const char *name,
 			struct bazo_svec *value)
 {
 	const struct arbo_node *from;
 	const struct arbo_node *node;
+	const char *path;
 	size_t nr = value->nr;
 	int found = 0;
 	int err = 0;
 
-	/* The node under `from`, then under each node above it. */
+	/* The same steps from `from`, then from each node above it. */
 	for (from = ctx->from; from && !found && !err; from = from->parent) {
-		node = arbo_find(from, name);
-		if (node)
+		path = name;
+		err = find_node(ctx, from, &path, &node);
+		if (err || !node)
+			continue;
+		if (path) {
+			/* A list can be empty. So the search ends here. */
+			err = list_words(ctx, node, path, value);
+			found = 1;
+		} else {
 			err = node_words(node, ctx, value, &found);
+		}
 	}
 	if (err)
 		cut_words(value, nr);
