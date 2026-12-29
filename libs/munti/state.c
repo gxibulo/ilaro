@@ -96,13 +96,12 @@ int munti_read_state(struct munti *m)
 	char *p;
 	int err;
 
+	err = bazo_read_file(m->state_path, &sb);
 	/* Without a state file, all commands run again. */
-	if (bazo_read_file(m->state_path, &sb) ||
-	    strncmp(sb.buf, FIRST_LINE, strlen(FIRST_LINE))) {
+	if (err || strncmp(sb.buf, FIRST_LINE, strlen(FIRST_LINE))) {
 		bazo_sbuf_release(&sb);
-		return 0;
+		return err == MUNTI_ENOMEM ? err : 0;
 	}
-	err = 0;
 	for (p = sb.buf; !err && (end = strchr(p, '\n')); p = end + 1) {
 		*end = '\0';
 		if (!strncmp(p, "o ", 2)) {

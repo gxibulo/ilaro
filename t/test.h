@@ -33,8 +33,11 @@ void test(const char *name, void (*fn)(void));
  * test_fail_alloc() - Make an allocation fail.
  * @n: The @n-th call of bazo_malloc(), bazo_calloc() or bazo_realloc() from
  *     now returns NULL. 0 turns it off.
+ *
+ * Return: 0 when the call that was chosen before has failed, or when it was
+ *         off. Else the number of calls that were left.
  */
-void test_fail_alloc(int n);
+int test_fail_alloc(int n);
 
 /* The path of the test program: argv[0]. */
 extern const char *test_program;

@@ -84,12 +84,16 @@ enum munti_mark {
 
 /**
  * struct munti_rule - A rule: a block that says how to make files.
- * @link:    The link in @rules of struct munti.
- * @planned: The link in @plan of struct munti.
- * @node:    Its node in the final tree.
- * @tgt:     The files in its `tgt`.
- * @dep:     The files that it needs. Set when the rule is in the plan.
- * @mark:    What munti_plan() did with it.
+ * @link:       The link in @rules of struct munti.
+ * @planned:    The link in @plan of struct munti, and later in a list of
+ *              munti_run().
+ * @node:       Its node in the final tree.
+ * @tgt:        The files in its `tgt`.
+ * @dep:        The files that it needs. Set when the rule is in the plan.
+ * @mark:       What munti_plan() did with it.
+ * @users:      The rules in the plan that need it (struct munti_use).
+ * @nr_needs:   How many times it is in the @users of a rule that has not ended.
+ * @is_waiting: 1 when munti_run() came to the rule, but it could not start yet.
  */
 struct munti_rule {
 	struct bazo_list link;
@@ -98,6 +102,19 @@ struct munti_rule {
 	struct munti_files tgt;
 	struct munti_files dep;
 	enum munti_mark mark;
+	struct bazo_list users;
+	size_t nr_needs;
+	int is_waiting;
+};
+
+/**
+ * struct munti_use - A rule that needs another rule to end first.
+ * @link: The link in @users of the other rule.
+ * @rule: The rule.
+ */
+struct munti_use {
+	struct bazo_list link;
+	struct munti_rule *rule;
 };
 
 /**
@@ -257,9 +274,9 @@ int munti_plan(struct munti *m) BAZO_MUST_CHECK;
 
 /**
  * munti_run() - Run the commands of the rules in the plan.
- * @m: The build.
+ * @m: The build. @plan is empty after the call, except after an error.
  *
- * Return: 0, or a MUNTI_E* code.
+ * Return: 0, or a MUNTI_E* code. No command runs any more.
  */
 int munti_run(struct munti *m) BAZO_MUST_CHECK;
 

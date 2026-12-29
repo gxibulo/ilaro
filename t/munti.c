@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "arbo/arbo.h"
 #include "bazo/error/error.h"
@@ -34,12 +35,15 @@
 static struct bazo_sbuf cmds = BAZO_SBUF_INIT;
 static struct bazo_sbuf msg = BAZO_SBUF_INIT;
 
+/* The option `jobs` for build(). With 1, the order is always the same. */
+static size_t nr_jobs = 1;
+
 /* Remember the name of a file, for clean(). */
 static void note(const char *path)
 {
 	FILE *fp;
 
-	if (bazo_fopen(&fp, LIST, "a"))
+	if (bazo_mkdirs("test-munti.dir") || bazo_fopen(&fp, LIST, "a"))
 		return;
 	bazo_fprintf(fp, "%s\n", path);
 	fclose(fp);
@@ -57,6 +61,25 @@ static int cat(const char *out, char **in, struct bazo_sbuf *text)
 }
 
 /*
+ * Write an empty file, and wait until the other files are there too. Fail
+ * after some time.
+ */
+static int meet(const char *ms, const char *out, char **files)
+{
+	clock_t end = clock() + (clock_t)(atof(ms) * CLOCKS_PER_SEC / 1000);
+	struct bazo_stat st;
+	int err = bazo_write_file(out, "", 0);
+
+	while (!err && *files) {
+		if (!bazo_stat(*files, &st))
+			files++;
+		else if (clock() > end)
+			err = -1;
+	}
+	return err;
+}
+
+/*
  * The program that the commands of the tests run:
  *
  *   cat OUT IN...      write OUT from the content of the IN files
@@ -64,6 +87,9 @@ static int cat(const char *out, char **in, struct bazo_sbuf *text)
  *                      are the names of its header files.
  *   mkdir DIR
  *   mv OLD NEW         rename a file, which keeps its time
+ *   meet MS OUT FILE...
+ *                      write OUT, and wait until all FILEs are there, but not
+ *                      longer than MS milliseconds
  *   exit STATUS
  */
 int test_munti_child(int argc, char **argv)
@@ -81,6 +107,8 @@ int test_munti_child(int argc, char **argv)
 	} else if (!strcmp(cmd, "mv") && argc == 3) {
 		note(argv[2]);
 		err = rename(argv[1], argv[2]);
+	} else if (!strcmp(cmd, "meet") && argc > 2) {
+		err = meet(argv[1], argv[2], argv + 3);
 	} else if (!strcmp(cmd, "cat")) {
 		err = cat(argv[1], argv + 2, &text);
 	} else if (!strcmp(cmd, "cc") && argc == 4) {
@@ -221,6 +249,7 @@ static int build_args(const char *name, const char *text, ...)
 	va_end(ap);
 	opts.targets = targets.v;
 	opts.values = values.v;
+	opts.jobs = nr_jobs;
 	/* `T` is at the end, so the lines have the same numbers as in text. */
 	check(!bazo_sbuf_addf(&file, "%sT ", text));
 	check(!arbo_quote(test_program, &file));
@@ -542,6 +571,61 @@ static void headers(void)
 	check(!bazo_remove(DIR "a.h"));
 	check(!build(text));
 	ran("cc build/a.d build/a.o a.c\ncc build/b.d build/b.o b.c\n");
+	clean();
+}
+
+/*
+ * A rule makes a header file, but no `dep` names it. From the second build on,
+ * munti knows it from the last build.
+ */
+static void made_headers(void)
+{
+	static const char text[] =
+		BASE
+		"MORE\n"
+		"all.dep ${app.tgt} ${gen.tgt}\n"
+		"app {\n"
+		"	objs.tgt ${O}/a.o\n"
+		"	tgt ${O}/app\n"
+		"	dep ${objs.tgt}\n"
+		"	cmd ${T} cat ${tgt} ${dep}\n"
+		"}\n"
+		"gen {\n"
+		"	tgt ${O}/a.h\n"
+		"	dep ${S}/a.in ${MORE}\n"
+		"	cmd ${T} cat ${tgt} ${dep}\n"
+		"}\n"
+		"end.cmd ${T} exit 0\n";
+
+	put(DIR "a.c", DIR "build/a.h");
+	put(DIR "a.in", "");
+	check(!build(text, "gen"));
+	for (nr_jobs = 1; nr_jobs < 5; nr_jobs++) {
+		check(!build(text));
+		put(DIR "a.in", "");
+		check(!build(text));
+		ran("cat build/a.h a.in\n"
+		    "cc build/a.d build/a.o a.c\n"
+		    "cat build/app build/a.o\n");
+		check(!build(text));
+		ran(NOTHING);
+	}
+	nr_jobs = 1;
+	/* This build does not make the header, so app.objs does not wait. */
+	put(DIR "a.c", DIR "build/a.h");
+	check(!build(text, "app", "end"));
+	ran("cc build/a.d build/a.o a.c\ncat build/app build/a.o\nexit 0\n");
+	/*
+	 * Now the program is needed for the header, and a.c does not use it. So
+	 * the name from the last build gives a loop, which does not count.
+	 */
+	put(DIR "a.c", "");
+	check(!build(text, "MORE=" DIR "build/app"));
+	ran("cc build/a.d build/a.o a.c\n"
+	    "cat build/app build/a.o\n"
+	    "cat build/a.h a.in build/app\n");
+	check(!build(text, "MORE=" DIR "build/app"));
+	ran(NOTHING);
 	clean();
 }
 
@@ -1044,7 +1128,7 @@ static void values(void)
 		"O ${S}/build\nA 1\nA 2\n"
 		"x {\n	B 3\n	cmd ${T} exit 0 ${A} ${B}\n}\n";
 	static const char *const bad[] = { "x", NULL };
-	const struct munti_opts opts = { NULL, bad, NULL };
+	const struct munti_opts opts = { NULL, bad, 1, NULL };
 
 	check(!build(text));
 	ran("exit 0 1 2 3\n");
@@ -1146,48 +1230,226 @@ static void project_file(void)
 	clean();
 }
 
-/* Every allocation can fail. */
-static void nomem(void)
+/* Commands that run at the same time. Each one waits for the other two. */
+static void jobs(void)
 {
-	struct munti_opts opts = MUNTI_OPTS_INIT;
+	static const char text[] =
+		"O ${S}/build\n"
+		"MS 20000\n"
+		"all.dep ${a.tgt} ${b.tgt} ${c.tgt}\n"
+		"a {\n	tgt ${O}/a\n"
+		"	cmd ${T} meet ${MS} ${tgt} ${all.dep}\n}\n"
+		"b {\n	tgt ${O}/b\n"
+		"	cmd ${T} meet ${MS} ${tgt} ${all.dep}\n}\n"
+		"c {\n	tgt ${O}/c\n"
+		"	cmd ${T} meet ${MS} ${tgt} ${all.dep}\n}\n";
+	static const char waits[] =
+		"O ${S}/build\n"
+		"all.dep ${^*.tgt}\n"
+		"a {\n	tgt ${O}/a\n	cmd ${T} meet 20000 ${tgt}\n}\n"
+		"b {\n	tgt ${O}/b\n	dep ${a.tgt}\n"
+		"	cmd ${T} meet 20000 ${tgt}\n}\n"
+		"c {\n	tgt ${O}/c\n"
+		"	cmd ${T} meet 20000 ${tgt} ${b.tgt}\n}\n"
+		"d {\n	tgt ${O}/d\n	cmd ${T} meet 20000 ${tgt}\n}\n";
+
+	note(DIR "build/a");
+	note(DIR "build/b");
+	note(DIR "build/c");
+	note(DIR "build/d");
+	nr_jobs = 3;
+	check(!build(text));
+	ran("meet 20000 build/a build/a build/b build/c\n"
+	    "meet 20000 build/b build/a build/b build/c\n"
+	    "meet 20000 build/c build/a build/b build/c\n");
+	check(!build(text));
+	ran(NOTHING);
+	/* With two jobs, c does not start before a or b has ended. */
+	check(!bazo_remove(DIR "build/c"));
+	nr_jobs = 2;
+	check(build(text, "MS=100") == MUNTI_ECMD);
+	ran("meet 100 build/a build/a build/b build/c\n"
+	    "meet 100 build/b build/a build/b build/c\n");
+	/* b had to wait for a. c ends only when b has started, so d is last. */
+	check(!bazo_remove(DIR "build/b"));
+	check(!build(waits));
+	ran("meet 20000 build/a\nmeet 20000 build/c build/b\n"
+	    "meet 20000 build/b\nmeet 20000 build/d\n");
+	/* 0 is the number of CPUs. */
+	nr_jobs = 0;
+	put_components();
+	check(!build(programs));
+	check(has(DIR "build/app.elf", DIR "log/log.h" DIR "log/log.h"));
+	check(has(DIR "build/boot/boot.elf", DIR "log/log.h" DIR "log/log.h"));
+	check(!build(programs));
+	ran(NOTHING);
+	nr_jobs = 1;
+	clean();
+}
+
+/* The next number of a simple random generator, below nr. */
+static size_t next_random(unsigned long *seed, size_t nr)
+{
+	*seed = (*seed * 1103515245ul + 12345ul) & 0x7ffffffful;
+	return (size_t)(*seed >> 16) % nr;
+}
+
+/* The rules in jobs_order(), in levels of 6 rules. */
+#define NR_RULES 24
+
+/*
+ * Write rules that need three random rules of the levels before. The file of
+ * a rule has one 'x' and the text of the files that it needs. So its length is
+ * wrong when the command starts too early.
+ */
+static void add_rules(struct bazo_sbuf *text, unsigned long *seed, size_t *len)
+{
+	size_t need;
+	int i;
+	int k;
+
+	check(!bazo_sbuf_addstr(text, "O ${S}/build\n"));
+	for (i = 0; i < NR_RULES; i++) {
+		len[i] = 1;
+		check(!bazo_sbuf_addf(text, "all.dep ${O}/%d\nr%d {\n"
+				      "	tgt ${O}/%d\n	dep ${S}/in\n",
+				      NR_RULES - 1 - i, i, i));
+		for (k = 0; k < 3 && i >= 6; k++) {
+			need = next_random(seed, (size_t)(i - i % 6));
+			len[i] += len[need];
+			check(!bazo_sbuf_addf(text, "	dep ${O}/%d\n",
+					      (int)need));
+		}
+		check(!bazo_sbuf_addstr(text, "	cmd ${T} exit 0\n"
+					"	cmd ${T} cat ${tgt} ${dep}\n"
+					"}\n"));
+	}
+}
+
+static void jobs_order(void)
+{
 	struct bazo_sbuf text = BAZO_SBUF_INIT;
-	const char *values[] = { "A=1", NULL };
+	struct bazo_sbuf path = BAZO_SBUF_INIT;
+	struct bazo_sbuf file = BAZO_SBUF_INIT;
+	unsigned long seed = 1;
+	size_t len[NR_RULES];
+	int i;
+
+	put(DIR "in", "x");
+	for (nr_jobs = 1; nr_jobs < 7; nr_jobs++) {
+		bazo_sbuf_setlen(&text, 0);
+		add_rules(&text, &seed, len);
+		/* Without the state file, all commands run again. */
+		check(nr_jobs == 1 || !bazo_remove(STATE));
+		check(!build(text.buf));
+		for (i = 0; i < NR_RULES; i++) {
+			bazo_sbuf_setlen(&path, 0);
+			bazo_sbuf_setlen(&file, 0);
+			check(!bazo_sbuf_addf(&path, DIR "build/%d", i));
+			check(!bazo_read_file(path.buf, &file));
+			check(file.len == len[i]);
+			note(path.buf);
+		}
+		check(!build(text.buf));
+		ran(NOTHING);
+	}
+	nr_jobs = 1;
+	bazo_sbuf_release(&text);
+	bazo_sbuf_release(&path);
+	bazo_sbuf_release(&file);
+	clean();
+}
+
+/* After an error, the commands that run still end, but no new one starts. */
+static void jobs_error(void)
+{
+	static const char text[] =
+		"O ${S}/build\n"
+		"BAD ${S}/none\n"
+		"all.dep ${^*.tgt}\n"
+		"a {\n	tgt ${O}/a\n	cmd ${T} cat ${tgt}\n}\n"
+		"b {\n	tgt ${O}/b\n	cmd ${T} cat ${tgt}\n"
+		"	cmd ${T} exit 0\n}\n"
+		"c {\n	tgt ${O}/c\n	cmd ${T} exit 0\n}\n"
+		"d {\n	tgt ${O}/d\n	cmd ${BAD} cat ${tgt}\n}\n"
+		"e {\n	tgt ${O}/e\n	dep ${a.tgt}\n"
+		"	cmd ${T} cat ${tgt}\n}\n"
+		"f {\n	tgt ${O}/f\n	cmd ${T} cat ${tgt}\n}\n";
+	int err;
+
+	note(DIR "build/a");
+	note(DIR "build/b");
+	put(DIR "build/f", "old");
+	nr_jobs = 6;
+	/* c has an error too, but later: it does not make its file. */
+	check(build(text) == MUNTI_ECMD);
+	ran("cat build/a\ncat build/b\nexit 0\nnone cat build/d\n");
+	says("build.arbo:19: cannot run 'none': No such file or directory\n"
+	     "  for 'd'");
+	check(has(DIR "build/f", "old"));
+	/* Here d has another error code. The first one counts. */
+	put(DIR "in", "");
+	err = build(text, "d.tgt=" DIR "in/d");
+	check(err && err != MUNTI_ECMD);
+	/* a is made. b is not, because its second command did not run. */
+	nr_jobs = 1;
+	check(!build(text, "BAD=${T}", "c.cmd=${T} cat ${tgt}"));
+	ran("cat build/b\nexit 0\ncat build/c\ncat build/d\ncat build/e\n"
+	    "cat build/f\n");
+	clean();
+}
+
+/*
+ * Fail the first allocation of a build, then the second, and so on. Return the
+ * result of the build where all of them are good.
+ */
+static int build_nomem(const char *text, const char *value)
+{
+	const char *values[] = { value, NULL };
+	const struct munti_opts opts = { NULL, values, 3, NULL };
+	struct bazo_stat st;
+	int is_exact;
 	int err;
 	int n;
 
+	/* Windows needs memory to look for a file. Then munti finds none. */
+	test_fail_alloc(1);
+	is_exact = !bazo_stat(DIR "a.c", &st);
+	for (n = 1;; n++) {
+		if (bazo_remove(DIR "build/a.o") ||
+		    bazo_remove(DIR "build/b.o"))
+			(void)0;
+		bazo_sbuf_release(&msg);
+		test_fail_alloc(n);
+		err = munti_build_text(DIR "build.arbo", text, strlen(text),
+				       &opts, &msg);
+		if (test_fail_alloc(0))
+			return err;
+		check(err == MUNTI_ENOMEM ? !msg.len : !is_exact);
+	}
+}
+
+static void nomem(void)
+{
+	struct bazo_sbuf text = BAZO_SBUF_INIT;
+
 	put(DIR "a.h", "");
 	put(DIR "a.c", DIR "a.h");
+	put(DIR "b.c", "");
+	note(DIR "build/a.o");
+	note(DIR "build/a.d");
+	note(DIR "build/b.o");
+	note(DIR "build/b.d");
 	check(!bazo_sbuf_addstr(&text, BASE "A 0\n"
-				"app {\n	objs.tgt ${O}/a.o\n"
-				"	dep ${objs.tgt}\n}\nT "));
+				"app {\n	objs.tgt ${O}/a.o ${O}/b.o\n"
+				"	tgt ${O}/app\n	dep ${objs.tgt}\n"
+				"	cmd ${T} cat ${tgt} ${dep}\n}\nT "));
 	check(!arbo_quote(test_program, &text));
 	check(!bazo_sbuf_addstr(&text, " --munti\n"));
-	opts.values = values;
-	for (n = 1; n < 100000; n++) {
-		if (bazo_remove(DIR "build/a.o"))
-			(void)0;
-		test_fail_alloc(n);
-		err = munti_build_text(DIR "build.arbo", text.buf, text.len,
-				       &opts, &msg);
-		test_fail_alloc(0);
-		if (err != MUNTI_ENOMEM)
-			break;
-		check(!msg.len);
-	}
-	check(!err && n > 100);
-	check(has(DIR "build/a.o", DIR "a.h"));
+	check(!build_nomem(text.buf, "A=1"));
+	check(has(DIR "build/app", DIR "a.h"));
 	/* The message of an error needs memory too. */
-	for (n = 1; n < 100000; n++) {
-		test_fail_alloc(n);
-		values[0] = "NO=1";
-		err = munti_build_text(DIR "build.arbo", text.buf, text.len,
-				       &opts, &msg);
-		test_fail_alloc(0);
-		if (err != MUNTI_ENOMEM)
-			break;
-		check(!msg.len);
-	}
-	check(err == MUNTI_EDATA);
+	check(build_nomem(text.buf, "NO=1") == MUNTI_EDATA);
 	says("no value 'NO' in the files");
 	bazo_sbuf_release(&text);
 	clean();
@@ -1202,6 +1464,7 @@ void test_munti(void)
 	test("munti/changes", changes);
 	test("munti/old_time", old_time);
 	test("munti/headers", headers);
+	test("munti/made_headers", made_headers);
 	test("munti/depfile", depfile);
 	test("munti/state", state);
 	test("munti/state_path", state_path);
@@ -1217,5 +1480,8 @@ void test_munti(void)
 	test("munti/values", values);
 	test("munti/messages", messages);
 	test("munti/project_file", project_file);
+	test("munti/jobs", jobs);
+	test("munti/jobs_order", jobs_order);
+	test("munti/jobs_error", jobs_error);
 	test("munti/nomem", nomem);
 }

@@ -42,10 +42,11 @@ int bazo_main(int argc, char **argv)
 ```
 
 `values` replaces the values of `CC` and `CFLAGS` in the files. `opts.out`
-gets each command before it runs.
+gets each command before it runs. `opts.jobs` can have the number of commands
+that run at the same time. Here it is 0, which is the number of CPUs.
 
-All fields of the options can be NULL. This builds the first rule of the
-project file, and prints only the message of an error:
+The options can be NULL. This builds the first rule of the project file, and
+prints only the message of an error:
 
 ```c
 err = munti_build_file("build.arbo", NULL, &msg);
@@ -87,10 +88,12 @@ three archives.
 - One call is one build. The library keeps nothing in memory between two
   calls. What it must know about the last build is in the file
   `${O}/munti.state`.
-- The commands run one after the other. They have the current directory,
-  the environment, and the stdin, stdout and stderr of the caller.
-- The library stops at the first command that fails, and does not stop the
-  program.
+- The commands have the current directory, the environment, and the stdin,
+  stdout and stderr of the caller.
+- After the first error, the library starts no new command. It waits for the
+  commands that run, and returns the error. It does not stop the program.
+- The library waits only for its own commands. So the caller can have other
+  programs that run.
 - The library, or a command, can be killed at any time. The next build runs
   the commands again that did not end.
 

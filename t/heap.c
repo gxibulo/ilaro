@@ -9,9 +9,12 @@
 
 static int fail_in;	/* > 0: the fail_in-th call from now fails */
 
-void test_fail_alloc(int n)
+int test_fail_alloc(int n)
 {
+	int left = fail_in;
+
 	fail_in = n;
+	return left;
 }
 
 static int fail(void)

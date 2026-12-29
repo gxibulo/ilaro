@@ -82,6 +82,8 @@ const char *munti_strerror(int err);
  * @values:  Values that take the place of the ones in the files, followed by
  *           NULL: "NAME=VALUE", as "CC=clang" or "app.CFLAGS=-O0 -g". VALUE
  *           is written as in an arbo file.
+ * @jobs:    How many commands can run at the same time. 0 is the number of
+ *           CPUs, see bazo_proc_nr_cpus().
  * @out:     Gets each command before it runs.
  *
  * Start with MUNTI_OPTS_INIT. A field that is NULL is an option without a
@@ -90,13 +92,15 @@ const char *munti_strerror(int err);
 struct munti_opts {
 	const char *const *targets;
 	const char *const *values;
+	size_t jobs;
 	FILE *out;
 };
 
 /**
  * define MUNTI_OPTS_INIT - Initializer for a struct munti_opts.
  */
-#define MUNTI_OPTS_INIT { .targets = NULL, .values = NULL, .out = NULL }
+#define MUNTI_OPTS_INIT \
+	{ .targets = NULL, .values = NULL, .jobs = 0, .out = NULL }
 
 /**
  * munti_build_file() - Build the targets of a project file.
@@ -105,10 +109,16 @@ struct munti_opts {
  * @msg:  Gets the message of an error at its end. Every error has a message,
  *        except MUNTI_ENOMEM. It may be NULL.
  *
- * Runs the commands of each rule that is not up to date, one after the other,
- * in the current directory. All paths start there. The commands have the
- * stdin, stdout and stderr of the caller. munti stops at the first command
- * that fails.
+ * Runs the commands of each rule that is not up to date, in the current
+ * directory. All paths start there. The commands have the stdin, stdout and
+ * stderr of the caller.
+ *
+ * Several rules can run at the same time, see @jobs of struct munti_opts. A
+ * rule starts when all files in its `dep` are made. Its own commands run one
+ * after the other.
+ *
+ * After the first error, munti starts no new command. It waits for the ones
+ * that run, and then it returns this error.
  *
  * Return: 0 when all targets are up to date, or a MUNTI_E* code.
  */

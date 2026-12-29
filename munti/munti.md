@@ -9,8 +9,8 @@ The code is a library, [libs/munti](../libs/munti/README.md). The program
 in this directory is only a command line for it. The first build needs only
 a C compiler, see [docs/coding.md](../docs/coding.md#build).
 
-This first version is for ilaro. It runs one command at a time. ESP-IDF
-comes later, see [Later: ESP-IDF](#later-esp-idf).
+This first version is for ilaro. ESP-IDF comes later, see
+[Later: ESP-IDF](#later-esp-idf).
 
 ## Goals
 
@@ -143,7 +143,7 @@ log {
 - `${*.LIB}` has the `LIB` of each component in the program. The rule `elf`
   gets this list as `LIBS`.
 
-`munti` runs these commands:
+`munti -j 1` runs these commands, in this order:
 
 ```text
 cc -O2 -Ilog/include -MMD -MF build/log/log.d -c -o build/log/log.o log/log.c
@@ -293,7 +293,8 @@ before the file is there.
 - Before the commands of a rule run, munti removes its old targets and its
   old depfile. Otherwise an archive keeps old object files, because
   `ar rcs` only adds and replaces files.
-- munti stops at the first command that fails.
+- The commands of a rule run one after the other. Commands of
+  [several rules](#several-commands-at-the-same-time) can run at the same time.
 - `${tgt}` and `${dep}` are the files of the rule, as `$@` and `$+` in make.
   `${log.tgt}` is the target of the rule `log`.
 
@@ -624,12 +625,36 @@ after all commands of the rule succeeded. The file is `munti.state` in the
 `O` of the root, so in the example it is `build/munti.state`. It also has the
 names of the [header files](#header-files).
 
+### Several commands at the same time
+
+`munti -j 8` runs up to 8 commands at the same time. Without `-j`, this number
+is the number of CPUs. `-j 1` runs one command after the other, always in the
+same order.
+
+- A rule starts when all files in its `dep` are made. The order of the rules in
+  the arbo files does not matter.
+- So when a command reads a file that another rule makes, this file must be in
+  the `dep` of its rule. Otherwise the command can run too early. With `-j 1`,
+  the other rule may run first by chance, and nobody sees the mistake.
+- After the first error, munti starts no new command. It waits for the commands
+  that run, and saves what they made. Then it prints the error, so this is the
+  last message.
+- The commands write directly to the terminal, as in make. So the messages of
+  two compilers can be mixed.
+- munti does not know how many CPUs one command uses. `gcc -flto=auto` and
+  `make -j8` start more programs themselves.
+
 ### Header files
 
 `depfile` is the file that the compiler writes with the names of the header
 files, for example GCC with `-MMD -MF`. For munti, these names are like
 words in `dep`, but `${dep}` does not have them. So after a change of `log.h`,
-munti compiles `main.c`, `boot_main.c` and `log.c` again.
+munti compiles `main.c`, `boot_main.c` and `log.c` again. When a rule of this
+build makes one of these files, this rule runs first.
+
+The names are from the last build, so some of them can be old. munti does not
+make a file only because of such a name, and a loop from such a name is not an
+error.
 
 munti reads a depfile only once, when the commands ended, and saves the
 names in `munti.state`. ninja does the same with its option `deps = gcc`.
@@ -688,7 +713,7 @@ log {
 ### Command line
 
 ```text
-munti [-f FILE] [NAME=VALUE]... [TARGET]...
+munti [-f FILE] [-j N] [NAME=VALUE]... [TARGET]...
 ```
 
 - `TARGET` is a file or the name of a rule: `munti build/log/liblog.a` or
@@ -706,6 +731,8 @@ munti [-f FILE] [NAME=VALUE]... [TARGET]...
 - The project file is `build.arbo` in the current directory, or `FILE`. So
   munti can also start in the directory of a component, see
   [One component alone](#one-component-alone).
+- `N` is the number of commands that can run
+  [at the same time](#several-commands-at-the-same-time), from 1.
 - `munti CC=clang` replaces the value of `CC` in the root, and
   `munti app.CFLAGS=-O0` the one in the block `app`. A name that has no
   value is an error. `S` and `O` always have one, so `munti O=out` works in
@@ -1161,6 +1188,10 @@ for one program, and 140 ms and 74 MB for 10 programs.
   ([Not decided yet](../libs/arbo/README.md#not-decided-yet) in arbo). A
   part of the command can be another value in the same block, as `map`
   [above](#values).
+- **Mixed messages.** With several commands at the same time, their messages can
+  be mixed. ninja collects the messages of a command and prints them in one
+  piece. But then the compiler does not write to a terminal, so it uses no
+  colours without an option.
 - **More options.** `-n`, which only prints the commands, as in make, and
   `-w`, which prints why the commands of each rule run. The prototype had
   both.
@@ -1278,8 +1309,8 @@ log {
 
 A prototype built `hello_world` for esp32c3. One run of 552 commands made
 the app, the bootloader, the partition table and the flash image, and the
-image starts in QEMU. munti runs the same 552 commands, one after the
-other, in 30 s. Each component has its own arbo file in the form of
+image starts in QEMU. munti runs the same 552 commands. One after the
+other, they need 32 s. Each component has its own arbo file in the form of
 [Workflow with components](#workflow-with-components), which includes all
 that the component needs. The bootloader program can be in the project file
 or in the file of the component `bootloader`.
@@ -1291,13 +1322,13 @@ CMake.
 
 Without debug information, 436 of the 438 object files are the same as
 with CMake. The other two have the time of the build in them. Times with
-16 jobs, without ccache and without the flash image:
+16 jobs, without ccache. munti also makes the flash image in this time:
 
-| | `idf.py build` | prototype |
+| | `idf.py build` | munti |
 |---|---|---|
-| all files | 7.9 s | 7.0 s |
-| one changed file | 1.58 s | 0.90 s |
-| nothing to do | 0.78 s | 0.08 s |
+| all files | 7.9 s | 5.8 s |
+| one changed file | 1.58 s | 0.98 s |
+| nothing to do | 0.78 s | 0.02 s |
 
 Not done in this test:
 
@@ -1448,12 +1479,8 @@ These points are open:
 
 ## Next steps
 
-1. `-j N`, to run up to N commands at the same time. bazo needs a function
-   for this that waits for the first program that ends. The prototype waited
-   for the oldest one. When it waited for the first one, it built
-   `hello_world` in 5.6 s and not in 7.0 s.
-2. ESP-IDF: the configuration, component files that are written by hand,
-   and the wrapper for `as`.
+ESP-IDF: the configuration, component files that are written by hand, and the
+wrapper for `as`.
 
 ## Versions
 

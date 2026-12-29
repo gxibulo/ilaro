@@ -100,6 +100,7 @@ static int add_rule(struct munti *m, const struct arbo_node *node)
 	if (!rule)
 		return MUNTI_ENOMEM;
 	rule->node = node;
+	bazo_list_init(&rule->users);
 	bazo_list_add_tail(&rule->link, &m->rules);
 	err = munti_get_files(m, node, "tgt", &rule->tgt);
 	/* Without a command, other rules make its files. */
@@ -201,22 +202,41 @@ static int plan_file(struct munti *m, struct munti_file *f,
 	return 0;
 }
 
+/* Tell a rule that another one needs it. */
+static int add_use(struct munti *m, struct munti_rule *rule,
+		   struct munti_rule *user)
+{
+	struct munti_use *use = bazo_pool_calloc(&m->pool, 1, sizeof(*use));
+
+	if (!use)
+		return MUNTI_ENOMEM;
+	use->rule = user;
+	bazo_list_add_tail(&use->link, &rule->users);
+	user->nr_needs++;
+	return 0;
+}
+
 /* Add the files in the lines of a key to the files that a rule needs. */
 static int plan_files(struct munti *m, struct munti_rule *rule,
 		      const struct arbo_node *node, const char *key)
 {
 	const struct arbo_node *value = arbo_child(node, key);
 	const struct arbo_line *line;
+	struct munti_file *f;
 	size_t nr = rule->dep.nr;
 	size_t i;
 	int err = munti_get_files(m, node, key, &rule->dep);
 
 	if (err || !value)
 		return err;
-	ARBO_FOR_EACH_VALUE(line, value)
-		for (i = 0; !err && i < line->nr_words; i++)
-			err = plan_file(m, rule->dep.v[nr++], node, line,
-					line->words[i]);
+	ARBO_FOR_EACH_VALUE(line, value) {
+		for (i = 0; !err && i < line->nr_words; i++) {
+			f = rule->dep.v[nr++];
+			err = plan_file(m, f, node, line, line->words[i]);
+			if (!err && f->rule)
+				err = add_use(m, f->rule, rule);
+		}
+	}
 	return err;
 }
 
@@ -241,7 +261,8 @@ static int plan(struct munti *m, struct munti_rule *rule)
 	return 0;
 }
 
-int munti_plan(struct munti *m)
+/* Put the rules of the targets into the plan. */
+static int plan_targets(struct munti *m)
 {
 	const char *const *name = m->opts->targets;
 	struct munti_rule *rule;
@@ -269,4 +290,43 @@ int munti_plan(struct munti *m)
 			return err;
 	}
 	return 0;
+}
+
+/*
+ * A rule can make a header file that another one used in the last build. Then
+ * it runs first, also when no `dep` names the file.
+ */
+static int add_header_uses(struct munti *m)
+{
+	struct munti_rule *rule;
+	const struct munti_file *f;
+	struct munti_rule *maker;
+	size_t i;
+	size_t k;
+	int err;
+
+	BAZO_LIST_FOR_EACH_ENTRY(rule, &m->plan, struct munti_rule, planned) {
+		for (i = 0; i < rule->tgt.nr; i++) {
+			f = rule->tgt.v[i];
+			if (f->rule != rule || !f->record)
+				continue;
+			for (k = 0; k < f->record->headers.nr; k++) {
+				maker = f->record->headers.v[k]->rule;
+				if (!maker || maker == rule ||
+				    maker->mark != MUNTI_PLANNED)
+					continue;
+				err = add_use(m, maker, rule);
+				if (err)
+					return err;
+			}
+		}
+	}
+	return 0;
+}
+
+int munti_plan(struct munti *m)
+{
+	int err = plan_targets(m);
+
+	return err ? err : add_header_uses(m);
 }

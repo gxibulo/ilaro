@@ -149,34 +149,6 @@ static int print_command(const struct munti *m, const struct arbo_line *line)
 	return err;
 }
 
-/* Run the command in a line of a rule. */
-static int run_command(struct munti *m, const struct munti_rule *rule,
-		       const struct arbo_line *line)
-{
-	struct bazo_proc proc = BAZO_PROC_INIT;
-	int status;
-	int err;
-
-	if (!line->nr_words)
-		return 0;
-	err = print_command(m, line);
-	if (err)
-		return err;
-	proc.argv = line->words;
-	err = bazo_proc_run(&proc, &status);
-	if (err == MUNTI_ENOMEM)
-		return err;
-	if (err)
-		return munti_error_at(m, MUNTI_ECMD, rule->node, line,
-				      "cannot run '%s': %s", line->words[0],
-				      munti_strerror(err));
-	if (status)
-		return munti_error_at(m, MUNTI_ECMD, rule->node, line,
-				      "'%s' failed with status %d",
-				      line->words[0], status);
-	return 0;
-}
-
 /* Read the names in the depfiles of a rule, whose last command is `line`. */
 static int read_headers(struct munti *m, const struct munti_rule *rule,
 			const struct arbo_line *line,
@@ -210,75 +182,264 @@ static int read_headers(struct munti *m, const struct munti_rule *rule,
 	return err;
 }
 
-/* Run the commands of a rule, and save what they made. */
-static int run_rule(struct munti *m, const struct munti_rule *rule,
-		    const struct arbo_node *cmd, uint64_t hash)
-{
-	struct munti_files depfiles = { NULL, 0 };
-	struct munti_files headers = { NULL, 0 };
+/**
+ * struct job - A rule whose commands run, one after the other.
+ * @is_running: 1 while a command runs. When it is 0, the job is free.
+ * @rule:       The rule.
+ * @cmd:        Its commands.
+ * @hash:       The hash of the commands.
+ * @depfiles:   Its depfiles.
+ * @line:       The line with the command that runs, or that ran last.
+ */
+struct job {
+	int is_running;
+	struct munti_rule *rule;
+	const struct arbo_node *cmd;
+	uint64_t hash;
+	struct munti_files depfiles;
 	const struct arbo_line *line;
-	const struct arbo_line *last = NULL;
+};
+
+/**
+ * struct run - The commands that run, and the rules that can start.
+ * @m:          The build.
+ * @err:        The first error, or 0.
+ * @jobs:       The jobs.
+ * @procs:      The programs of the jobs.
+ * @nr:         Number of elements in @jobs and in @procs.
+ * @nr_running: Number of jobs with a command that runs.
+ * @waiting:    The rules that must wait for other rules, in the order of the
+ *              plan.
+ * @ready:      The rules that had to wait and can start now.
+ * @has_run:    1 when a rule was not up to date.
+ */
+struct run {
+	struct munti *m;
+	int err;
+	struct job *jobs;
+	struct bazo_proc *procs;
+	size_t nr;
+	size_t nr_running;
+	struct bazo_list waiting;
+	struct bazo_list ready;
+	int has_run;
+};
+
+/* Save what the commands of a job made. */
+static int save(struct munti *m, const struct job *job)
+{
+	const struct munti_rule *rule = job->rule;
+	struct munti_files headers = { NULL, 0 };
 	struct munti_record *r;
 	struct munti_file *f;
 	size_t i;
-	int err;
+	int err = 0;
 
-	err = munti_get_files(m, rule->node, "depfile", &depfiles);
-	for (i = 0; !err && i < rule->tgt.nr; i++)
-		err = munti_drop_record(m, rule->tgt.v[i]);
-	for (i = 0; !err && i < rule->tgt.nr; i++)
-		err = prepare(m, rule->tgt.v[i]->path);
-	for (i = 0; !err && i < depfiles.nr; i++)
-		err = prepare(m, depfiles.v[i]->path);
-	if (err)
-		return err;
-	ARBO_FOR_EACH_VALUE(line, cmd) {
-		err = run_command(m, rule, line);
-		if (err)
-			return err;
-		last = line;
-	}
 	if (rule->tgt.nr)
-		err = read_headers(m, rule, last, &depfiles, &headers);
+		err = read_headers(m, rule, job->line, &job->depfiles,
+				   &headers);
 	for (i = 0; !err && i < rule->tgt.nr; i++) {
 		f = rule->tgt.v[i];
 		f->is_known = 0;
 		if (munti_stat(f))
-			return munti_error_at(m, MUNTI_ECMD, rule->node, last,
+			return munti_error_at(m, MUNTI_ECMD, rule->node,
+					      job->line,
 					      "the command did not make '%s'",
 					      f->path);
 		f->is_new = 1;
 		r = bazo_pool_calloc(&m->pool, 1, sizeof(*r));
 		if (!r)
 			return MUNTI_ENOMEM;
-		r->hash = hash;
+		r->hash = job->hash;
 		r->headers = headers;
 		err = munti_write_record(m, f, r);
 	}
 	return err;
 }
 
-int munti_run(struct munti *m)
+/* A rule has ended. So the rules that waited only for it can start. */
+static void end_rule(struct run *r, const struct munti_rule *rule)
 {
-	const struct arbo_node *cmd;
-	struct munti_rule *rule;
-	uint64_t hash;
-	size_t nr = 0;
+	struct munti_use *use;
+
+	BAZO_LIST_FOR_EACH_ENTRY(use, &rule->users, struct munti_use, link) {
+		if (!--use->rule->nr_needs && use->rule->is_waiting) {
+			bazo_list_del(&use->rule->planned);
+			bazo_list_add_tail(&use->rule->planned, &r->ready);
+		}
+	}
+}
+
+/* Start the command in the line of job i. */
+static int start_command(struct run *r, size_t i)
+{
+	struct job *job = &r->jobs[i];
+	int err = print_command(r->m, job->line);
+
+	if (err)
+		return err;
+	r->procs[i].argv = job->line->words;
+	err = bazo_proc_start(&r->procs[i]);
+	if (err == MUNTI_ENOMEM)
+		return err;
+	if (err)
+		return munti_error_at(r->m, MUNTI_ECMD, job->rule->node,
+				      job->line, "cannot run '%s': %s",
+				      job->line->words[0], munti_strerror(err));
+	job->is_running = 1;
+	r->nr_running++;
+	return 0;
+}
+
+/*
+ * Start the command after the one in the line of job i, or the first one.
+ * When there is no other one, the rule ends.
+ */
+static int next_command(struct run *r, size_t i)
+{
+	struct job *job = &r->jobs[i];
+	const struct arbo_line *next;
 	int err;
 
-	BAZO_LIST_FOR_EACH_ENTRY(rule, &m->plan, struct munti_rule, planned) {
-		cmd = arbo_child(rule->node, "cmd");
-		if (!cmd || !cmd->nr_values)
-			continue;
-		hash = hash_commands(cmd);
-		if (is_done(rule, hash))
-			continue;
-		err = run_rule(m, rule, cmd, hash);
-		if (err)
-			return err;
-		nr++;
+	for (;;) {
+		next = job->line ?
+		       BAZO_LIST_NEXT_ENTRY(job->line, &job->cmd->values,
+					    struct arbo_line, link) :
+		       BAZO_LIST_FIRST_ENTRY(&job->cmd->values,
+					     struct arbo_line, link);
+		if (!next)
+			break;
+		job->line = next;
+		/* After an error, no new command starts. */
+		if (next->nr_words)
+			return r->err ? 0 : start_command(r, i);
 	}
-	if (!nr && m->opts->out)
+	err = save(r->m, job);
+	if (!err)
+		end_rule(r, job->rule);
+	return err;
+}
+
+/* Start the commands of a rule, when it is not up to date. */
+static int start_rule(struct run *r, struct munti_rule *rule)
+{
+	struct munti *m = r->m;
+	struct job job = { 0 };
+	size_t i;
+	size_t k;
+	int err;
+
+	job.rule = rule;
+	job.cmd = arbo_child(rule->node, "cmd");
+	if (job.cmd && job.cmd->nr_values)
+		job.hash = hash_commands(job.cmd);
+	if (!job.cmd || !job.cmd->nr_values || is_done(rule, job.hash)) {
+		end_rule(r, rule);
+		return 0;
+	}
+	r->has_run = 1;
+	err = munti_get_files(m, rule->node, "depfile", &job.depfiles);
+	for (i = 0; !err && i < rule->tgt.nr; i++)
+		err = munti_drop_record(m, rule->tgt.v[i]);
+	for (i = 0; !err && i < rule->tgt.nr; i++)
+		err = prepare(m, rule->tgt.v[i]->path);
+	for (i = 0; !err && i < job.depfiles.nr; i++)
+		err = prepare(m, job.depfiles.v[i]->path);
+	if (err)
+		return err;
+	for (k = 0; r->jobs[k].is_running; k++)
+		;
+	r->jobs[k] = job;
+	return next_command(r, k);
+}
+
+/* Get the next rule that can start, or NULL. */
+static struct munti_rule *next_rule(struct run *r)
+{
+	struct munti_rule *rule;
+
+	/* These are earlier in the plan. */
+	rule = BAZO_LIST_FIRST_ENTRY(&r->ready, struct munti_rule, planned);
+	if (rule) {
+		bazo_list_del(&rule->planned);
+		return rule;
+	}
+	while (!bazo_list_empty(&r->m->plan)) {
+		rule = BAZO_LIST_FIRST_ENTRY(&r->m->plan, struct munti_rule,
+					     planned);
+		bazo_list_del(&rule->planned);
+		if (!rule->nr_needs)
+			return rule;
+		rule->is_waiting = 1;
+		bazo_list_add_tail(&rule->planned, &r->waiting);
+	}
+	if (r->nr_running)
+		return NULL;
+	/*
+	 * Rules wait, but nothing runs. So names of header files from the last
+	 * build made a loop. The files in the `dep` of the first rule are made.
+	 */
+	rule = BAZO_LIST_FIRST_ENTRY(&r->waiting, struct munti_rule, planned);
+	if (rule) {
+		rule->is_waiting = 0;
+		bazo_list_del(&rule->planned);
+	}
+	return rule;
+}
+
+/* Wait until a command has ended, and go on with its rule. */
+static int wait_command(struct run *r)
+{
+	struct job *job;
+	size_t i;
+	int status;
+	int err = bazo_proc_wait_any(r->procs, r->nr, &i, &status);
+
+	job = &r->jobs[i];
+	job->is_running = 0;
+	r->nr_running--;
+	if (err)
+		return munti_error_at(r->m, MUNTI_ECMD, job->rule->node,
+				      job->line, "cannot run '%s': %s",
+				      job->line->words[0], munti_strerror(err));
+	if (status)
+		return munti_error_at(r->m, MUNTI_ECMD, job->rule->node,
+				      job->line, "'%s' failed with status %d",
+				      job->line->words[0], status);
+	return next_command(r, i);
+}
+
+/* Remember the first error. The ones after it get no message. */
+static void keep_error(struct run *r, int err)
+{
+	if (err && !r->err) {
+		r->err = err;
+		r->m->msg = NULL;
+	}
+}
+
+int munti_run(struct munti *m)
+{
+	struct run r = { 0 };
+	struct munti_rule *rule;
+
+	r.m = m;
+	r.nr = m->opts->jobs ? m->opts->jobs : bazo_proc_nr_cpus();
+	r.jobs = bazo_pool_calloc(&m->pool, r.nr, sizeof(*r.jobs));
+	r.procs = bazo_pool_calloc(&m->pool, r.nr, sizeof(*r.procs));
+	if (!r.jobs || !r.procs)
+		return MUNTI_ENOMEM;
+	bazo_list_init(&r.waiting);
+	bazo_list_init(&r.ready);
+	for (;;) {
+		while (!r.err && r.nr_running < r.nr &&
+		       (rule = next_rule(&r)))
+			keep_error(&r, start_rule(&r, rule));
+		if (!r.nr_running)
+			break;
+		keep_error(&r, wait_command(&r));
+	}
+	if (!r.err && !r.has_run && m->opts->out)
 		bazo_fputs(m->opts->out, "munti: nothing to do\n");
-	return 0;
+	return r.err;
 }
