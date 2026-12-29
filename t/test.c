@@ -67,6 +67,7 @@ int bazo_main(int argc, char **argv)
 	test_io();
 	test_list();
 	test_path();
+	test_pool();
 	test_proc();
 	test_sbuf();
 	test_signal();

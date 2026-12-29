@@ -12,6 +12,7 @@ its `.c` files and a README.
 | `list` | A doubly linked list, with the links inside its entries |
 | `os` | The start of the program: `bazo_main()` |
 | `path` | Functions for paths, which on Windows take `/` and `\` |
+| `pool` | Memory that is freed all at once |
 | `proc` | Starts other programs, with files or pipes as their streams |
 | `sbuf` | A string buffer that grows |
 | `signal` | Functions that run when a signal comes, such as Ctrl+C |

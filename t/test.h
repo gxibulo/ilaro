@@ -64,6 +64,7 @@ void test_error(void);
 void test_io(void);
 void test_list(void);
 void test_path(void);
+void test_pool(void);
 void test_proc(void);
 void test_sbuf(void);
 void test_signal(void);
