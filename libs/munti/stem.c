@@ -39,10 +39,13 @@ struct use {
 	const char *name;		/* the file without its directory */
 };
 
-/* What the functions of one munti_add_rules() share. */
+/*
+ * What the functions of one munti_add_rules() share. The list has the stem
+ * rules of the current block and of the blocks around it, the nearest first.
+ */
 struct step {
 	struct bazo_pool *pool;
-	struct bazo_list rules;		/* the stem rules */
+	struct bazo_list rules;
 	struct bazo_sbuf sb;		/* for one text at a time */
 };
 
@@ -111,12 +114,11 @@ static size_t match(const char *tgt, const char *file)
 }
 
 /*
- * Find the stem rule for a file in a block: the nearest one, then the one with
- * the shortest text for `${stem}`, then the first one. `use` gets it, or NULL
- * when there is none.
+ * Find the stem rule for a file in the block: the nearest one, then the one
+ * with the shortest text for `${stem}`, then the first one. `use` gets it, or
+ * NULL when there is none.
  */
-static int find_stem_rule(struct step *s, const struct arbo_node *block,
-			  const char *file, struct use *use)
+static int find_stem_rule(struct step *s, const char *file, struct use *use)
 {
 	const struct stem_rule *rule;
 	const struct word *tgt;
@@ -127,20 +129,18 @@ static int find_stem_rule(struct step *s, const struct arbo_node *block,
 	size_t len;
 
 	use->rule = NULL;
-	for (; block && !best; block = block->parent)
-		BAZO_LIST_FOR_EACH_ENTRY(rule, &s->rules, struct stem_rule,
-					 link) {
-			if (rule->node->parent != block)
+	BAZO_LIST_FOR_EACH_ENTRY(rule, &s->rules, struct stem_rule, link) {
+		if (best && rule->node->parent != use->rule->node->parent)
+			break;
+		for (tgt = rule->tgt; tgt; tgt = tgt->next) {
+			len = match(tgt->text, file);
+			if (!len || (best && len >= best_len))
 				continue;
-			for (tgt = rule->tgt; tgt; tgt = tgt->next) {
-				len = match(tgt->text, file);
-				if (!len || (best && len >= best_len))
-					continue;
-				best = tgt->text;
-				best_len = len;
-				use->rule = rule;
-			}
+			best = tgt->text;
+			best_len = len;
+			use->rule = rule;
 		}
+	}
 	if (!best)
 		return 0;
 	start = (size_t)(strstr(best, STEM) - best);
@@ -218,27 +218,6 @@ static int is_ours(const struct step *s, const struct arbo_node *node)
 	return !strncmp(node->name, MUNTI_PREFIX, strlen(MUNTI_PREFIX));
 }
 
-/* Add the rules for the files in a block, and in the blocks in it. */
-static int add_rules(struct step *s, struct arbo_node *block)
-{
-	struct arbo_node *child;
-	struct word *w = NULL;
-	struct use use = { NULL, NULL, NULL };
-	int err = 0;
-
-	if (!has_commands(block))
-		err = get_words(s, arbo_child(block, "tgt"), &w);
-	for (; !err && w; w = w->next) {
-		err = find_stem_rule(s, block, w->text, &use);
-		if (!err && use.rule)
-			err = copy(s, block, w->line, &use);
-	}
-	ARBO_FOR_EACH_CHILD(child, block)
-		if (!err && !is_ours(s, child))
-			err = add_rules(s, child);
-	return err;
-}
-
 /* A stem rule has `${stem}` in its `tgt`, and `stem` has no value. */
 static int is_stem_rule(const struct arbo_node *node, const struct word *tgt)
 {
@@ -256,9 +235,10 @@ static int is_stem_rule(const struct arbo_node *node, const struct word *tgt)
 	return 1;
 }
 
-/* Find the stem rules in a block. */
-static int find_stem_rules(struct step *s, struct arbo_node *block)
+/* Put the stem rules of a block at the start of the list. */
+static int find_stem_rules(struct step *s, const struct arbo_node *block)
 {
+	struct bazo_list *last = &s->rules;
 	struct arbo_node *child;
 	struct stem_rule *rule;
 	struct word *tgt;
@@ -268,36 +248,66 @@ static int find_stem_rules(struct step *s, struct arbo_node *block)
 		err = get_words(s, arbo_child(child, "tgt"), &tgt);
 		if (err)
 			return err;
-		if (!is_stem_rule(child, tgt)) {
-			err = find_stem_rules(s, child);
-			if (err)
-				return err;
+		if (!is_stem_rule(child, tgt))
 			continue;
-		}
 		rule = bazo_pool_calloc(s->pool, 1, sizeof(*rule));
 		if (!rule)
 			return MUNTI_ENOMEM;
 		rule->node = child;
 		rule->tgt = tgt;
-		bazo_list_add_tail(&rule->link, &s->rules);
+		bazo_list_add(&rule->link, last);
+		last = &rule->link;
 	}
 	return 0;
+}
+
+/* Remove the stem rules of a block. */
+static void remove_stem_rules(struct step *s, const struct arbo_node *block)
+{
+	struct stem_rule *rule;
+	struct stem_rule *next;
+
+	BAZO_LIST_FOR_EACH_ENTRY_SAFE(rule, next, &s->rules, struct stem_rule,
+				      link) {
+		if (rule->node->parent != block)
+			break;
+		bazo_list_del(&rule->link);
+		arbo_remove_node(rule->node);
+	}
+}
+
+/* Add the rules for the files in a block, and in the blocks in it. */
+static int add_rules(struct step *s, struct arbo_node *block)
+{
+	struct arbo_node *child;
+	struct word *w = NULL;
+	struct use use = { NULL, NULL, NULL };
+	int err;
+
+	err = find_stem_rules(s, block);
+	if (!err && !has_commands(block))
+		err = get_words(s, arbo_child(block, "tgt"), &w);
+	for (; !err && w; w = w->next) {
+		err = find_stem_rule(s, w->text, &use);
+		if (!err && use.rule)
+			err = copy(s, block, w->line, &use);
+	}
+	ARBO_FOR_EACH_CHILD(child, block)
+		if (!err && !is_ours(s, child))
+			err = add_rules(s, child);
+	remove_stem_rules(s, block);
+	return err;
 }
 
 int munti_add_rules(struct munti *m)
 {
 	struct step s;
-	struct stem_rule *rule;
 	int err;
 
 	s.pool = &m->pool;
 	bazo_list_init(&s.rules);
 	bazo_sbuf_init(&s.sb);
-	err = find_stem_rules(&s, m->tree);
-	if (!err)
-		err = add_rules(&s, m->tree);
-	BAZO_LIST_FOR_EACH_ENTRY(rule, &s.rules, struct stem_rule, link)
-		arbo_remove_node(rule->node);
+	err = add_rules(&s, m->tree);
 	bazo_sbuf_release(&s.sb);
 	return err;
 }
