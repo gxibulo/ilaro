@@ -1,21 +1,32 @@
 # The program munti.
 
 include ../base.arbo
-include ../libs/munti/build.arbo
-include ../libs/bazo/build.arbo
 
+# Other files write `${munti}` for the program.
 munti ${munti.tgt}
-munti {
-	O ${^O}/munti
-	CFLAGS ${^CFLAGS} ${libmunti.INC} ${libbazo.INC}
 
+munti {
+	# The object files of the program itself. O and CFLAGS are in this
+	# block, so the libraries do not get them. CFLAGS names each library
+	# with a header file that munti.c includes.
 	objs {
+		O ${^O}/munti
+		CFLAGS ${^CFLAGS} ${libs.libmunti.INC} ${libs.libbazo.INC}
 		tgt ${O}/munti.o
 	}
 
+	# The libraries of this program. Each file includes the libraries that
+	# it uses, so arbo is here too.
+	libs {
+		include ../libs/munti/build.arbo
+		include ../libs/bazo/build.arbo
+	}
+
+	# The rule `program` in base.arbo uses these values. The `*` stands for
+	# each library in `libs`.
 	OBJS ${objs.tgt}
-	LIBS ${^*.LIB}
-	LIBS_LINK ${^*.LINK}
-	LIBS_LDFLAGS ${^*.LDFLAGS}
-	tgt ${O}/munti${EXE}
+	LIBS ${libs.*.LIB}
+	LIBS_LINK ${libs.*.LINK}
+	LIBS_LDFLAGS ${libs.*.LDFLAGS}
+	tgt ${O}/munti/munti${EXE}
 }

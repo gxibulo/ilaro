@@ -32,16 +32,20 @@ build/munti/munti CC=gcc	# use another compiler
 
 Each library and each program has a `build.arbo` in its directory, for
 example `libs/bazo/build.arbo`. A new `.c` file needs a `tgt` line in the
-block `objs` there. The file names each library that its `.c` files use in two
-places: `include` and `CFLAGS`. It names a library also when another library
-includes it already. Each file also includes `base.arbo`, which has the
-compiler, the flags and the [stem rules](../munti/munti.md#stem-rules).
+block `objs` there. The comments in these files describe the other lines:
 
-The first lines of a library, such as `libbazo.INC`, are its public values.
-They have upper case names, and other files use only these. See
-[Workflow with components](../munti/munti.md#workflow-with-components).
+- Each file includes `base.arbo`, which has the compiler, the flags and the
+  [stem rules](../munti/munti.md#stem-rules).
+- A file names each library that its `.c` files use in two places: `include`
+  and `CFLAGS`. It names a library also when another library includes it
+  already.
+- A library has its `include` lines at the top of the file. A program has them
+  in its block `libs`, so it links only its own libraries.
+- The first lines of a library, such as `libbazo.INC`, are its public values.
+  They have upper case names, and other files use only these. See
+  [Workflow with components](../munti/munti.md#workflow-with-components).
 
-So munti can also start in the directory of one library or program. It builds
+munti can also start in the directory of one library or program. It builds
 only this one and the libraries that it uses, into the directory `build`
 there:
 

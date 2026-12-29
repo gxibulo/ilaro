@@ -1,6 +1,10 @@
-# The build system.
+# The build system. libs/bazo/build.arbo describes the lines that each library
+# has.
 
 include ../../base.arbo
+
+# The libraries that this one uses. The file of arbo includes bazo too. But the
+# C files here use bazo, so this file names it here and in CFLAGS.
 include ../arbo/build.arbo
 include ../bazo/build.arbo
 

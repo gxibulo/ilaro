@@ -1,8 +1,19 @@
-# The base library.
+# The base library. It uses no other library.
 
 include ../../base.arbo
 
 # public nodes available for libbazo users
+#
+# Other files use only these values. Each library has the same ones:
+#
+# - `libbazo`: the archive
+# - `LIB`: the archive again. With `${libs.*.LIB}`, a program finds the archives
+#   of all its libraries.
+# - `OBJS`: the object files. A program can link them directly, without the
+#   archive.
+# - `LDFLAGS`: other options that a program with this library needs
+# - `LINK`: the words for the link line. Here, this is only the archive.
+# - `INC`: the compiler option for the header files
 libbazo ${libbazo.tgt}
 libbazo.LIB ${libbazo.tgt}
 libbazo.OBJS ${libbazo.objs.tgt}
@@ -21,9 +32,14 @@ libbazo.PATH_WIN ${libbazo.path_win.tgt}
 # internal libbazo definition
 
 libbazo {
+	# `${^O}` is the O outside of this block. With `${O}`, this line needs
+	# its own value, and this is an error.
 	O ${^O}/libs/bazo
 	CFLAGS ${^CFLAGS} ${INC}
 
+	# One line for each C file. The rule `cc` in base.arbo makes the object
+	# files: ${O}/pool/pool.o from ${S}/pool/pool.c. ${S} is the directory
+	# of this file.
 	objs {
 		tgt ${O}/alloc/alloc.o
 		tgt ${O}/alloc/heap.o
@@ -46,8 +62,10 @@ libbazo {
 		tgt ${O}/utf16/utf16.o
 	}
 
+	# The rule `ar` in base.arbo makes the archive from OBJS.
 	tgt ${O}/libbazo.a
 
+	# An object file for the tests. Only on Windows, the archive has it too.
 	path_win {
 		tgt ${O}/path/path_win.o
 	}

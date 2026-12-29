@@ -1,26 +1,45 @@
-# The settings and the stem rules of ilaro. Each build.arbo includes this file.
+# The settings and the stem rules of ilaro.
+#
+# Each build.arbo includes this file. So munti can start in each directory that
+# has a build.arbo: `cd libs/bazo && munti` builds only this library.
 
-# `posix`, or `win` for Windows.
-SYS posix
+# The settings. `munti CC=clang` changes one of them for one build.
+#
+# A program includes its libraries in a block of its own, and each library
+# includes this file again. The condition is false there, because SYS has a value
+# outside of this block. So a library uses the settings of its program. The test
+# is not for CC, because a project that includes ilaro can have its own CC.
+if !defined ${^SYS}
+	# `posix`, or `win` for Windows.
+	SYS posix
 
-AR ar
-CFLAGS -std=c99 -O2 -g -pedantic -Wall -Wextra -Wvla
-CFLAGS -Wdeclaration-after-statement -Wformat-security -Werror
-LDFLAGS
+	AR ar
+	CFLAGS -std=c99 -O2 -g -pedantic -Wall -Wextra -Wvla
+	CFLAGS -Wdeclaration-after-statement -Wformat-security -Werror
+	# No words. But without this line, `${LDFLAGS}` is an error.
+	LDFLAGS
 
-if ${SYS} eq "win"
-	CC gcc
-	EXE .exe
-else
-	CC cc
-	EXE
+	if ${SYS} eq "win"
+		CC gcc
+		EXE .exe
+	else
+		CC cc
+		EXE
+	endif
 endif
 
-# The stem rules. The names in upper case are values that a rule takes from the
-# block with the file, or from the blocks around it. When no block has an S or
-# an O, munti gives them: the directory of the arbo file, and `build`.
+# The stem rules. munti uses them for each file in the `tgt` of a block that has
+# no `cmd`. For `tgt ${O}/pool/pool.o`, it copies the rule `cc` into this block,
+# and `${stem}` is `pool/pool`. munti compares only the text, so both lines must
+# have the same `${O}/`.
+#
+# The values in upper case are not in these rules. They come from the block with
+# the `tgt` line, or from the blocks around it. When no block has an S or an O,
+# munti gives them: S is the directory of the file with the `tgt` line, and O is
+# `build` in the directory where munti starts.
 
-# An object file from a C file.
+# An object file from a C file. The compiler writes the names of the header
+# files into the `depfile`. So munti compiles again when one of them changes.
 cc {
 	tgt ${O}/${stem}.o
 	dep ${S}/${stem}.c
@@ -28,19 +47,21 @@ cc {
 	cmd ${CC} ${CFLAGS} -MMD -MF ${depfile} -c -o ${tgt} ${dep}
 }
 
-# An archive from the object files OBJS.
+# An archive from the object files in OBJS.
 ar {
 	tgt ${O}/${stem}.a
 	dep ${OBJS}
 	cmd ${AR} rcs ${tgt} ${dep}
 }
 
-# A program from the object files OBJS and the archives LIBS. LIBS_LINK has the
-# LINK of the libraries, and LIBS_LDFLAGS their LDFLAGS.
+# A program from the object files in OBJS and from its libraries. LIBS has their
+# archives, LIBS_LINK the words for them on the link line, and LIBS_LDFLAGS the
+# other options that they need.
 program {
 	tgt ${O}/${stem}${EXE}
 	dep ${OBJS} ${LIBS}
-	# In a group, the order of the archives does not matter.
+	# The linker reads the archives in a group again until it finds nothing
+	# new. So their order does not matter.
 	group -Wl,--start-group ${LIBS_LINK} -Wl,--end-group
 	cmd ${CC} -o ${tgt} ${OBJS} ${group} ${LDFLAGS} ${LIBS_LDFLAGS}
 }

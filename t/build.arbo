@@ -1,17 +1,17 @@
-# The unit tests.
+# The unit tests: two programs, and the rule `check` that runs them.
+# munti/build.arbo describes the lines that each program has.
 
 include ../base.arbo
-include ../libs/munti/build.arbo
-include ../libs/arbo/build.arbo
-include ../libs/bazo/build.arbo
 
+# Other files write `${test}` and `${test.win}` for the programs.
 test ${test.tgt}
-test.OBJS ${test.objs.tgt}
-test {
-	O ${^O}/t
-	CFLAGS ${^CFLAGS} ${libmunti.INC} ${libarbo.INC} ${libbazo.INC}
+test.win ${test.win.tgt}
 
+test {
 	objs {
+		O ${^O}/t
+		CFLAGS ${^CFLAGS} ${libs.libmunti.INC}
+		CFLAGS ${libs.libarbo.INC} ${libs.libbazo.INC}
 		tgt ${O}/alloc.o
 		tgt ${O}/arbo.o
 		tgt ${O}/error.o
@@ -30,26 +30,31 @@ test {
 		tgt ${O}/utf16.o
 	}
 
-	LIBS ${^*.LIB}
-	LIBS_LINK ${^*.LINK}
-	LIBS_LDFLAGS ${^*.LDFLAGS}
-	tgt ${O}/test${EXE}
+	libs {
+		include ../libs/munti/build.arbo
+		include ../libs/arbo/build.arbo
+		include ../libs/bazo/build.arbo
+	}
+
+	OBJS ${objs.tgt}
+	LIBS ${libs.*.LIB}
+	LIBS_LINK ${libs.*.LINK}
+	LIBS_LDFLAGS ${libs.*.LDFLAGS}
+	tgt ${O}/t/test${EXE}
+
+	# The same tests with the path rules of Windows, on every system. This
+	# program has one more object file. It gets all other values from the
+	# block `test` around it.
+	win {
+		OBJS ${^OBJS} ${libs.libbazo.PATH_WIN}
+		tgt ${O}/t/test-win${EXE}
+	}
 }
 
-# The same tests with the path rules of Windows, on every system.
-test_win ${test_win.tgt}
-test_win {
-	O ${^O}/t
-	OBJS ${test.OBJS} ${libbazo.PATH_WIN}
-	LIBS ${^*.LIB}
-	LIBS_LINK ${^*.LINK}
-	LIBS_LDFLAGS ${^*.LDFLAGS}
-	tgt ${O}/test-win${EXE}
-}
-
-# Run the unit tests.
+# Run the unit tests. This rule has no `tgt`, so `munti check` runs the commands
+# each time. munti builds the two programs first.
 check {
-	dep ${test} ${test_win}
+	dep ${test} ${test.win}
 	cmd ${test}
-	cmd ${test_win} path
+	cmd ${test.win} path
 }

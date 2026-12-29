@@ -769,6 +769,10 @@ in the block of the program
 ([Lookups](../libs/arbo/README.md#lookups)). A component without `LIB` or
 `LDFLAGS` adds nothing to the list.
 
+A program can also have its components in a block of its own, for example
+`libs`. Then the list is `${libs.*.LIB}`. This is good for a program that has
+other blocks too, see [One component alone](#one-component-alone).
+
 The lists of a program are for the stem rule, so they have upper case names
 too. But they must have other names than the values that they collect, because
 `${*.LINK}` also looks into programs. When `app` has the program `boot` in it
@@ -785,6 +789,8 @@ only `main/build.arbo`, and it gets the blocks `app.main` and `app.log`.
   ([Include](../libs/arbo/README.md#include)). When `main` also includes
   `hal/build.arbo`, and this file includes `log/build.arbo`, `app` still
   has one `log`.
+- The `include` lines of a component are at the top of its file, not in its
+  block. So a program has only one copy of each component.
 - Two component files can include each other.
 - A program builds and links all components that are in its block and have a
   `LIB`. A component that some programs do not need has an `if` around its
@@ -1013,9 +1019,11 @@ top directory, `base.arbo`, and each `build.arbo` includes it. This is a small
 `base.arbo`:
 
 ```
-CC cc
-AR ar
-CFLAGS -O2
+if !defined ${^CC}
+	CC cc
+	AR ar
+	CFLAGS -O2
+endif
 
 cc {
 	tgt ${O}/${stem}.o
@@ -1065,26 +1073,29 @@ In the directory `log`, `munti` makes `build/log/liblog.a`, because `log` is
 the first rule in this file. With the line `log ${log.tgt}`, other files can
 write `${log}` for the archive.
 
-A program has the same form. This is `app/build.arbo`:
+A program has the same form. Its components are in its block `libs`. This is
+`app/build.arbo`:
 
 ```
 include ../base.arbo
-include ../log/build.arbo
 
 # Public value, for other files.
 app ${app.tgt}
 
 # Internal.
 app {
-	O ${^O}/app
-	CFLAGS ${^CFLAGS} ${log.INC}
 	objs {
+		O ${^O}/app
+		CFLAGS ${^CFLAGS} ${libs.log.INC}
 		tgt ${O}/app.o
 	}
+	libs {
+		include ../log/build.arbo
+	}
 	OBJS ${objs.tgt}
-	LIBS ${^*.LIB}
-	LIBS_LINK ${^*.LINK}
-	tgt ${O}/app.elf
+	LIBS ${libs.*.LIB}
+	LIBS_LINK ${libs.*.LINK}
+	tgt ${O}/app/app.elf
 }
 ```
 
@@ -1096,32 +1107,34 @@ include app/build.arbo
 all.dep ${app}
 ```
 
-- The components are here in the root, next to the programs. So a program
-  collects the archives with `${^*.LIB}`. arbo adds each file only once to the
-  root, so all programs have the same settings and use the same archives.
-- `${^*.LINK}` also looks into the programs, and into `app` itself. So with
-  `LINK ${^*.LINK}` in `app`, arbo reports a loop. This is another reason for
-  the name `LIBS_LINK`.
+- **Each program has its own components.** `${libs.*.LIB}` has only the ones
+  that this program includes, and the ones that they include. A component that
+  only another program uses is not there.
+- **`O` and `CFLAGS` are in `objs`**, because they are only for the files of the
+  program itself. In the block `app`, the components get them too. Then `log.c`
+  is compiled into `build/app/log`, with the `-I` options of `app`.
+- **`CFLAGS` names each component** that the C files of the program use.
+  `${libs.*.INC}` also has the directories of components that only other
+  components use.
+- **The settings count only in the root.** `log/build.arbo` includes
+  `base.arbo` again, now in the block `app.libs`. There, `${^CC}` is the `CC` of
+  the root, so the condition is false
+  ([Default values](../libs/arbo/README.md#default-values)). So
+  `munti CC=clang` is for all files.
+- **A program can have its own settings.** With the lines `CC gcc`, `CFLAGS -Os`
+  and `O ${^O}/small` in the block `app`, its components use them too.
+- **The stem rules are not in the `if`**, because munti adds its rules before
+  it knows if an `if` is true.
+- **Two programs can use the same component.** Each one has its own copy of the
+  lines. But the files are the same, so munti makes them
+  [only once](#files).
 
-This form is not for programs with their own settings, as `app` and `boot` in
-the [example](#example). They include the components in their blocks, and each
-of these blocks then also gets the lines of `base.arbo`. A program can still
-have its own `O`, because `base.arbo` has none. But with `CC gcc` in `boot`, the
-value of `CC` is `cc gcc`. munti does not report this, and the command fails.
-See [Not decided yet](#not-decided-yet).
+The copies need time and memory. In a test, each program included 100
+components with 10 files each. With nothing to do, munti needed 10 ms and 9 MB
+for one program, and 140 ms and 74 MB for 10 programs.
 
 ## Not decided yet
 
-- **One component alone, and programs with their own settings.** With
-  [`base.arbo`](#one-component-alone), all programs have the same settings. Two
-  other ways worked in a test:
-  - Each component has the `include` of the settings in an
-    `if ${S} eq "."`. This is true only when munti starts in the directory
-    of the component. The stem rules must be outside of the `if`, because
-    munti adds its rules before it knows if an `if` is true.
-  - A test in arbo, if a name has a value. With `if !defined ${^CC}` around
-    the settings in `base.arbo`, they count only in the root. arbo does not
-    have this test yet.
 - **Directories for `include`.** `include ../log/build.arbo` needs the place
   of `log`. In ESP-IDF, a component can be in one of several directories.
   arbo can look for a file in a list of directories
@@ -1409,6 +1422,18 @@ These points are open:
   project decides this with its lines.
 - **`.LIBS` or `^LIBS` at the start of a line**, to add words to a list in
   a block around: the program collects the values with `${*.LIB}`.
+- **All components in the root**, next to the programs: each program collected
+  them with `${^*.LIB}`. So it also linked the components that only other
+  programs use.
+- **An `include` in the block of a component**, for a component that only this
+  one uses: then each component has its own copy of `hal`, with its own copies
+  of all that `hal` uses. In a test with 20 components that each use 8 others,
+  this was 34,312 copies, and munti needed more than 5 s and 2.6 GB with nothing
+  to do. And an archive does not contain the other archives, so the program must
+  link all of them anyway.
+- **`if ${S} eq "."` around the settings**, which is true only in the directory
+  where munti starts: each component needs this `if`, and the stem rules need
+  a file of their own.
 - **One file with a list of all components**, which only the project
   includes: a component is then not complete. The list must have all that
   it needs.

@@ -35,7 +35,7 @@ A program defines `bazo_main()` instead of `main()`. See os.
 
 A project that uses munti includes `libs/bazo/build.arbo`. This file also has
 the settings of ilaro, from `base.arbo`. So the project includes it in a block
-of its own:
+of its own, here `ilaro`:
 
 ```
 ilaro {

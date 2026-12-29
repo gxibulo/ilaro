@@ -1,6 +1,10 @@
-# The library for arbo files.
+# The library for arbo files. libs/bazo/build.arbo describes the lines that each
+# library has.
 
 include ../../base.arbo
+
+# The libraries that this one uses. These lines are not in the block `libarbo`.
+# So a program has each library only once, also when several libraries use it.
 include ../bazo/build.arbo
 
 # public nodes available for libarbo users
@@ -15,6 +19,7 @@ libarbo.INC -I${S}/..
 
 libarbo {
 	O ${^O}/libs/arbo
+	# The C files include header files of these libraries.
 	CFLAGS ${^CFLAGS} ${INC} ${libbazo.INC}
 
 	objs {

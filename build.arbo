@@ -1,7 +1,15 @@
 # The build of ilaro. `munti` in this directory builds all programs, and
 # `munti check` runs the tests.
+#
+# Each library and each program has its own build.arbo. For a new one, look at
+# libs/bazo/build.arbo, libs/munti/build.arbo (a library that uses other ones)
+# or munti/build.arbo (a program). base.arbo has the compiler, the flags and the
+# rules for all of them. munti/munti.md describes how munti works.
 
 include munti/build.arbo
 include t/build.arbo
 
-all.dep ${munti} ${test} ${test_win}
+# The rule `all` makes no file and has no command. It only needs these files.
+# Without a name on the command line, munti builds the first rule in this file.
+# The rules in included files do not count, so it is this one.
+all.dep ${munti} ${test} ${test.win}
