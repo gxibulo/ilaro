@@ -9,8 +9,10 @@ test ${test.tgt}
 test {
 	objs {
 		O ${^O}/t
-		CFLAGS ${^CFLAGS} ${libs.libmunti.INC}
-		CFLAGS ${libs.libarbo.INC} ${libs.libbazo.INC}
+		CFLAGS ${^CFLAGS}
+		CFLAGS ${libs.libmunti.INC}
+		CFLAGS ${libs.libarbo.INC}
+		CFLAGS ${libs.libbazo.INC}
 		tgt ${O}/alloc.o
 		tgt ${O}/arbo.o
 		tgt ${O}/error.o

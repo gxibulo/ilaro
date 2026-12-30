@@ -11,7 +11,9 @@ munti {
 	# with a header file that munti.c includes.
 	objs {
 		O ${^O}/munti
-		CFLAGS ${^CFLAGS} ${libs.libmunti.INC} ${libs.libbazo.INC}
+		CFLAGS ${^CFLAGS}
+		CFLAGS ${libs.libmunti.INC}
+		CFLAGS ${libs.libbazo.INC}
 		tgt ${O}/munti.o
 	}
 

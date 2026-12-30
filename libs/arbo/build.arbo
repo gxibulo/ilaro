@@ -20,7 +20,9 @@ libarbo.INC -I${S}/..
 libarbo {
 	O ${^O}/libs/arbo
 	# The C files include header files of these libraries.
-	CFLAGS ${^CFLAGS} ${INC} ${libbazo.INC}
+	CFLAGS ${^CFLAGS}
+	CFLAGS ${INC}
+	CFLAGS ${libbazo.INC}
 
 	objs {
 		tgt ${O}/edit.o

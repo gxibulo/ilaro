@@ -32,7 +32,8 @@ libbazo {
 	# `${^O}` is the O outside of this block. With `${O}`, this line needs
 	# its own value, and this is an error.
 	O ${^O}/libs/bazo
-	CFLAGS ${^CFLAGS} ${INC}
+	CFLAGS ${^CFLAGS}
+	CFLAGS ${INC}
 
 	# One line for each C file. The rule `cc` in base.arbo makes the object
 	# files: ${O}/pool/pool.o from ${S}/pool/pool.c. ${S} is the directory

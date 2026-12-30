@@ -20,7 +20,10 @@ libmunti.INC -I${S}/..
 
 libmunti {
 	O ${^O}/libs/munti
-	CFLAGS ${^CFLAGS} ${INC} ${libarbo.INC} ${libbazo.INC}
+	CFLAGS ${^CFLAGS}
+	CFLAGS ${INC}
+	CFLAGS ${libarbo.INC}
+	CFLAGS ${libbazo.INC}
 
 	objs {
 		tgt ${O}/build.o
