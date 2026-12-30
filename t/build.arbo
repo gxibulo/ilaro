@@ -7,8 +7,9 @@ include ../base.arbo
 test ${test.tgt}
 
 test {
+	O ${^O}/t
+
 	objs {
-		O ${^O}/t
 		CFLAGS ${^CFLAGS}
 		CFLAGS ${libs.libmunti.INC}
 		CFLAGS ${libs.libarbo.INC}
@@ -42,7 +43,7 @@ test {
 	LIBS ${libs.*.LIB}
 	LIBS_LINK ${libs.*.LINK}
 	LIBS_LDFLAGS ${libs.*.LDFLAGS}
-	tgt ${O}/t/test${EXE}
+	tgt ${O}/test${EXE}
 }
 
 # Run the unit tests. This rule has no `tgt`, so `munti check` runs the command

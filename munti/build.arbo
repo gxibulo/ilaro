@@ -6,11 +6,15 @@ include ../base.arbo
 munti ${munti.tgt}
 
 munti {
-	# The object files of the program itself. O and CFLAGS are in this
-	# block, so the libraries do not get them. CFLAGS names each library
-	# with a header file that munti.c includes.
+	# All files of this program go to this directory. Its libraries are in
+	# this block too, so the program has its own copy of them, for example
+	# in ${O}/libs/bazo.
+	O ${^O}/munti
+
+	# The object files of the program itself. CFLAGS is in this block, so
+	# the libraries do not get it. It names each library with a header file
+	# that munti.c includes.
 	objs {
-		O ${^O}/munti
 		CFLAGS ${^CFLAGS}
 		CFLAGS ${libs.libmunti.INC}
 		CFLAGS ${libs.libbazo.INC}
@@ -30,5 +34,5 @@ munti {
 	LIBS ${libs.*.LIB}
 	LIBS_LINK ${libs.*.LINK}
 	LIBS_LDFLAGS ${libs.*.LDFLAGS}
-	tgt ${O}/munti/munti${EXE}
+	tgt ${O}/munti${EXE}
 }

@@ -45,6 +45,9 @@ block `objs` there. The comments in these files describe the other lines:
   already.
 - A library has its `include` lines at the top of the file. A program has them
   in its block `libs`, so it links only its own libraries.
+- A program sets `O` once in its block, for example `O ${^O}/munti`. Its
+  libraries are in this block too. So each program has its own copy of them,
+  for example `build/munti/libs/bazo/libbazo.a`.
 - The first lines of a library, such as `libbazo.INC`, are its public values.
   They have upper case names, and other files use only these. See
   [Workflow with components](../munti/munti.md#workflow-with-components).
