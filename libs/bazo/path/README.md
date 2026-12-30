@@ -100,8 +100,7 @@ normal form:
 | `internal.h` | declares these two functions; not part of the API |
 
 The build compiles a `*_win.c` file only on Windows and a `*_posix.c`
-file only on other systems. `path_win.c` calls no Windows function, so
-the tests can use it on every system. See `t/README.md`.
+file only on other systems.
 
 ## Limits
 

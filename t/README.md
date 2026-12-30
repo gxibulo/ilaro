@@ -12,14 +12,9 @@ runs all tests:
 munti check
 ```
 
-`check` runs two programs:
-
-- `build/t/test` has all tests. In this program, `t/heap.c` replaces
-  `libs/bazo/alloc/heap.c`: the linker finds the functions in `heap.o`
-  first, and does not take them from `libbazo.a`.
-- `build/t/test-win path` runs the path tests with the rules of Windows, on
-  every system. This program has `libs/bazo/path/path_win.c` instead of
-  `path_posix.c`. The file calls no Windows function.
+`check` runs the program `build/t/test`. In this program, `t/heap.c`
+replaces `libs/bazo/alloc/heap.c`: the linker finds the functions in
+`heap.o` first, and does not take them from `libbazo.a`.
 
 With another `O`, the tests can have other flags. This runs them with
 AddressSanitizer:
@@ -82,6 +77,23 @@ void test_sbuf(void)
 C has no portable way to find the tests, so these lists are written by
 hand.
 
+## Tests for one system
+
+The tests of the path module are split in the same way as the module
+itself, which has `path.c`, `path_posix.c` and `path_win.c`:
+
+| File | Contents |
+|---|---|
+| `t/path.c` | the tests with the same results on every system |
+| `t/path_posix.c` | the tests for the path rules of the other systems |
+| `t/path_win.c` | the tests for the path rules of Windows |
+| `t/path.h` | declares what the three files share |
+
+The build compiles `path_win.c` only on Windows and `path_posix.c` only on
+other systems: `t/build.arbo` has the line `tgt ${O}/path_${SYS}.o`. Both
+files have the function `test_path_sys()`, and `test_path()` in `path.c`
+calls it. So the tests need no `#ifdef _WIN32`.
+
 ## Child programs
 
 The proc tests need programs to start, which are the same on every
@@ -118,9 +130,11 @@ check(bazo_sbuf_addstr(&sb, "abc") == BAZO_ENOMEM);
 - compiler has only macros, and os has only `bazo_main()`, which the
   test program uses itself. So they have no tests of their own. What
   `main()` does with SIGCHLD has a test in `t/proc.c`.
-- Code that runs only on Windows has no tests yet: the console output of
-  `print_win.c`, `bazo_error_from_win32()`, `wmain()`, and Ctrl+C in
-  `signal_win.c`. Two of the signal tests do not run on Windows.
+- The tests in `t/path_win.c` run only on Windows. So a build on another
+  system does not test `libs/bazo/path/path_win.c`.
+- Other code that runs only on Windows has no tests yet: the console
+  output of `print_win.c`, `bazo_error_from_win32()`, `wmain()`, and
+  Ctrl+C in `signal_win.c`. Two of the signal tests do not run on Windows.
 - C99 has no function that sends a signal to another program. So no test
   checks that a read or a wait goes on after a signal.
 - bazo has no function that makes a link. So no test checks what

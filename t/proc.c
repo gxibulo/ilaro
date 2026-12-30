@@ -15,7 +15,7 @@
 /* The arguments of a child, see test_proc_child(). */
 #define CHILD(...) { test_program, "--child", __VA_ARGS__, NULL }
 
-/* 1 on Windows. path can have the Windows rules on Linux, so ask proc. */
+/* 1 on Windows. */
 static int win(void)
 {
 	return bazo_proc_path_sep == ';';

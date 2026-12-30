@@ -12,4 +12,4 @@ include t/build.arbo
 # The rule `all` makes no file and has no command. It only needs these files.
 # Without a name on the command line, munti builds the first rule in this file.
 # The rules in included files do not count, so it is this one.
-all.dep ${munti} ${test} ${test.win}
+all.dep ${munti} ${test}

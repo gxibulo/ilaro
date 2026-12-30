@@ -26,9 +26,6 @@ if ${SYS} eq "win"
 	libbazo.LDFLAGS -municode
 endif
 
-# The path rules of Windows. The tests use them on every system.
-libbazo.PATH_WIN ${libbazo.path_win.tgt}
-
 # internal libbazo definition
 
 libbazo {
@@ -64,9 +61,4 @@ libbazo {
 
 	# The rule `ar` in base.arbo makes the archive from OBJS.
 	tgt ${O}/libbazo.a
-
-	# An object file for the tests. Only on Windows, the archive has it too.
-	path_win {
-		tgt ${O}/path/path_win.o
-	}
 }

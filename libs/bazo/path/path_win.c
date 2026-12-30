@@ -1,7 +1,3 @@
-/*
- * This file calls no Windows function, so the tests can use it on every
- * system. See t/README.md.
- */
 #include "bazo/path/internal.h"
 
 int bazo_path_is_sep(int c)
